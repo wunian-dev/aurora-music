@@ -38,6 +38,16 @@ pub fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
+/// 归一化文件路径键（Windows 大小写不敏感、斜杠统一），用于同一文件去重。
+pub fn path_key(p: &str) -> String {
+    let s = p.replace('/', "\\");
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
 // ---------------------------------------------------------------- 数据模型
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -119,6 +129,46 @@ impl LibraryData {
         }
     }
 
+    /// 按归一化路径去重：保留最早入库的一条，把歌单里的重复 id 原位替换成保留 id。
+    ///
+    /// 空 filepath 不参与（在线歌缓存路径独立，也不会被误删）。
+    /// 返回清理掉的重复条数。用于修复历史上并发入库造成的「一首歌变两首」。
+    pub fn dedupe_songs_by_path(&mut self) -> usize {
+        let mut kept: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(self.songs.len());
+        for s in self.songs.drain(..) {
+            if s.filepath.trim().is_empty() {
+                out.push(s);
+                continue;
+            }
+            let k = path_key(&s.filepath);
+            if let Some(keep_id) = kept.get(&k) {
+                id_map.insert(s.id.clone(), keep_id.clone());
+            } else {
+                kept.insert(k, s.id.clone());
+                out.push(s);
+            }
+        }
+        let removed = id_map.len();
+        self.songs = out;
+        if removed == 0 {
+            return 0;
+        }
+        for pl in &mut self.playlists {
+            let mut seen = std::collections::HashSet::new();
+            let mut next = Vec::with_capacity(pl.song_ids.len());
+            for id in pl.song_ids.drain(..) {
+                let mapped = id_map.get(&id).cloned().unwrap_or(id);
+                if seen.insert(mapped.clone()) {
+                    next.push(mapped);
+                }
+            }
+            pl.song_ids = next;
+        }
+        removed
+    }
+
     pub fn find_song(&self, id: &str) -> Option<&Song> {
         self.songs.iter().find(|s| s.id == id)
     }
@@ -185,6 +235,11 @@ impl AppState {
             }
         }
         data.ensure_current();
+        // 启动时幂等清理历史重复入库（同一文件路径多条 Song），并修正歌单引用
+        let dup = data.dedupe_songs_by_path();
+        if dup > 0 {
+            crate::logger::log(&format!("[库维护] 按路径去重清理 {dup} 条重复歌曲记录"));
+        }
         if data.current_id.is_empty() {
             data.current_id = LIBRARY_ID.to_string();
         }
@@ -602,5 +657,32 @@ mod tests {    use super::*;
         let count = reloaded.read(|d| d.songs.len());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn dedupe_songs_by_path_keeps_first_and_fixes_playlists() {
+        let mk = |id: &str, filepath: &str| Song {
+            id: id.into(),
+            filepath: filepath.into(),
+            ..Default::default()
+        };
+        let mut d = LibraryData {
+            songs: vec![
+                mk("a1", "C:/Music/x.mp3"),
+                mk("a2", "c:\\Music\\X.MP3"), // 同路径（大小写/斜杠差异）
+                mk("b1", "C:/Music/y.mp3"),
+                mk("o1", ""), // 空路径不参与去重
+            ],
+            playlists: vec![Playlist {
+                id: "p1".into(),
+                name: "P".into(),
+                song_ids: vec!["a2".into(), "b1".into(), "a1".into(), "a2".into()],
+            }],
+            current_id: LIBRARY_ID.into(),
+        };
+        assert_eq!(d.dedupe_songs_by_path(), 1);
+        assert_eq!(d.songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["a1", "b1", "o1"]);
+        // 重复 id 原位映射到保留 id，且去重
+        assert_eq!(d.playlists[0].song_ids, vec!["a1", "b1"]);
     }
 }

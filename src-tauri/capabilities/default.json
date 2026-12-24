@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Aurora Music 默认权限",
-  "windows": ["main", "lyrics", "login-*"],
+  "windows": ["main", "lyrics", "mini", "login-*"],
   "permissions": [
     "core:default",
     "core:event:default",

@@ -445,15 +445,18 @@ pub fn cache_stats(state: &AppState) -> serde_json::Value {
 
 /// 下载完成后：若存在同 online key 的在线歌（用户下载了同一首的更高比特率/本地版），
 /// 移除在线歌并删除其缓存文件（保留本地下载文件）。
-pub fn remove_online_after_download(state: &AppState, source_id: &str, track_id: &str) {
+/// 返回被移除的在线歌 id（供调用方替换歌单里的引用）。
+pub fn remove_online_after_download(state: &AppState, source_id: &str, track_id: &str) -> Vec<String> {
     if source_id.is_empty() || track_id.is_empty() {
-        return;
+        return Vec::new();
     }
     let key = online_key(source_id, track_id);
     let mut removed_files: Vec<String> = Vec::new();
+    let mut removed_ids: Vec<String> = Vec::new();
     state.write(|d| {
         d.songs.retain(|s| match &s.online {
             Some(o) if o.key == key => {
+                removed_ids.push(s.id.clone());
                 if !s.filepath.is_empty() {
                     removed_files.push(s.filepath.clone());
                 }
@@ -469,24 +472,26 @@ pub fn remove_online_after_download(state: &AppState, source_id: &str, track_id:
         state.save_library();
         crate::logger::log(&format!("[在线收听] 下载完成，移除同款在线歌并清理缓存: {key}"));
     }
+    removed_ids
 }
 
-/// 下载完成入库时用：按 标题+歌手 找在线歌并移除（下载源可能和在线收听用的源不同）
-pub fn remove_online_after_download_by_meta(state: &AppState, title: &str, artist: &str) {
+/// 下载完成入库时用：按 标题+歌手 找在线歌并移除（下载源可能和在线收听用的源不同）。
+/// 返回被移除的在线歌 id。
+pub fn remove_online_after_download_by_meta(state: &AppState, title: &str, artist: &str) -> Vec<String> {
     let tn = title.trim().to_lowercase();
     let an = artist.trim().to_lowercase();
     if tn.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut removed_files: Vec<String> = Vec::new();
-    let mut removed = false;
+    let mut removed_ids: Vec<String> = Vec::new();
     state.write(|d| {
         d.songs.retain(|s| {
             let hit = s.online.is_some()
                 && s.title.trim().to_lowercase() == tn
                 && (an.is_empty() || s.artist.trim().to_lowercase() == an);
             if hit {
-                removed = true;
+                removed_ids.push(s.id.clone());
                 if !s.filepath.is_empty() && Path::new(&s.filepath).is_file() {
                     removed_files.push(s.filepath.clone());
                 }
@@ -494,12 +499,143 @@ pub fn remove_online_after_download_by_meta(state: &AppState, title: &str, artis
             !hit
         });
     });
-    if removed {
+    if !removed_ids.is_empty() {
         for f in &removed_files {
             remove_cache_files(f);
         }
         state.save_library();
         crate::logger::log(&format!("[在线收听] 下载完成入库，移除同款在线歌: {title} - {artist}"));
+    }
+    removed_ids
+}
+
+/// 判定「旧文件该被新的高码率文件替换」：旧码率 > 0 且确实低于新码率。
+/// 任一未知（0）都不替换 —— 宁可保留旧文件，也不能误删。
+pub fn should_replace_low_bitrate(old_bitrate: u32, new_bitrate: u32) -> bool {
+    old_bitrate > 0 && new_bitrate > old_bitrate
+}
+
+/// 「重下高音质」：新文件入库后，把库里**同歌名+歌手的低码率本地旧条目**移出索引，
+/// 并尝试把旧文件送进回收站（绝不永久删除）。
+///
+/// 仅当新文件码率确实高于旧文件时才替换，避免误删等码率的已有文件。
+/// 返回被移除的旧 id（供调用方把歌单 id 替换成新歌 id）。
+pub fn replace_low_bitrate_local(
+    state: &AppState,
+    new_id: &str,
+    title: &str,
+    artist: &str,
+    new_bitrate: u32,
+) -> Vec<String> {
+    let tn = title.trim().to_lowercase();
+    let an = artist.trim().to_lowercase();
+    if tn.is_empty() || new_bitrate == 0 {
+        return Vec::new();
+    }
+    let mut removed_files: Vec<String> = Vec::new();
+    let mut removed_ids: Vec<String> = Vec::new();
+    state.write(|d| {
+        d.songs.retain(|s| {
+            let is_old_local = s.id != new_id
+                && s.online.is_none()
+                && s.title.trim().to_lowercase() == tn
+                && (an.is_empty() || s.artist.trim().to_lowercase() == an);
+            if !is_old_local {
+                return true;
+            }
+            // 读旧文件码率：必须确实低于新文件码率（新码率不明或旧码率不明时不替换）
+            let old_br = crate::download::tagging::read_track_meta(&s.filepath)
+                .and_then(|m| m.bitrate)
+                .unwrap_or(0);
+            if !should_replace_low_bitrate(old_br, new_bitrate) {
+                return true;
+            }
+            removed_ids.push(s.id.clone());
+            if !s.filepath.is_empty() && Path::new(&s.filepath).is_file() {
+                removed_files.push(s.filepath.clone());
+            }
+            false
+        });
+    });
+    if !removed_ids.is_empty() {
+        for f in &removed_files {
+            // 走回收站；失败只记日志（索引已移除，文件留在原处也不丢）
+            match crate::local_delete::trash(f) {
+                Ok(_) => crate::logger::log(&format!(
+                    "[重下高音质] 旧低码率文件已移入回收站: {f}"
+                )),
+                Err(e) => crate::logger::log(&format!(
+                    "[重下高音质] 旧低码率文件移回收站失败（已从索引移除）: {f} · {e}"
+                )),
+            }
+        }
+        state.save_library();
+    }
+    removed_ids
+}
+
+/// 在线歌被本地下载版替换后，把用户歌单里的旧 id **原位替换**成新本地歌 id。
+///
+/// 否则在线歌从 `d.songs` 移除后，歌单里会留下悬空 id，这首歌直接从歌单消失。
+/// 目标 id 已存在时只删旧 id（去重），不打乱歌单其余顺序。
+pub fn replace_song_ids_in_playlists(state: &AppState, old_ids: &[String], new_id: &str) {
+    if old_ids.is_empty() || new_id.is_empty() {
+        return;
+    }
+    state.write(|d| {
+        for pl in &mut d.playlists {
+            if !pl.song_ids.iter().any(|id| old_ids.contains(id)) {
+                continue;
+            }
+            map_playlist_ids(&mut pl.song_ids, old_ids, new_id);
+        }
+    });
+}
+
+/// 原位替换 + 去重（纯函数，便于单测）
+fn map_playlist_ids(song_ids: &mut Vec<String>, old_ids: &[String], new_id: &str) {
+    let mut seen = std::collections::HashSet::new();
+    let mut next = Vec::with_capacity(song_ids.len());
+    for id in song_ids.drain(..) {
+        let mapped = if old_ids.contains(&id) {
+            new_id.to_string()
+        } else {
+            id
+        };
+        if seen.insert(mapped.clone()) {
+            next.push(mapped);
+        }
+    }
+    *song_ids = next;
+}
+
+#[cfg(test)]
+mod online_playlist_tests {
+    use super::map_playlist_ids;
+
+    fn v(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn replaces_old_id_in_place() {
+        let mut ids = v(&["a", "old", "b", "c"]);
+        map_playlist_ids(&mut ids, &v(&["old"]), "new");
+        assert_eq!(ids, v(&["a", "new", "b", "c"]));
+    }
+
+    #[test]
+    fn dedupes_when_new_id_already_present() {
+        let mut ids = v(&["a", "new", "old", "b"]);
+        map_playlist_ids(&mut ids, &v(&["old"]), "new");
+        assert_eq!(ids, v(&["a", "new", "b"]));
+    }
+
+    #[test]
+    fn handles_multiple_old_ids() {
+        let mut ids = v(&["o1", "a", "o2", "b"]);
+        map_playlist_ids(&mut ids, &v(&["o1", "o2"]), "new");
+        assert_eq!(ids, v(&["new", "a", "b"]));
     }
 }
 
@@ -659,5 +795,22 @@ fn cover_url_for(source_id: &str, track_id: &str, _title: &str, _artist: &str) -
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::should_replace_low_bitrate;
+
+    #[test]
+    fn replaces_only_when_new_is_strictly_higher() {
+        assert!(should_replace_low_bitrate(96, 320));
+        assert!(should_replace_low_bitrate(96, 1000));
+        // 相等 / 更低 / 未知码率都不替换
+        assert!(!should_replace_low_bitrate(320, 320));
+        assert!(!should_replace_low_bitrate(320, 96));
+        assert!(!should_replace_low_bitrate(0, 320));
+        assert!(!should_replace_low_bitrate(96, 0));
+        assert!(!should_replace_low_bitrate(0, 0));
     }
 }

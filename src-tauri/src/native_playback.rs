@@ -410,10 +410,12 @@ fn native_status_blocking() -> Result<NativeStatus, String> {
     if let Some(out) = e.output.as_ref() {
         let served = out.frames_served.load(std::sync::atomic::Ordering::Relaxed);
         let errors = out.error_count.load(std::sync::atomic::Ordering::Relaxed);
+        let underruns = out.underrun_count.load(std::sync::atomic::Ordering::Relaxed);
         crate::logger::log(&format!(
-            "输出状态: 已送出 {} 帧 · 错误 {} 次 · 流存活 {}",
+            "输出状态: 已送出 {} 帧 · 错误 {} 次 · 欠载 {} 次 · 流存活 {}",
             served,
             errors,
+            underruns,
             out.alive.load(std::sync::atomic::Ordering::Relaxed)
         ));
     }

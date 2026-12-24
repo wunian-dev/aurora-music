@@ -58,7 +58,22 @@ export const useApp = create<AppState>((set, get) => ({
 
   async init() {
     try {
-      const snap = await api.snapshot();
+      // 🔴 Win11 上 WebView2 启动更快，get_snapshot 偶尔早于后端 app.manage(st)
+      //    到达 → "state not managed for field 'state'"，短重试即可自愈。
+      let snap: Snapshot | null = null;
+      for (let i = 0; i < 6; i++) {
+        try {
+          snap = await api.snapshot();
+          break;
+        } catch (e) {
+          if (String(e).includes("state not managed") && i < 5) {
+            await new Promise((r) => window.setTimeout(r, 120));
+            continue;
+          }
+          throw e;
+        }
+      }
+      if (!snap) throw new Error("快照读取失败");
       get().applySnapshot(snap);
       useSettings.getState().hydrate(snap.settings);
       usePlayer.getState().hydrate(snap.settings);
@@ -73,6 +88,8 @@ export const useApp = create<AppState>((set, get) => ({
           .snapshot()
           .then((snap) => useApp.getState().applySnapshot(snap))
           .catch((e) => console.warn("刷新音乐库失败:", e));
+        // 曲库变了（补全/删除/导入）→ 重算体检红点，避免侧栏数字长期停在旧值
+        void get().refreshHealthPing();
       });
 
       // 启动后静默跑一次体检，有问题的维度会在侧边栏「体检」上亮红点。
@@ -81,7 +98,10 @@ export const useApp = create<AppState>((set, get) => ({
       void get().refreshHealthPing();
 
       const lastId = String(snap.settings.lastSongId ?? "");
-      if (lastId) await usePlayer.getState().prepare(lastId);
+      // 播放记忆：连同上一次播放进度一起恢复（只回填显示 + 待续播位置，
+      // 真正的 seek 在用户第一次点播放时由 playIndex 完成）
+      const lastPos = Number(snap.settings.lastPosition ?? 0) || 0;
+      if (lastId) await usePlayer.getState().prepare(lastId, lastPos);
 
       // 后台增量扫描：清理缺失文件、补入新歌、补齐时长
       void (async () => {

@@ -1,9 +1,12 @@
-import { RotateCcw, SlidersHorizontal, X } from "lucide-react";
+import { Download, Plus, RotateCcw, Save, SlidersHorizontal, Trash2, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { api } from "@/lib/api";
 import { BAND_COUNT, BAND_LABELS, EFFECTS, STAGE_STATUS, type EffectKey } from "@/lib/audio";
 import { native } from "@/lib/native";
 import { preampForGains } from "@/lib/eq";
 import { usePlayer } from "@/store/player";
+import { toast } from "@/store/toast";
 import { AnchorPopover } from "./ui/AnchorPopover";
 import { ScrollBody } from "./ui/ScrollBody";
 import { Button } from "./ui/Button";
@@ -30,11 +33,18 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
   const preampDb = 20 * Math.log10(preamp);
   const setEffect = usePlayer((s) => s.setEffect);
   const setGains = usePlayer((s) => s.setGains);
+  const setStages = usePlayer((s) => s.setStages);
+  const customPresets = usePlayer((s) => s.customPresets);
+  const saveCustomPreset = usePlayer((s) => s.saveCustomPreset);
+  const applyCustomPreset = usePlayer((s) => s.applyCustomPreset);
+  const renameCustomPreset = usePlayer((s) => s.renameCustomPreset);
+  const removeCustomPreset = usePlayer((s) => s.removeCustomPreset);
+  const importCustomPresets = usePlayer((s) => s.importCustomPresets);
 
-  // 动态链的本地强度（0..1）。切换预设时从预设的 stages 重置。
+  // 动态链的本地强度（0..1）。切换预设 / 套用自定义预设时从 stages 重置。
+  const globalStages = usePlayer((s) => s.stages);
   const effectStages = useMemo(() => {
-    const spec = EFFECTS.find((e) => e.key === effect);
-    const raw = (spec?.stages ?? {}) as Record<string, unknown>;
+    const raw = (globalStages ?? {}) as Record<string, unknown>;
     return {
       subsonic: Boolean(raw.subsonic),
       dynamic_bass: Number(raw.dynamic_bass ?? 0),
@@ -43,18 +53,72 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
       width: Number(raw.width ?? 1),
       reverb: Number(raw.reverb ?? 0),
     };
-  }, [effect]);
+  }, [globalStages]);
 
   const [localStages, setLocalStages] = useState(effectStages);
   useEffect(() => {
     setLocalStages(effectStages);
   }, [effectStages]);
 
+  const [presetName, setPresetName] = useState("");
+  const [renamingPreset, setRenamingPreset] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+
   const stageLabels = useMemo(() => {
     return Object.entries(effectStages)
       .filter(([, v]) => (typeof v === "boolean" ? v : Number(v) > 0 && Number(v) !== 1))
       .map(([k]) => STAGE_STATUS[k]?.label ?? k);
   }, [effectStages]);
+
+  /** 导出全部自定义预设为 JSON 文件 */
+  const exportPresets = async () => {
+    if (customPresets.length === 0) {
+      toast.info("还没有自定义预设，先保存一个再导出");
+      return;
+    }
+    try {
+      const path = await saveDialog({
+        defaultPath: "aurora-eq-presets.json",
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (!path) return;
+      await api.writeTextFile(path, JSON.stringify(customPresets, null, 2));
+      toast.success(`已导出 ${customPresets.length} 个预设`);
+    } catch (e) {
+      toast.error(`导出失败：${e}`);
+    }
+  };
+
+  /** 从 JSON 文件导入预设（同名覆盖） */
+  const importPresets = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        directory: false,
+        title: "选择 EQ 预设文件（.json）",
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (typeof picked !== "string") return;
+      const text = await api.readTextFile(picked);
+      const parsed = JSON.parse(text) as unknown;
+      importCustomPresets(Array.isArray(parsed) ? parsed : []);
+    } catch (e) {
+      toast.error(`导入失败：${e}`);
+    }
+  };
+
+  // 音效浮层打开时同样通知队列面板：暂停歌曲悬停详情
+  useEffect(() => {
+    if (open) {
+      document.documentElement.dataset.overlayOpen = "1";
+      document.dispatchEvent(new Event("overlay-open"));
+    } else {
+      delete document.documentElement.dataset.overlayOpen;
+    }
+    return () => {
+      delete document.documentElement.dataset.overlayOpen;
+    };
+  }, [open]);
 
   const curve = useMemo(() => {
     const pts: string[] = [];
@@ -200,16 +264,16 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
                     value={Math.round(v * 100)}
                     onChange={(e) => {
                       const next = Number(e.target.value) / 100;
-                      const cur = { ...(localStages as unknown as Record<string, unknown>) };
-                      cur[key] = next;
+                      const nextStages = { ...localStages, [key]: next };
+                      const cur = { ...(nextStages as unknown as Record<string, unknown>) };
                       // 拖动时每秒几十个事件，用 rAF 合并：一帧只发一次 IPC
-                      setLocalStages({ ...localStages, [key]: next });
+                      setLocalStages(nextStages);
                       if (dynRaf.current) cancelAnimationFrame(dynRaf.current);
                       dynRaf.current = requestAnimationFrame(() => {
                         dynRaf.current = 0;
-                        void native.setDynamics(cur).catch((err) =>
-                          console.error("[dynamics] 下发失败", err)
-                        );
+                        // setStages 先本地更新再下发，并把值写进 settings.effectStages
+                        // （此前只发 native、不落盘，重开软件滑块会回到预设值）
+                        setStages(cur);
                       });
                     }}
                     className="h-[3px] flex-1 cursor-pointer appearance-none rounded-full bg-[rgba(120,126,180,0.25)] accent-[var(--accent)]"
@@ -222,6 +286,127 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
                 </div>
               );
             })}
+          </div>
+        </div>
+
+        {/* 我的预设：保存当前 6 段增益 + 动态链，支持套用 / 重命名 / 删除 / 导出导入 */}
+        <div className="mt-3 rounded-inner border border-white/60 bg-white/45 px-4 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11.5px] font-semibold text-ink-2">我的预设</p>
+            <div className="flex items-center gap-1.5">
+              <button
+                className="rounded-[7px] px-2 py-1 text-[10.5px] font-medium text-ink-2 transition-colors hover:bg-white/70"
+                onClick={() => void exportPresets()}
+                title="把全部自定义预设导出为 JSON 文件"
+              >
+                <Upload size={11} strokeWidth={2.2} className="mr-0.5 inline" />
+                导出
+              </button>
+              <button
+                className="rounded-[7px] px-2 py-1 text-[10.5px] font-medium text-ink-2 transition-colors hover:bg-white/70"
+                onClick={() => void importPresets()}
+                title="从 JSON 文件导入自定义预设（同名覆盖）"
+              >
+                <Download size={11} strokeWidth={2.2} className="mr-0.5 inline" />
+                导入
+              </button>
+            </div>
+          </div>
+
+          {customPresets.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {customPresets.map((p) =>
+                renamingPreset === p.name ? (
+                  <span key={p.name} className="flex items-center gap-1">
+                    <input
+                      autoFocus
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          renameCustomPreset(p.name, renameDraft);
+                          setRenamingPreset(null);
+                        } else if (e.key === "Escape") {
+                          setRenamingPreset(null);
+                        }
+                      }}
+                      className="w-24 rounded-[7px] border border-[var(--line)] bg-white/80 px-2 py-1 text-[11px] font-medium text-ink outline-none focus:border-accent"
+                    />
+                    <button
+                      className="rounded-[7px] bg-accent px-2 py-1 text-[10.5px] font-semibold text-white"
+                      onClick={() => {
+                        renameCustomPreset(p.name, renameDraft);
+                        setRenamingPreset(null);
+                      }}
+                    >
+                      确定
+                    </button>
+                  </span>
+                ) : (
+                  <span
+                    key={p.name}
+                    className="group flex items-center gap-1 rounded-full border border-white/70 bg-white/60 py-1 pl-2.5 pr-1 text-[11px] font-medium text-ink transition-colors hover:bg-white/85"
+                  >
+                    <button
+                      className="max-w-[120px] truncate"
+                      onClick={() => applyCustomPreset(p.name)}
+                      title={`套用「${p.name}」`}
+                    >
+                      {p.name}
+                    </button>
+                    <button
+                      className="rounded-full p-0.5 text-ink-3 opacity-0 transition-opacity hover:text-ink group-hover:opacity-100"
+                      onClick={() => {
+                        setRenamingPreset(p.name);
+                        setRenameDraft(p.name);
+                      }}
+                      title="重命名"
+                    >
+                      ✎
+                    </button>
+                    <button
+                      className="rounded-full p-0.5 text-ink-3 opacity-0 transition-opacity hover:text-[#B71F35] group-hover:opacity-100"
+                      onClick={() => removeCustomPreset(p.name)}
+                      title="删除这个预设"
+                    >
+                      <Trash2 size={10} strokeWidth={2.2} />
+                    </button>
+                  </span>
+                )
+              )}
+            </div>
+          )}
+
+          {customPresets.length === 0 && (
+            <p className="mt-1.5 text-[10.5px] leading-relaxed text-ink-3">
+              调好 6 段滑块后，在下面起个名字保存；换歌或重启后可以一键套回来。
+            </p>
+          )}
+
+          <div className="mt-2.5 flex items-center gap-2">
+            <input
+              value={presetName}
+              onChange={(e) => setPresetName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && presetName.trim()) {
+                  saveCustomPreset(presetName);
+                  setPresetName("");
+                }
+              }}
+              placeholder="给当前音效起个名字，例如：夜间耳机"
+              className="min-w-0 flex-1 rounded-[8px] border border-white/70 bg-white/70 px-2.5 py-1.5 text-[11.5px] font-medium text-ink outline-none placeholder:text-ink-3 focus:border-accent"
+            />
+            <Button
+              variant="glass"
+              size="sm"
+              disabled={!presetName.trim()}
+              onClick={() => {
+                saveCustomPreset(presetName);
+                setPresetName("");
+              }}
+            >
+              <Save size={12} strokeWidth={2.2} /> 保存当前
+            </Button>
           </div>
         </div>
       </ScrollBody>

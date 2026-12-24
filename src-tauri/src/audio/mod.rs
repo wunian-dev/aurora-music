@@ -159,13 +159,19 @@ impl Engine {
         // 引擎每次重建都从 0 开始算播放位置：旧 ring 已经作废
         self.last_requested_rate.store(0, Ordering::Release);
 
+        let want_exclusive = self.want_exclusive.load(Ordering::Relaxed);
+
         // 关键：cpal 的流 drop 是**异步**的 —— WASAPI 那侧要过几百毫秒
         // 才真正把设备交还。紧接着去开独占，会在 `initialize_client`
         // 或 `start_stream` 里一直等到超时，表现为"独占协商卡住 8 秒"。
         // （实测探针：设备其实支持 S24_4LE/S16 独占，只是没等够。）
-        std::thread::sleep(std::time::Duration::from_millis(300));
-
-        let want_exclusive = self.want_exclusive.load(Ordering::Relaxed);
+        //
+        // 🔴 只有「要开独占」时才需要等：共享模式下 cpal 重新建流不需要独占
+        //    那种设备独占权交还时间，白等 300ms 会让异率切歌凭空多等半秒
+        //    （用户反馈切歌停顿 2-4 秒的其中一段）。
+        if want_exclusive {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
 
         // 独占优先：成功就用它；任何失败都回退到共享模式，
         // 并把失败原因记下来给界面显示（不静默降级）。

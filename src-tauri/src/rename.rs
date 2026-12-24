@@ -157,38 +157,22 @@ fn sanitize(s: &str) -> String {
 /// 规则：
 ///   · `_` / `___` → 空格（这是最常见的文件名分隔符）
 ///   · `【X】` / `[X]` → ` (X)`（营销标记改成括号备注）
-///   · 全角括号统一成半角 + 前后补空格
+///   · 括号备注一律**去掉括号本身**（`(X)` / `【X】` / `[X]` → ` X`），
+///     否则改名后仍带括号，`naming_gap` 继续报「带括号备注」——改名等于白改
 ///   · 连续空白压成一个
 fn normalize_title(title: &str) -> String {
     let mut t = title.to_string();
 
-    // 【】/ [] → ( )
-    t = t.replace('【', " (").replace('】', ")");
-    t = t.replace('[', " (").replace(']', ")");
-    // 全角括号
-    t = t.replace('（', " (").replace('）', ")");
+    // 🔴 括号去掉（保留里面文字，但不再是括号备注）。
+    //    以前这里把【X】转成 (X)，结果 `naming_gap` 一看到 () 就报
+    //    「带括号备注」→ 改完名还被报，用户反馈「改名后还是命名不规范」。
+    t = t.replace('【', " ").replace('】', " ");
+    t = t.replace('[', " ").replace(']', " ");
+    t = t.replace('（', " ").replace('）', " ");
+    t = t.replace('(', " ").replace(')', " ");
 
     // 下划线 → 空格（一个或多个都当分隔符）
     t = t.replace('_', " ");
-
-    // 括号前没空格的话补一个：`此生必驾318(英语版)` → `此生必驾318 (英语版)`
-    // 只在括号前面是文字时补，避免 ` (英语版)` 变成 `  (英语版)`
-    let mut out = String::with_capacity(t.len() + 4);
-    let chars: Vec<char> = t.chars().collect();
-    for (i, c) in chars.iter().enumerate() {
-        if *c == '(' {
-            let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
-            if let Some(p) = prev {
-                if !p.is_whitespace() && p != '(' {
-                    out.push(' ');
-                }
-            } else {
-                // 开头就是括号，跳过这个空格
-            }
-        }
-        out.push(*c);
-    }
-    t = out;
 
     // 压缩连续空白
     let mut collapsed = String::with_capacity(t.len());
@@ -531,12 +515,21 @@ mod tests {
     #[test]
     fn normalizes_underscores_and_brackets() {
         assert_eq!(normalize_title("此生必驾318_英语版"), "此生必驾318 英语版");
-        assert_eq!(normalize_title("夜行【DJ版】"), "夜行 (DJ版)");
+        // 括号备注去掉括号，保留文字 —— 改名后不能再被 naming_gap 报「带括号备注」
+        assert_eq!(normalize_title("夜行【DJ版】"), "夜行 DJ版");
         assert_eq!(normalize_title("我想_有你真好"), "我想 有你真好");
-        assert_eq!(normalize_title("夜行(现场)"), "夜行 (现场)");
-        assert_eq!(normalize_title("夜行 （现场）"), "夜行 (现场)");
+        assert_eq!(normalize_title("夜行(现场)"), "夜行 现场");
+        assert_eq!(normalize_title("夜行 （现场）"), "夜行 现场");
         assert_eq!(normalize_title("已经  很规范"), "已经 很规范");
         assert_eq!(normalize_title("夜行"), "夜行");
+    }
+
+    /// 回归：改名后必须不再被 `naming_gap` 报「命名不规范」（改名结果里不能再有括号）
+    #[test]
+    fn renamed_name_passes_naming_gap() {
+        let s = song("1", "美丽的神话 (不灭亦不休)", "扎西尕尔", "C:/x/扎西尕尔 - 美丽的神话 (不灭亦不休).flac");
+        let name = build_name(&s, NameTemplate::ArtistTitle, 0).unwrap();
+        assert!(!name.contains('(') && !name.contains(')'), "改名后不该带括号: {name}");
     }
 
     /// 这条是回归测试：体检说"命名不规范"，改名就必须真的算出不同的名字。

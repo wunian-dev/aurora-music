@@ -249,6 +249,18 @@ export function TitleBar() {
             // 事件循环 → 界面没了、歌还在放、进程留在任务管理器里。
             // 后端 `quit_app` 会停音频引擎、收掉歌词窗口、结束进程。
             void (async () => {
+              // 播放记忆：退出/隐藏前立刻记录当前曲目与进度
+              try {
+                const p = usePlayer.getState();
+                const id = p.playingId || p.current()?.id || "";
+                if (id) {
+                  const st = useSettings.getState();
+                  st.set("lastSongId", id);
+                  st.set("lastPosition", Math.max(0, Math.round(p.position)));
+                }
+              } catch {
+                /* 失败不影响退出 */
+              }
               // 先把防抖中的设置写盘（音量、窗口尺寸可能刚改过），
               // 进程一退就再没机会补写。
               try {

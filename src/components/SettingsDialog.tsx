@@ -378,6 +378,23 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
 
       {tab === "lyrics" && (
         <div className="space-y-4">
+          {/* 任务栏迷你歌词条：默认开启，随托盘图标占位自动左移 */}
+          <div className="flex items-center justify-between gap-3 rounded-inner border border-white/55 bg-white/40 px-3 py-2.5">
+            <div className="min-w-0">
+              <p className="text-[12px] font-semibold text-ink">任务栏迷你歌词条</p>
+            </div>
+            <Switch
+              checked={settings.get<boolean>("taskbarMiniEnabled", true)}
+              onCheckedChange={(v) => {
+                settings.set("taskbarMiniEnabled", v);
+                void (v ? api.openMiniWindow() : api.closeMiniWindow()).catch((e) =>
+                  toast.error(`切换任务栏歌词失败：${e}`)
+                );
+              }}
+              label="任务栏迷你歌词条"
+            />
+          </div>
+
           <div>
             <p className="mb-2 text-[11.5px] font-semibold text-ink-2">配色方案</p>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">

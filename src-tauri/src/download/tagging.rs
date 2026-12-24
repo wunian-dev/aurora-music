@@ -282,6 +282,107 @@ pub fn write_cover_only(path: &str, cover: &CoverArt) -> Result<(), String> {
     Ok(())
 }
 
+/// 编辑歌曲信息：只改传进来的字段（`Some`），允许把字段清空成空串。
+///
+/// 与 `write_tags` 的区别：`write_tags` 是下载后写入（空串跳过、强制三字段一起写），
+/// 这里是用户手动编辑（只写他改过的那一项，且允许清空）。
+///
+/// 参数：
+/// - `title/artist/album`：`Some(v)` 表示用户改了这项，`v` 可以为空（清空）。
+/// - `cover`：`Some(Some(b64))` = 换封面；`Some(None)` = 清封面；`None` = 不动封面。
+///   封面 base64 可带 `data:image/...;base64,` 前缀（这里会剥掉）。
+pub fn write_edit_to_file(
+    path: &str,
+    title: Option<&str>,
+    artist: Option<&str>,
+    album: Option<&str>,
+    cover: Option<Option<&str>>,
+) -> Result<(), String> {
+    let p = Path::new(path);
+    if !p.is_file() {
+        return Err(format!("文件不存在: {path}"));
+    }
+    let mut tagged = Probe::open(p)
+        .map_err(|e| format!("打开文件失败: {e}"))?
+        .read()
+        .map_err(|e| format!("读取容器失败: {e}"))?;
+    let tag_type = tagged.primary_tag_type();
+    if tagged.primary_tag_mut().is_none() {
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    let tag = tagged
+        .primary_tag_mut()
+        .ok_or_else(|| "无法创建标签".to_string())?;
+
+    if let Some(t) = title {
+        let t = t.trim();
+        if t.is_empty() {
+            tag.remove_title();
+        } else {
+            tag.set_title(t.to_string());
+        }
+    }
+    if let Some(a) = artist {
+        let a = a.trim();
+        if a.is_empty() {
+            tag.remove_artist();
+        } else {
+            tag.set_artist(a.to_string());
+        }
+    }
+    if let Some(al) = album {
+        let al = al.trim();
+        if al.is_empty() {
+            tag.remove_album();
+        } else {
+            tag.set_album(al.to_string());
+        }
+    }
+
+    match cover {
+        None => {}
+        Some(None) => {
+            tag.remove_picture_type(PictureType::CoverFront);
+        }
+        Some(Some(raw)) => {
+            // 剥掉 data URL 前缀（前端可能传完整 data URL）
+            let b64 = raw
+                .split_once(",")
+                .map(|(_, r)| r)
+                .unwrap_or(raw)
+                .trim();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("封面数据损坏: {e}"))?;
+            if bytes.is_empty() {
+                return Err("封面数据为空".into());
+            }
+            if bytes.len() > MAX_COVER_BYTES {
+                return Err("封面超过 8MB 上限".into());
+            }
+            // 按内容嗅探图片类型（不靠文件名，像素数据最可靠）
+            let mime = http::sniff_image_mime("", "cover");
+            let mime_ty = if mime.starts_with("image/") {
+                MimeType::from_str_or_jpeg(&mime)
+            } else {
+                MimeType::Jpeg
+            };
+            tag.remove_picture_type(PictureType::CoverFront);
+            tag.push_picture(Picture::new_unchecked(
+                PictureType::CoverFront,
+                Some(mime_ty),
+                None,
+                bytes,
+            ));
+        }
+    }
+
+    tagged
+        .save_to_path(p, WriteOptions::default())
+        .map_err(|e| format!("写标签失败: {e}"))?;
+    Ok(())
+}
+
 /// 本地封面文件内嵌（导入本地曲目时用）
 #[allow(dead_code)]
 pub fn cover_from_file(path: &str) -> Option<CoverArt> {

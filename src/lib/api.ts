@@ -172,6 +172,8 @@ export const api = {
 
   writeTextFile: (path: string, content: string) =>
     invoke<void>("write_text_file", { path, content }),
+  readTextFile: (path: string) => invoke<string>("read_text_file", { path }),
+  readImageDataUrl: (path: string) => invoke<string>("read_image_data_url", { path }),
 
   // ---- 批量改名 ----
   renamePlan: (ids: string[], template: RenameTemplate) =>
@@ -189,8 +191,29 @@ export const api = {
   setCurrent: (id: string) => invoke<Snapshot>("set_current", { id }),
   attachLyric: (songId: string, path: string) =>
     invoke<Snapshot>("attach_lyric", { songId, path }),
-  updateSongMeta: (songId: string, title?: string, artist?: string) =>
-    invoke<Snapshot>("update_song_meta", { songId, title, artist }),
+  updateSongMeta: (
+    songId: string,
+    edits: {
+      title?: string;
+      artist?: string;
+      album?: string;
+      /** 新封面（base64，可带 data URL 前缀）；与 clearCover 互斥 */
+      coverBase64?: string;
+      /** true = 清除封面 */
+      clearCover?: boolean;
+      /** 新的歌词文件路径（空串 = 不改） */
+      lyricPath?: string;
+    }
+  ) =>
+    invoke<Snapshot>("update_song_meta", {
+      songId,
+      title: edits.title,
+      artist: edits.artist,
+      album: edits.album,
+      coverBase64: edits.coverBase64,
+      clearCover: edits.clearCover,
+      lyricPath: edits.lyricPath,
+    }),
 
   createPlaylist: (name: string) =>
     invoke<Snapshot>("create_playlist", { name }),
@@ -223,6 +246,12 @@ export const api = {
   toggleLyricsWindow: () => invoke<boolean>("toggle_lyrics_window"),
   /** 歌词窗口**实际**是否可见（不查缓存 —— 用户可能手动关窗） */
   lyricsWindowVisible: () => invoke<boolean>("lyrics_window_visible"),
+  openMiniWindow: () => invoke<void>("open_mini_window"),
+  closeMiniWindow: () => invoke<void>("close_mini_window"),
+  toggleMiniWindow: () => invoke<boolean>("toggle_mini_window"),
+  miniWindowVisible: () => invoke<boolean>("mini_window_visible"),
+  /** 迷你条拖动开始（暂停 watcher 重定位，走系统原生拖动） */
+  miniBeginDrag: () => invoke<void>("mini_begin_drag"),
   saveWindowSize: (width: number, height: number) =>
     invoke<void>("save_window_size", { width, height }),
 

@@ -37,11 +37,14 @@ pub struct Want {
     pub lyric: bool,
     #[serde(default)]
     pub cover: bool,
+    /// 补标签（缺专辑 / 缺歌手时写回文件标签）
+    #[serde(default)]
+    pub tag: bool,
 }
 
 impl Want {
     fn any(&self) -> bool {
-        self.lyric || self.cover
+        self.lyric || self.cover || self.tag
     }
 }
 
@@ -82,6 +85,28 @@ pub struct ScanResult {
     pub total: usize,
 }
 
+/// 一个平台候选（同一首歌可能在多平台搜到多条）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Candidate {
+    pub source: String,
+    pub source_id: String,
+    pub track_id: String,
+    pub found_title: String,
+    pub found_artist: String,
+    pub found_album: String,
+    pub duration_delta_ms: u64,
+    pub found_duration_secs: u64,
+    pub score: f32,
+    pub confidence: String,
+    pub has_lyric: bool,
+    pub has_cover: bool,
+    /// 封面 URL（前端可按需展示缩略图；空 = 无封面）
+    pub cover_url: String,
+    /// 歌词预览（前 8 行，让用户肉眼判断对不对得上）
+    pub lyric_preview: String,
+}
+
 /// 一首歌的匹配结果（前端表格一行）
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +132,8 @@ pub struct MatchItem {
     pub will_write_lyric: bool,
     pub will_write_cover: bool,
     pub note: String,
+    /// 全部候选（多平台合并排序，前端可展开查看并点选）
+    pub candidates: Vec<Candidate>,
 }
 
 /// 写回一项的请求
@@ -118,6 +145,9 @@ pub struct ApplyItem {
     pub track_id: String,
     pub want_lyric: bool,
     pub want_cover: bool,
+    /// 补标签（只有本地缺的字段才会写，已存在的不动）
+    #[serde(default)]
+    pub want_tag: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +157,8 @@ pub struct ApplyItemResult {
     pub ok: bool,
     pub wrote_lyric: bool,
     pub wrote_cover: bool,
+    /// 是否补写了标签（歌手/专辑）
+    pub wrote_tag: bool,
     pub lyric_path: String,
     pub message: String,
 }
@@ -174,7 +206,9 @@ pub fn should_process(item: &ScanItem, want: Want, overwrite: bool) -> bool {
     }
     let lyric_need = want.lyric && (overwrite || !item.has_lyric);
     let cover_need = want.cover && (overwrite || !item.has_cover);
-    lyric_need || cover_need
+    // 标签：want.tag 开着就处理（缺专辑由 music 库判定，ScanItem 只带 hasArtist）
+    let tag_need = want.tag;
+    lyric_need || cover_need || tag_need
 }
 
 /// 现在（去看磁盘）还缺哪些项。返回 `(缺歌词, 缺封面)`。
@@ -256,20 +290,31 @@ fn score(
     } else {
         0
     };
-    // 🔴 时长差过大必须是**否决项**，不能只是扣分。
-    // 只扣分的话「歌名歌手全对、时长差 200 秒」仍能拿到 0.85，
-    // 会被当成高置信度自动勾选 —— 那是另一个版本（现场 / 伴奏）。
+    // 时长差不再否决（用户拍板：让用户看到内容自行判断）。
+    // 但它仍要影响置信度：差太多只降档、绝不让它自动勾选。
     let dur_score = if duration_ms == 0 || found_secs == 0 {
         0.5 // 未知时长：给中性分，不奖励也不惩罚
+    } else if delta > MAX_DURATION_DELTA_MS * 2 {
+        0.0 // 差太远：最低分（仍保留候选，交给用户判断）
     } else if delta > MAX_DURATION_DELTA_MS {
-        return (0.0, delta);
+        0.2
     } else {
-        1.0 - (delta as f32 / MAX_DURATION_DELTA_MS as f32)
+        1.0 - (delta as f32 / (MAX_DURATION_DELTA_MS * 2) as f32)
     };
-    (ts * 0.55 + asim * 0.30 + dur_score * 0.15, delta)
+    let mut s = ts * 0.55 + asim * 0.30 + dur_score * 0.15;
+    // 时长差超阈值时封顶在 mid 档以下（0.73 < HIGH_CONFIDENCE 0.74）：
+    // 歌名歌手全对也不行 —— 另一个版本（现场/伴奏/剪辑）不能被自动勾选。
+    if duration_ms > 0 && found_secs > 0 && delta > MAX_DURATION_DELTA_MS {
+        s = s.min(HIGH_CONFIDENCE - 0.01);
+    }
+    (s, delta)
 }
 
-/// 给一首歌找最佳匹配。`creds` 用于登录态搜索。
+/// 给一首歌找匹配：返回多平台候选（合并按分数降序），并探测每条候选的
+/// 歌词预览与封面 URL —— 让用户看到内容后自行判断，不做硬否决。
+///
+/// 改成候选列表后仍然返回 `Option<MatchItem>`：
+/// 主字段（source / found_* / score / has_*) 就是最高分那条，兼容旧前端。
 pub fn match_one(
     title: &str,
     artist: &str,
@@ -281,8 +326,10 @@ pub fn match_one(
     } else {
         format!("{title} {artist}")
     };
-    let resp = search::search_all_with(&query, Quality::Lossless, 5, creds);
-    let mut best: Option<MatchItem> = None;
+    let resp = search::search_all_with(&query, Quality::Lossless, 6, creds);
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    // 按相似度过滤：明显不相关的（歌名+歌手都对不上）不展示，否则展开列表全是噪音。
     for r in resp.results {
         let (s, delta) = score(
             title,
@@ -292,66 +339,138 @@ pub fn match_one(
             &r.artist,
             r.duration_secs as u64,
         );
-        if delta > 0 && delta > MAX_DURATION_DELTA_MS {
+        // 歌名相似度与歌手相似度决定是否算候选（分数 >= 0.25 就留，交给用户判断）
+        if s < 0.25 {
             continue;
         }
-        if best.as_ref().map(|b| s > b.score).unwrap_or(true) {
-            let (has_lyric, has_cover) = probe_detail(&r.source_id, &r.track_id, creds);
-            best = Some(MatchItem {
-                id: String::new(),
-                title: title.to_string(),
-                artist: artist.to_string(),
-                source: r.source_name.clone(),
-                source_id: r.source_id.clone(),
-                track_id: r.track_id.clone(),
-                found_title: r.title.clone(),
-                found_artist: r.artist.clone(),
-                duration_delta_ms: delta,
-                found_duration_secs: r.duration_secs as u64,
-                score: s,
-                confidence: if s >= HIGH_CONFIDENCE {
-                    "high".into()
-                } else if s >= 0.45 {
-                    "mid".into()
-                } else {
-                    "low".into()
-                },
-                has_lyric,
-                has_cover,
-                will_write_lyric: false,
-                will_write_cover: false,
-                note: String::new(),
-            });
-        }
+        let detail = probe_detail(&r.source_id, &r.track_id, creds);
+        candidates.push(Candidate {
+            source: r.source_name.clone(),
+            source_id: r.source_id.clone(),
+            track_id: r.track_id.clone(),
+            found_title: r.title.clone(),
+            found_artist: r.artist.clone(),
+            found_album: r.album.clone(),
+            duration_delta_ms: delta,
+            found_duration_secs: r.duration_secs as u64,
+            score: s,
+            confidence: if s >= HIGH_CONFIDENCE {
+                "high".into()
+            } else if s >= 0.45 {
+                "mid".into()
+            } else {
+                "low".into()
+            },
+            has_lyric: detail.0,
+            has_cover: detail.1,
+            cover_url: detail.2,
+            lyric_preview: detail.3,
+        });
     }
-    best
+
+    // 合并排序：分数降序；同分时优先有歌词/封面的
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.has_lyric.cmp(&a.has_lyric))
+            .then_with(|| b.has_cover.cmp(&a.has_cover))
+    });
+    if candidates.is_empty() {
+        return None;
+    }
+    let best = candidates[0].clone();
+    Some(MatchItem {
+        id: String::new(),
+        title: title.to_string(),
+        artist: artist.to_string(),
+        source: best.source,
+        source_id: best.source_id,
+        track_id: best.track_id,
+        found_title: best.found_title,
+        found_artist: best.found_artist,
+        duration_delta_ms: best.duration_delta_ms,
+        found_duration_secs: best.found_duration_secs,
+        score: best.score,
+        confidence: best.confidence,
+        has_lyric: best.has_lyric,
+        has_cover: best.has_cover,
+        will_write_lyric: false,
+        will_write_cover: false,
+        note: String::new(),
+        candidates,
+    })
 }
 
-/// 轻量探测：这条命中有没有歌词 / 封面。
-///
-/// 走 `resolve_track` 会把整条流地址都解析出来，比较重；
-/// 但 adapter 没有「只问歌词」的接口，只能借用它。命中的数量不大
-/// （只对每首歌的最佳候选探测一次），可以接受。
+/// 探测结果：`(有歌词, 有封面, 封面 URL, 歌词预览前 8 行)`
 fn probe_detail(
     source_id: &str,
     track_id: &str,
     creds: &[crate::download::credential::PlatformCredential],
-) -> (bool, bool) {
+) -> (bool, bool, String, String) {
     let Ok(client) = http::client() else {
-        return (false, false);
+        return (false, false, String::new(), String::new());
     };
     let list = adapters::registry_with(creds);
     let Some(adapter) = list.iter().find(|a| a.key() == source_id) else {
-        return (false, false);
+        return (false, false, String::new(), String::new());
     };
     let chain = crate::download::types::normalize_chain(&[Quality::Lossless]);
     match adapter.resolve_track(&client, track_id, &chain) {
-        Ok(remote) => (
-            !remote.lyric_text.trim().is_empty(),
-            !remote.cover_url.trim().is_empty(),
-        ),
-        Err(_) => (false, false),
+        Ok(remote) => {
+            let lyric_preview = lyric_preview_of(&remote.lyric_text);
+            (
+                !remote.lyric_text.trim().is_empty(),
+                !remote.cover_url.trim().is_empty(),
+                remote.cover_url.clone(),
+                lyric_preview,
+            )
+        }
+        Err(_) => (false, false, String::new(), String::new()),
     }
+}
+
+/// 取歌词原文前几行做预览（去掉时间轴标签，最多 8 行，120 字）
+fn lyric_preview_of(lyric: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in lyric.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 去掉 [mm:ss.xx] 这类时间轴前缀
+        let text = strip_time_tag(trimmed);
+        if text.is_empty() {
+            continue;
+        }
+        out.push(text);
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    let joined = out.join(" / ");
+    joined.chars().take(120).collect()
+}
+
+/// 去掉行首的 `[..]` 时间轴标签（可能有多个，如 `[00:01.00][00:02.00]`）
+fn strip_time_tag(line: &str) -> String {
+    let mut s = line;
+    loop {
+        if !s.starts_with('[') {
+            break;
+        }
+        let Some(end) = s.find(']') else { break };
+        let inside = &s[1..end];
+        // 时间轴形如 00:12.34 / 0:00
+        let is_time = inside
+            .split([':', '.'])
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        if !is_time {
+            break;
+        }
+        s = s[end + 1..].trim_start();
+    }
+    s.trim().to_string()
 }
 
 // ---------------------------------------------------------------- 写回
@@ -479,6 +598,24 @@ fn fetch_lyric(
     Ok(remote.lyric_text)
 }
 
+/// 手动编辑歌曲信息：直接写回文件标签（转发到 tagging::write_edit_to_file）。
+/// `cover`: `Some(Some(b64))` 换封面 / `Some(None)` 清封面 / `None` 不动。
+pub fn write_meta_to_file(
+    audio_path: &str,
+    title: Option<&str>,
+    artist: Option<&str>,
+    album: Option<&str>,
+    cover: Option<Option<String>>,
+) -> Result<(), String> {
+    tagging::write_edit_to_file(
+        audio_path,
+        title,
+        artist,
+        album,
+        cover.as_ref().map(|c| c.as_deref()),
+    )
+}
+
 /// 应用一项
 pub fn apply_one(
     audio_path: &str,
@@ -490,6 +627,7 @@ pub fn apply_one(
         ok: false,
         wrote_lyric: false,
         wrote_cover: false,
+        wrote_tag: false,
         lyric_path: String::new(),
         message: String::new(),
     };
@@ -516,14 +654,77 @@ pub fn apply_one(
             Err(e) => msgs.push(format!("封面失败：{e}")),
         }
     }
+    if req.want_tag {
+        match write_missing_tags(audio_path, &req.source_id, &req.track_id, creds) {
+            Ok(n) if n > 0 => {
+                result.wrote_tag = true;
+                msgs.push(format!("标签已补 {n} 项"));
+            }
+            Ok(_) => msgs.push("标签已齐全，无需补".into()),
+            Err(e) => msgs.push(format!("标签失败：{e}")),
+        }
+    }
 
-    result.ok = result.wrote_lyric || result.wrote_cover;
+    result.ok = result.wrote_lyric || result.wrote_cover || result.wrote_tag;
     result.message = if msgs.is_empty() {
         "没有需要写入的内容".into()
     } else {
         msgs.join(" · ")
     };
     result
+}
+
+/// 补写本地的**缺失**标签（只填空字段，已有值不动）。
+/// 返回补了几项（0 = 本来就齐）。
+fn write_missing_tags(
+    audio_path: &str,
+    source_id: &str,
+    track_id: &str,
+    creds: &[crate::download::credential::PlatformCredential],
+) -> Result<usize, String> {
+    let client = http::client().map_err(|e| e.message())?;
+    let list = adapters::registry_with(creds);
+    let adapter = list
+        .iter()
+        .find(|a| a.key() == source_id)
+        .ok_or_else(|| format!("未知音源 {source_id}"))?;
+    let chain = crate::download::types::normalize_chain(&[Quality::Lossless]);
+    let remote = adapter
+        .resolve_track(&client, track_id, &chain)
+        .map_err(|e| e.message())?;
+
+    // 读本地已有标签
+    let existing = tagging::read_track_meta(audio_path).ok_or_else(|| "读不到本地标签".to_string())?;
+    let mut filled = 0usize;
+    let mut title = String::new();
+    let mut artist = String::new();
+    let mut album = String::new();
+    if existing.title.as_deref().unwrap_or("").trim().is_empty() && !remote.name.trim().is_empty() {
+        title = remote.name.trim().to_string();
+        filled += 1;
+    }
+    if existing.artist.as_deref().unwrap_or("").trim().is_empty() && !remote.artist.trim().is_empty() {
+        artist = remote.artist.trim().to_string();
+        filled += 1;
+    }
+    if existing.album.as_deref().unwrap_or("").trim().is_empty() && !remote.album.trim().is_empty() {
+        album = remote.album.trim().to_string();
+        filled += 1;
+    }
+    if filled == 0 {
+        return Ok(0);
+    }
+    tagging::write_tags(
+        audio_path,
+        &tagging::TagPayload {
+            title: &title,
+            artist: &artist,
+            album: &album,
+            track_no: None,
+            cover: None,
+        },
+    )?;
+    Ok(filled)
 }
 
 #[cfg(test)]
@@ -565,16 +766,34 @@ mod tests {
     }
 
     #[test]
-    fn score_rejects_long_duration_gap() {
+    fn score_downgrades_long_duration_gap() {
         let (s, delta) = score("夜行", "五年", 200_000, "夜行", "五年", 400);
         assert!(delta > MAX_DURATION_DELTA_MS);
-        assert!(s < HIGH_CONFIDENCE);
+        // 时长差不再硬否决：仍给分（可被用户看到），但必须低于高置信度
+        assert!(s < HIGH_CONFIDENCE, "时长差太大不能自动勾选，实际 {s}");
+        assert!(s > 0.0, "仍应保留候选给用户判断");
     }
 
     #[test]
     fn score_prefers_exact_pair() {
         let (s, _) = score("夜行", "五年", 200_000, "夜行", "五年", 200);
         assert!(s >= HIGH_CONFIDENCE);
+    }
+
+    #[test]
+    fn lyric_preview_strips_time_tags() {
+        let raw = "[00:01.00]第一行歌词\n[00:05.20][00:08.00]第二行\n\n[00:12.00]第三行";
+        let p = lyric_preview_of(raw);
+        assert!(p.contains("第一行歌词"), "{p}");
+        assert!(!p.contains("[00:"), "预览不应带时间轴: {p}");
+        assert!(p.contains("第二行"), "{p}");
+    }
+
+    #[test]
+    fn lyric_preview_limits_lines() {
+        let raw: String = (0..20).map(|i| format!("[00:{:02}.00]行的内容{i}\n", i)).collect();
+        let p = lyric_preview_of(&raw);
+        assert_eq!(p.split(" / ").count(), 8, "{p}");
     }
 
     #[test]

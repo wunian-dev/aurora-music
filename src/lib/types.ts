@@ -394,6 +394,8 @@ export interface DeleteReport {
 export interface EnrichWant {
   lyric: boolean;
   cover: boolean;
+  /** 补标签（缺专辑/缺歌手时写回文件标签） */
+  tag?: boolean;
 }
 
 export interface EnrichScanRequest {
@@ -420,6 +422,26 @@ export interface EnrichScanResult {
 
 export type EnrichConfidence = "high" | "mid" | "low" | "none";
 
+/** 一个平台候选（同一首歌可在多平台搜到多条，合并排序） */
+export interface EnrichCandidate {
+  source: string;
+  sourceId: string;
+  trackId: string;
+  foundTitle: string;
+  foundArtist: string;
+  foundAlbum: string;
+  durationDeltaMs: number;
+  foundDurationSecs: number;
+  score: number;
+  confidence: EnrichConfidence;
+  hasLyric: boolean;
+  hasCover: boolean;
+  /** 封面 URL（空 = 无封面） */
+  coverUrl: string;
+  /** 歌词预览（前 8 行） */
+  lyricPreview: string;
+}
+
 export interface EnrichMatch {
   id: string;
   title: string;
@@ -438,6 +460,8 @@ export interface EnrichMatch {
   willWriteLyric: boolean;
   willWriteCover: boolean;
   note: string;
+  /** 全部候选（合并排序，前端可展开查看并点选） */
+  candidates: EnrichCandidate[];
 }
 
 export interface EnrichApplyItem {
@@ -446,6 +470,7 @@ export interface EnrichApplyItem {
   trackId: string;
   wantLyric: boolean;
   wantCover: boolean;
+  wantTag?: boolean;
 }
 
 export interface EnrichApplyItemResult {
@@ -453,6 +478,7 @@ export interface EnrichApplyItemResult {
   ok: boolean;
   wroteLyric: boolean;
   wroteCover: boolean;
+  wroteTag?: boolean;
   lyricPath: string;
   message: string;
 }
@@ -475,7 +501,8 @@ export type HealthDimKey =
   | "duplicate"
   | "tags"
   | "quality"
-  | "media"
+  | "lyric"
+  | "cover"
   | "naming";
 
 export interface HealthIssue {

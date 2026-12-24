@@ -24,6 +24,9 @@ pub struct OutputHandle {
     pub frames_served: Arc<AtomicU64>,
     /// cpal 报告的错误回调次数
     pub error_count: Arc<AtomicU64>,
+    /// 输出回调欠载（ring 取空补静音）次数。Win11 共享模式下系统调度抖动
+    /// 会让小缓冲偶发欠载；cpal 不报错，必须自己留痕。
+    pub underrun_count: Arc<AtomicU64>,
     /// cpal::Stream 不是 Send，只能在创建它的线程上用。
     /// 因此整个 Engine 的所有权和调用都在同一个线程（Tauri 命令线程池里
     /// 由 Mutex 串行化），不跨线程移动。
@@ -170,12 +173,15 @@ pub fn spawn_output(
             }
         }
     }
-    // 缓冲尽量小：延迟低，独占模式外面也没有系统混音器垫缓冲
-    cfg.buffer_size = cpal::BufferSize::Default;
+    // 🔴 Win11 共享模式下系统混音器调度抖动更大，默认缓冲（实测 ~2112 槽 ≈ 22ms）
+    //    在打开其他软件瞬间容易被打穿 → 偶发欠载补静音（听感像视频卡顿）。
+    //    共享模式显式给 1920 帧（≈40ms @48k）提升抗抖动余量；建流失败则回退默认。
+    cfg.buffer_size = cpal::BufferSize::Fixed(1920);
 
     let channels = cfg.channels as usize;
     let frames_served = Arc::new(AtomicU64::new(0));
     let error_count = Arc::new(AtomicU64::new(0));
+    let underrun_count = Arc::new(AtomicU64::new(0));
     let sample_rate = cfg.sample_rate.0;
     let alive = Arc::new(AtomicBool::new(true));
 
@@ -184,8 +190,12 @@ pub fn spawn_output(
                  alive: Arc<AtomicBool>,
                  flags: Arc<CallbackFlags>,
                  served: Arc<AtomicU64>,
-                 errors: Arc<AtomicU64>|
+                 errors: Arc<AtomicU64>,
+                 underruns: Arc<AtomicU64>,
+                 buf_size: cpal::BufferSize|
      -> Result<cpal::Stream, String> {
+        let mut cfg = cfg.clone();
+        cfg.buffer_size = buf_size;
         let err_alive = alive.clone();
         let on_error = move |e| {
             errors.fetch_add(1, Ordering::Relaxed);
@@ -203,6 +213,7 @@ pub fn spawn_output(
                     let served = served.clone();
                     let mut first = true;
                     let flags_cb = flags.clone();
+                    let underruns_cb = underruns.clone();
                     move |out: &mut [f32], _| {
                         if first {
                             first = false;
@@ -217,6 +228,20 @@ pub fn spawn_output(
                         let n = fill_f32(&mut consumer, out, &flags, cb_channels);
                         served.fetch_add(n as u64, Ordering::Relaxed);
                         flags.frames_out.fetch_add(n as u64, Ordering::Release);
+                        // 欠载留痕：暂停/排空时补静音是预期，不计入
+                        if !flags_cb.paused.load(Ordering::Relaxed)
+                            && !flags_cb.drain.load(Ordering::Relaxed)
+                            && (n as usize) * cb_channels < out.len()
+                        {
+                            let c = underruns_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                            if c == 1 || c % 10 == 0 {
+                                crate::logger::log(&format!(
+                                    "⚠ 输出欠载第 {c} 次：补静音 {} / {} 槽",
+                                    out.len() - (n as usize) * cb_channels,
+                                    out.len()
+                                ));
+                            }
+                        }
                     }
                 },
                         on_error,
@@ -236,6 +261,7 @@ pub fn spawn_output(
                     // 抖动器挂在回调闭包里：xorshift 有状态，必须在输出线程独占持有。
                     let mut dither = crate::pcm_scale::Dither16::new();
                     let flags_cb2 = flags.clone();
+                    let underruns_cb2 = underruns.clone();
                     move |out: &mut [i16], _| {
                         if first2 {
                             first2 = false;
@@ -249,6 +275,19 @@ pub fn spawn_output(
                         let n = fill_i16(&mut consumer, out, &flags, cb_channels, &mut dither);
                         served2.fetch_add(n as u64, Ordering::Relaxed);
                         flags.frames_out.fetch_add(n as u64, Ordering::Release);
+                        if !flags_cb2.paused.load(Ordering::Relaxed)
+                            && !flags_cb2.drain.load(Ordering::Relaxed)
+                            && (n as usize) * cb_channels < out.len()
+                        {
+                            let c = underruns_cb2.fetch_add(1, Ordering::Relaxed) + 1;
+                            if c == 1 || c % 10 == 0 {
+                                crate::logger::log(&format!(
+                                    "⚠ 输出欠载(i16)第 {c} 次：补静音 {} / {} 槽",
+                                    out.len() - (n as usize) * cb_channels,
+                                    out.len()
+                                ));
+                            }
+                        }
                     }
                 },
                         on_error,
@@ -266,6 +305,8 @@ pub fn spawn_output(
         flags.clone(),
         frames_served.clone(),
         error_count.clone(),
+        underrun_count.clone(),
+        cfg.buffer_size,
     )?;
     stream
         .play()
@@ -273,8 +314,8 @@ pub fn spawn_output(
 
     // 关键诊断：设备是否真的按请求的采样率开了流
     crate::logger::log(&format!(
-        "输出流已开启: device={} rate={} ch={} format={:?}",
-        actual_name, rate, cfg.channels, sample_format
+        "输出流已开启: device={} rate={} ch={} format={:?} buffer={:?}",
+        actual_name, rate, cfg.channels, sample_format, cfg.buffer_size
     ));
 
     // 诊断线程：每秒记一次「回调送出了多少帧」。
@@ -282,6 +323,7 @@ pub fn spawn_output(
     {
         let served_log = frames_served.clone();
         let errors_log = error_count.clone();
+        let underruns_log = underrun_count.clone();
         let flags_log = flags.clone();
         std::thread::Builder::new()
             .name("aurora-out-monitor".into())
@@ -292,6 +334,7 @@ pub fn spawn_output(
                     std::thread::sleep(std::time::Duration::from_millis(1000));
                     let now = served_log.load(Ordering::Relaxed);
                     let errs = errors_log.load(Ordering::Relaxed);
+                    let unders = underruns_log.load(Ordering::Relaxed);
                     // 暂停期间帧数不涨是预期行为，不报警
                     if flags_log.paused.load(Ordering::Relaxed) {
                         quiet = 0;
@@ -312,6 +355,9 @@ pub fn spawn_output(
                     if errs > 0 {
                         crate::logger::log(&format!("输出错误累计 {errs} 次，帧 {now}"));
                     }
+                    if unders > 0 {
+                        crate::logger::log(&format!("输出欠载累计 {unders} 次，帧 {now}"));
+                    }
                 }
             })
             .ok();
@@ -325,6 +371,7 @@ pub fn spawn_output(
         stream: Some(stream),
         frames_served,
         error_count,
+        underrun_count,
         alive,
         _marker: std::marker::PhantomData,
     })

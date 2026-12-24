@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, ChevronsUpDown, Disc3, GripVertical, ListMusic, MoreHorizontal, Pause, Play, Plus, Search, Trash2, FolderSearch, FileMusic, Sparkles, X, FileX2, Cloud } from "lucide-react";
+import { ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, ChevronsUpDown, Disc3, Download, GripVertical, ListMusic, MoreHorizontal, Pause, PenLine, Play, Plus, Search, Trash2, FolderSearch, FileMusic, Sparkles, X, FileX2, Cloud } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { createPortal } from "react-dom";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -31,11 +31,14 @@ interface SortState {
 export function QueuePanel({
   onOpenDownload,
   onOpenEnrich,
+  onEditSongInfo,
 }: {
   /** 传回触发按钮本身，弹窗以它为锚点「长出来 / 缩回去」 */
   onOpenDownload(anchor?: HTMLElement, tab?: DownloadTab): void;
   /** 补全歌词与封面；传空数组 = 整库 */
   onOpenEnrich(ids: string[]): void;
+  /** 编辑歌曲信息（右键菜单入口） */
+  onEditSongInfo(songs: Song[]): void;
 }) {
   const songs = usePlayer((s) => s.queue);
   const currentSong = usePlayer((s) => s.current());
@@ -92,6 +95,26 @@ export function QueuePanel({
     else next = { key: null, asc: true };
     setSortAndPersist(next);
   };
+  // 列表正序 / 倒序（独立持久化，与表头排序互不干扰；仅默认顺序生效）。
+  // 倒序只反转显示：序号与拖拽落盘都仍以真实正序 songs 为准。
+  const [listDesc, setListDesc] = useState(false);
+  const descSynced = useRef(false);
+  useEffect(() => {
+    if (descSynced.current) return;
+    const d = settings.get<boolean>("listDesc", false);
+    if (d) {
+      descSynced.current = true;
+      setListDesc(d);
+    }
+  }, [settings]);
+  const toggleDesc = () => {
+    const next = !listDesc;
+    setListDesc(next);
+    settings.set("listDesc", next);
+    // 切到倒序时新歌在最顶上，滚回顶部才看得到
+    if (listRef.current) listRef.current.scrollTop = 0;
+  };
+
   const [deleting, setDeleting] = useState<Song[]>([]);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
@@ -119,8 +142,9 @@ export function QueuePanel({
   const reorderSongs = useApp((s) => s.reorderSongs);
   const [dragFrom, setDragFrom] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<{ id: string; pos: "before" | "after" } | null>(null);
-  // 虚拟「在线音乐」是实时过滤视图，拖它不会写回全局顺序 → 禁用拖拽手柄。
-  const canDrag = !query.trim() && !sort.key && currentId !== ONLINE_ID;
+  // 虚拟「在线音乐」页也支持拖排序：后端 reorder_songs 只重排在线歌在
+  // d.songs 中的相对顺序、按原槽位回填，本地歌位置不动。
+  const canDrag = !query.trim() && !sort.key;
 
   // 列表滚动容器：拖拽自动滚动每帧改它的 scrollTop（见下方 autoScroll）。
   const listRef = useRef<HTMLDivElement>(null);
@@ -318,32 +342,39 @@ export function QueuePanel({
         }
       });
     }
+    // 倒序只作用于默认顺序（表头排序自带升降序）。搜索时同样跟随倒序，
+    // 但 canDrag 已禁用搜索态拖拽，不会出现显示与落盘错位。
+    if (listDesc && !sort.key) list = [...list].reverse();
     return list;
-  }, [songs, query, sort]);
+  }, [songs, query, sort, listDesc]);
 
   const totalMs = useMemo(() => songs.reduce((acc, s) => acc + (s.duration || 0), 0), [songs]);
 
   // ---- 拖拽落盘 ----
   //
-  // 只重排**可见的前 MAX_ROWS 首**（跟渲染一致）。后端会把没提到的
-  // 部分按原相对顺序补回尾部，所以 400+ 首的歌单不会丢歌。
+  // 🔴 始终以**完整正序**（songs = 真实队列顺序）落盘，正序/倒序共用同一套逻辑：
+  //    ① 倒序显示时「目标行上方」= 正序中「目标行之后」，所以要翻转落点；
+  //    ② 只传可见前 MAX_ROWS 首在倒序下会取到正序的尾部 400 首，
+  //       后端会把未提到的前 N-400 首补到末尾 → 整份歌单乱序。
+  //       传完整正序 id 列表后，rearrange_ids 原样保留其余所有位置。
   const dropAt = (targetId: string, pos: "before" | "after") => {
     const fromId = dragFrom;
     setDragFrom(null);
     setDragOver(null);
     if (!fromId || fromId === targetId) return;
 
-    // 以「可见列表」为准（与 UI 显示顺序一致）
-    const visible = filtered.slice(0, MAX_ROWS);
-    const ids = visible.map((s) => s.id);
+    const ids = songs.map((s) => s.id);
     const from = ids.indexOf(fromId);
     const target = ids.indexOf(targetId);
     if (from < 0 || target < 0) return;
 
+    const effectivePos =
+      listDesc && !sort.key ? (pos === "before" ? "after" : "before") : pos;
+
     // 先摘出被拖的那首，再插到目标的前/后
     ids.splice(from, 1);
     const t = ids.indexOf(targetId);
-    ids.splice(pos === "before" ? t : t + 1, 0, fromId);
+    ids.splice(effectivePos === "before" ? t : t + 1, 0, fromId);
 
     void reorderSongs(currentId, ids);
   };
@@ -433,10 +464,10 @@ export function QueuePanel({
       document.removeEventListener("pointerup", onUp);
       document.removeEventListener("pointercancel", onCancel);
     };
-    // dropAt 依赖 filtered/currentId/reorderSongs，每次渲染重建没关系 ——
+    // dropAt 依赖 songs/listDesc/sort/currentId/reorderSongs，每次渲染重建没关系 ——
     // 拖拽期间列表不会变，用到的都是当次渲染的闭包值。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dragFrom, dragOver, filtered, currentId, reorderSongs]);
+  }, [dragFrom, dragOver, filtered, currentId, reorderSongs, songs, listDesc, sort]);
 
   const doImportFiles = async () => {
     const picked = await openDialog({
@@ -456,10 +487,36 @@ export function QueuePanel({
     if (typeof picked === "string") await importFolder(picked);
   };
 
+  /** 在线歌一键下载：复用搜索页的 resolveTrack → downloadEnqueue，不弹窗、不重新搜索。 */
+  const downloadOnlineSong = async (song: Song) => {
+    const meta = song.online;
+    if (!meta) return;
+    try {
+      // 不传 preferred → 后端按当前下载设置（downloadQuality）取链并自动降级
+      const remote = await api.resolveTrack(meta.sourceId, meta.trackId, undefined, {
+        name: song.title,
+        artist: song.artist,
+        album: song.album,
+        durationSecs: song.duration > 0 ? Math.round(song.duration / 1000) : undefined,
+      });
+      await api.downloadEnqueue(remote);
+      toast.info(`已加入下载队列：${song.title}`);
+    } catch (err) {
+      toast.error(`加入下载队列失败：${err}`);
+    }
+  };
+
   const rowMenu = (e: React.MouseEvent, song: Song) => {
     const inPlaylist = currentId !== LIBRARY_ID && currentId !== ONLINE_ID;
     menu.open(e, [
       { label: "播放", icon: <Play size={13} />, onSelect: () => void playIndex(songs.findIndex((s) => s.id === song.id)) },
+      ...(song.online
+        ? [{
+            label: "下载到本地",
+            icon: <Download size={13} />,
+            onSelect: () => void downloadOnlineSong(song),
+          }]
+        : []),
       {
         label: "添加到歌单",
         icon: <Plus size={13} />,
@@ -473,6 +530,7 @@ export function QueuePanel({
           onSelect: () => void addToPlaylist(p.id, [song.id]),
         })),
       },
+      { label: "编辑歌曲信息…", icon: <PenLine size={13} />, onSelect: () => onEditSongInfo([song]) },
       { label: "关联歌词文件…", icon: <FileMusic size={13} />, onSelect: () => void pickLyricFor(song) },
       { label: "补全歌词与封面…", icon: <Sparkles size={13} />, onSelect: () => onOpenEnrich([song.id]) },
       { label: "在文件夹中显示", icon: <FolderSearch size={13} />, onSelect: () => void api.revealPath(song.filepath) },
@@ -491,8 +549,8 @@ export function QueuePanel({
         onSelect: () => void removeSongs([song.id]),
       },
       {
-        // 🔴 与上一项是两个动作：这一项会把文件送进回收站
-        label: "删除本地文件…",
+        // 🔴 与上一项是两个动作：本地歌 → 文件进回收站；在线歌 → 直接清本地缓存（不进回收站）
+        label: song.online ? "清除本地缓存…" : "删除本地文件…",
         icon: <FileX2 size={13} />,
         danger: true,
         onSelect: () => setDeleting([song]),
@@ -719,7 +777,23 @@ export function QueuePanel({
           行内不显示歌手（在悬停浮层里），但表头给一个"歌手"入口：
           按歌手排序是真实需求，不需要为此在行里多占一列。 */}
       <div className="mt-1 flex h-6 shrink-0 items-center gap-2 px-4 text-[10px] font-semibold text-ink-3">
-        <span className="w-7 shrink-0" />
+        <button
+          className={cn(
+            "icon-btn h-5 w-7 shrink-0",
+            listDesc && !sort.key && "text-accent-deep"
+          )}
+          disabled={Boolean(sort.key)}
+          onClick={toggleDesc}
+          title={
+            sort.key
+              ? "先取消表头排序再切换正序 / 倒序"
+              : listDesc
+                ? "当前倒序 · 点击切回正序"
+                : "当前正序 · 点击切换倒序"
+          }
+        >
+          <ArrowDownUp size={11} strokeWidth={2.3} />
+        </button>
         <SortHeader
           label="标题"
           active={sort.key === "title"}
@@ -772,7 +846,7 @@ export function QueuePanel({
           </div>
         ) : (
           <div className="flex flex-col gap-0.5 pb-2">
-            {filtered.slice(0, MAX_ROWS).map((song, i) => {
+            {filtered.slice(0, MAX_ROWS).map((song) => {
               const isCurrent = currentSong?.id === song.id;
               // 插入指示线：拖到这一行时，看落点在它上方还是下方
               const overPos = dragOver?.id === song.id ? dragOver.pos : null;
@@ -780,9 +854,10 @@ export function QueuePanel({
                 <SongRow
                   key={song.id}
                   song={song}
-                  // 序号 = 视图位置。排序后它与实际播放队列的顺序不同 ——
-                  // 这是表格惯例（点击仍按 id 定位到真实队列位置，不会播错歌）。
-                  num={i + 1}
+                  // 序号 = 真实正序位置（songs 下标 + 1）：
+                  // 倒序显示时从上到下是 N…1，序号与正序严格一一对应，
+                  // 拖动落盘后直接对照序号即可确认顺序。
+                  num={songs.findIndex((s) => s.id === song.id) + 1}
                   active={isCurrent}
                   playing={isCurrent && playing}
                   onPlay={() => {
@@ -920,18 +995,32 @@ function SongRow({
   /** 是否允许弹悬停详情（拖拽中为 false —— 否则扫过的行会叠一堆卡片） */
   hoverEnabled: boolean;
 }) {
-  // 悬停详情：鼠标停留 220ms 才出，避免扫过列表时闪
+  // 悬停详情：鼠标停留 220ms 才出，避免扫过列表时闪。
+  // 🔴 浮层（睡眠定时/音效等）打开时一律不弹：
+  //    浮层带 backdrop-blur + 遮罩，鼠标"看起来在列表上"其实被遮罩挡着，
+  //    React 的 mouseEnter 仍会按几何位置命中 → 详情卡弹出来却收不回去
+  //    （遮罩 pointer-events-none，行永远收不到 mouseleave），一直挂着遮挡视觉。
   const hasCover = useHasCover(song.filepath);
   const [hover, setHover] = useState<{ x: number; y: number } | null>(null);
   const timer = useRef<number>(0);
+
+  /** 有任何全局浮层（睡眠定时等）打开时，禁止悬停详情 */
+  const overlayBlocking = () =>
+    document.documentElement.dataset.sleepOpen === "1" ||
+    document.documentElement.dataset.overlayOpen === "1";
+
   const showDetail = (e: React.MouseEvent) => {
     // 拖拽中不弹详情：鼠标从一行扫到另一行时，每行都会起一个 220ms 定时器，
     // 又都不会触发 mouseleave → 定时器全到期 → 一堆卡片叠在屏幕上
     // （用户实测截图）。hoverEnabled 为 false 时直接不排定时器。
-    if (!hoverEnabled) return;
+    if (!hoverEnabled || overlayBlocking()) return;
     const { clientX: x, clientY: y } = e;
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setHover({ x, y }), 220);
+    timer.current = window.setTimeout(() => {
+      // 定时器到点时再查一次：220ms 内可能刚打开了浮层
+      if (overlayBlocking()) return;
+      setHover({ x, y });
+    }, 220);
   };
   const hideDetail = () => {
     window.clearTimeout(timer.current);
@@ -947,6 +1036,29 @@ function SongRow({
       setHover(null);
     }
   }, [hoverEnabled]);
+
+  // 全局兜底：浮层打开 / 鼠标离开窗口 / 窗口失焦 时，立刻收掉详情卡。
+  // 遮罩 pointer-events-none 时行收不到 mouseleave，只能靠这些信号兜底。
+  useEffect(() => {
+    if (!hover) return;
+    const close = () => {
+      window.clearTimeout(timer.current);
+      setHover(null);
+    };
+    const onOverlay = () => close();
+    const onMouseOut = (e: MouseEvent) => {
+      // 鼠标移出整个文档（relatedTarget 为空）才算离开，行间移动不算
+      if (!e.relatedTarget) close();
+    };
+    document.addEventListener("pointerleave", onMouseOut as unknown as EventListener);
+    window.addEventListener("blur", close);
+    document.addEventListener("overlay-open", onOverlay);
+    return () => {
+      document.removeEventListener("pointerleave", onMouseOut as unknown as EventListener);
+      window.removeEventListener("blur", close);
+      document.removeEventListener("overlay-open", onOverlay);
+    };
+  }, [hover]);
 
   return (
     <div

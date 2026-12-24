@@ -5,9 +5,11 @@ import { useEffect, useRef, useState } from "react";
 import { AmbientBackground } from "@/components/AmbientBackground";
 import { DownloadDialog, type DownloadTab } from "@/components/DownloadDialog";
 import { EnrichDialog } from "@/components/EnrichDialog";
+import { SongInfoDialog } from "@/components/SongInfoDialog";
 import { HealthDialog } from "@/components/HealthDialog";
 import { EffectsPanel } from "@/components/EffectsPanel";
 import { AchievementsPanel } from "@/components/AchievementsPanel";
+import { StatsPanel } from "@/components/StatsPanel";
 import { AchievementCelebration } from "@/components/AchievementCelebration";
 import { LyricsPanel } from "@/components/LyricsPanel";
 import { NowPlaying } from "@/components/NowPlaying";
@@ -18,6 +20,7 @@ import { TitleBar } from "@/components/TitleBar";
 import { VisualizerCard } from "@/components/Visualizer";
 import { Toasts } from "@/components/ui/Toasts";
 import { api } from "@/lib/api";
+import { QUALITY_LABEL, type DownloadTask, type EnrichWant, type QueueStats, type Song } from "@/lib/types";
 import { engine } from "@/lib/audio";
 import { playBootSound, resolveBootSoundSrc, BUILTIN_BOOT_SRC } from "@/lib/bootSound";
 import { native } from "@/lib/native";
@@ -52,15 +55,31 @@ export default function App() {
     setAchievementsOpen(true);
   };
   const closeAchievements = () => setAchievementsOpen(false);
+  // 听歌统计：只读报表
+  const [statsOpen, setStatsOpen] = useState(false);
+  const statsAnchor = useRef<HTMLElement | null>(null);
+  const openStats = (anchor?: HTMLElement) => {
+    if (anchor) statsAnchor.current = anchor;
+    setStatsOpen(true);
+  };
+  const closeStats = () => setStatsOpen(false);
   const [downloadOpen, setDownloadOpen] = useState(false);
   /** 本次打开网络导入落在哪个页签（在线音乐空态会直达 search） */
   const [downloadTab, setDownloadTab] = useState<DownloadTab>("search");
-  // 抓取器：要补的歌曲 id（空数组 = 整库）
-  const [enrich, setEnrich] = useState<{ open: boolean; ids: string[] }>({
+  // 抓取器：要补的歌曲 id（空数组 = 整库）+ 可选的默认 want（体检按维度带入）
+  const [enrich, setEnrich] = useState<{
+    open: boolean;
+    ids: string[];
+    want?: EnrichWant;
+  }>({
     open: false,
     ids: [],
   });
-  const openEnrich = (ids: string[] = []) => setEnrich({ open: true, ids });
+  const openEnrich = (ids: string[] = [], want?: EnrichWant) =>
+    setEnrich({ open: true, ids, want });
+  // 歌曲信息编辑（队列式）：右键菜单 / 体检「手动补全」共用
+  const [editSongs, setEditSongs] = useState<Song[]>([]);
+  const openEditSongs = (songs: Song[]) => setEditSongs(songs);
   const [healthOpen, setHealthOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** 打开设置时停留的标签。"听不到声音"要直接跳到「关于」看排查说明。 */
@@ -174,6 +193,58 @@ export default function App() {
       if (pending !== undefined) window.clearTimeout(pending);
     };
   }, [init]);
+
+  // ------------------------------------------------------------- 下载完成入库（常驻）
+  //
+  // 🔴 必须挂在 App 层，不能放在 DownloadDialog 里：
+  //    歌单右键「下载到本地」是一键静默入队，用户不会打开下载弹窗；
+  //    若监听随弹窗开关而注册，任务完成后没人调 downloadIngest →
+  //    任务停在"已完成"但歌曲不入音乐库、在线歌也不替换。
+  //    弹窗只订阅列表展示用，完成入库由这里唯一负责（ingested 防重）。
+  useEffect(() => {
+    const ingested = new Set<string>();
+    // 🔴 React.StrictMode 会 setup → cleanup → setup。listen() 返回 Promise，
+    //    若 cleanup 发生在 resolve 之前，unsub 还是 null → 旧监听永久泄漏，
+    //    于是有两份 ingested 并发调 downloadIngest（正是「一首歌变两首」的成因）。
+    //    disposed 守卫保证：延迟到达的退订函数也会被立刻调用。
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    void listen<{ kind: string; task: DownloadTask; stats: QueueStats }>(
+      "download:task",
+      (e) => {
+        if (disposed) return;
+        const { kind, task } = e.payload;
+        if (kind === "done" && !ingested.has(task.id)) {
+          ingested.add(task.id);
+          void api
+            .downloadIngest(task.id)
+            .then((snap) => {
+              useApp.getState().applySnapshot(snap);
+              toast.success(
+                `已导入「${task.song.name}」${
+                  task.actualQuality ? ` · ${QUALITY_LABEL[task.actualQuality]}` : ""
+                }`
+              );
+            })
+            .catch((err) => {
+              toast.error(`入库失败：${err}`);
+            });
+        } else if (kind === "failed") {
+          toast.error(`「${task.song.name}」下载失败：${task.error ?? task.message}`);
+        }
+      }
+    ).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
+      unsub = fn;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  }, []);
 
   // 把引擎挂到 window 上，便于在 devtools 里快速排查音频问题（例如 aurora.engine.el.volume）
   useEffect(() => {
@@ -465,6 +536,18 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     void listen("app-close-requested", () => {
       void (async () => {
+        // 播放记忆：退出前把当前曲目与进度立刻写入设置（不等 3s 节流）
+        try {
+          const p = usePlayer.getState();
+          const id = p.playingId || p.current()?.id || "";
+          if (id) {
+            const st = useSettings.getState();
+            st.set("lastSongId", id);
+            st.set("lastPosition", Math.max(0, Math.round(p.position)));
+          }
+        } catch {
+          /* 失败不影响退出 */
+        }
         try {
           await useSettings.getState().flush();
         } catch {
@@ -506,6 +589,18 @@ export default function App() {
     });
     // 隐藏到托盘前：把防抖中的设置写盘（隐藏不退出，但下次崩了就没机会补写）
     void listen("app-hide-to-tray", () => {
+      // 播放记忆：隐藏前也立刻记录当前进度
+      try {
+        const p = usePlayer.getState();
+        const id = p.playingId || p.current()?.id || "";
+        if (id) {
+          const st = useSettings.getState();
+          st.set("lastSongId", id);
+          st.set("lastPosition", Math.max(0, Math.round(p.position)));
+        }
+      } catch {
+        /* ignore */
+      }
       void useSettings.getState().flush().catch(() => undefined);
       try {
         flushAchievementsNow();
@@ -522,11 +617,8 @@ export default function App() {
   }, []);
 
   // ------------------------------------------------------------- 记住最后播放
-  const currentId = usePlayer((s) => s.current()?.id);
-  useEffect(() => {
-    if (!currentId) return;
-    useSettings.getState().set("lastSongId", currentId);
-  }, [currentId]);
+  // lastSongId / lastPosition 由 player.ts 在切歌/暂停/seek/tick 节流/退出时写入；
+  // 这里不再覆盖（否则切换歌单时 current() 变了也会写，且会把进度冲掉）。
 
   // ------------------------------------------------------------- 拖拽导入
   useEffect(() => {
@@ -688,6 +780,7 @@ export default function App() {
         <Sidebar
           onOpenEffects={openEffects}
           onOpenAchievements={openAchievements}
+          onOpenStats={openStats}
           onOpenDownload={openDownload}
           onOpenSettings={(a) => openSettings(undefined, a)}
           onOpenHealth={(a) => {
@@ -722,6 +815,7 @@ export default function App() {
         <QueuePanel
           onOpenDownload={openDownload}
           onOpenEnrich={openEnrich}
+          onEditSongInfo={openEditSongs}
         />
       </div>
 
@@ -731,6 +825,7 @@ export default function App() {
         anchor={achievementsAnchor.current}
         onClose={closeAchievements}
       />
+      <StatsPanel open={statsOpen} anchor={statsAnchor.current} onClose={closeStats} />
       <AchievementCelebration />
       <DownloadDialog
         anchor={downloadAnchor.current}
@@ -741,15 +836,25 @@ export default function App() {
       <EnrichDialog
         open={enrich.open}
         ids={enrich.ids}
+        want={enrich.want}
         onClose={() => setEnrich((s) => ({ ...s, open: false }))}
+      />
+      <SongInfoDialog
+        open={editSongs.length > 0}
+        queue={editSongs}
+        onClose={() => setEditSongs([])}
       />
       <HealthDialog
         anchor={healthAnchor.current}
         open={healthOpen}
         onClose={() => setHealthOpen(false)}
-        onEnrich={(ids) => {
+        onEnrich={(ids, want) => {
           setHealthOpen(false);
-          openEnrich(ids);
+          openEnrich(ids, want);
+        }}
+        onManualEdit={(songs) => {
+          setHealthOpen(false);
+          openEditSongs(songs);
         }}
       />
       <SettingsDialog

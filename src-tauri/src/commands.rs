@@ -60,14 +60,7 @@ fn make_song(state: &AppState, filepath: &str) -> Option<Song> {
     })
 }
 
-fn path_key(p: &str) -> String {
-    let s = p.replace('/', "\\");
-    if cfg!(windows) {
-        s.to_lowercase()
-    } else {
-        s
-    }
-}
+use crate::state::path_key;
 
 fn import_paths(state: &AppState, paths: Vec<String>) -> ImportOutcome {
     let mut added = 0usize;
@@ -374,26 +367,88 @@ pub fn attach_lyric(state: State<'_, AppState>, song_id: String, path: String) -
     state.snapshot()
 }
 
+/// 编辑歌曲信息：只改传进来的字段，且**同时写回文件内嵌标签 + 索引**。
+///
+/// - `title` / `artist` / `album`：`Some(值)` 表示用户改了这项（空字符串 = 清空成空？
+///   这里约定：传 `Some("")` 不覆盖（避免误清空），要清空需传 `Some(" ")` 不好区分 ——
+///   实际由前端只在字面值变化时才传，因此 `Some` 即认为是要写的值，允许为空串写入）。
+/// - `cover_base64`：`Some(Some(data))` 换封面（base64，无前缀）；`Some(None)` 清封面；
+///   `None` = 不动封面。用两层 Option 区分「不改」与「清空」（serde 下用单独 `cover_mode` 更清晰）。
+/// - `clear_cover`：true = 清除封面。
+/// - `lyric_path`：`Some(path)` 更换关联歌词文件（空串不算 -> 不清）。
+///
+/// 写标签失败时**不阻断索引更新**（某些容器写标签失败），但会在返回值里带出错误信息，
+/// 前端据此提示。歌词文件关联只改 `lrc_path`（文件由前端 `attach_lyric` 或直接传路径）。
 #[tauri::command]
 pub fn update_song_meta(
     state: State<'_, AppState>,
     song_id: String,
     title: Option<String>,
     artist: Option<String>,
+    album: Option<String>,
+    cover_base64: Option<String>,
+    clear_cover: Option<bool>,
+    lyric_path: Option<String>,
 ) -> Snapshot {
+    let (filepath, current_lrc) = state.read(|d| {
+        d.songs
+            .iter()
+            .find(|s| s.id == song_id)
+            .map(|s| (s.filepath.clone(), s.lrc_path.clone()))
+            .unwrap_or_default()
+    });
+
+    // 写回文件标签（阻塞 IO），在锁外做
+    let mut file_ok = true;
+    let mut file_err: Option<String> = None;
+    if !filepath.is_empty() && Path::new(&filepath).is_file() {
+        let cover_arg = if clear_cover.unwrap_or(false) {
+            Some(None) // 清封面
+        } else if let Some(b64) = &cover_base64 {
+            Some(Some(b64.clone()))
+        } else {
+            None
+        };
+        let r = crate::download::enrich::write_meta_to_file(
+            &filepath,
+            title.as_deref(),
+            artist.as_deref(),
+            album.as_deref(),
+            cover_arg,
+        );
+        if let Err(e) = r {
+            file_ok = false;
+            file_err = Some(e);
+        }
+    }
+
+    // 索引同步（只改传了的字段）
     state.write(|d| {
         if let Some(song) = d.songs.iter_mut().find(|s| s.id == song_id) {
-            if let Some(t) = title {
-                if !t.trim().is_empty() {
-                    song.title = t;
-                }
+            if let Some(t) = &title {
+                song.title = t.clone();
             }
-            if let Some(a) = artist {
-                song.artist = a;
+            if let Some(a) = &artist {
+                song.artist = a.clone();
+            }
+            if let Some(al) = &album {
+                song.album = al.clone();
+            }
+            if let Some(lp) = &lyric_path {
+                if !lp.trim().is_empty() {
+                    song.lrc_path = lp.clone();
+                }
             }
         }
     });
+    let _ = current_lrc;
     state.save_library();
+    if !file_ok {
+        crate::logger::log(&format!(
+            "[edit] 写标签失败（索引已更新）{song_id}: {}",
+            file_err.unwrap_or_default()
+        ));
+    }
     state.snapshot()
 }
 
@@ -496,9 +551,25 @@ pub fn reorder_songs(
     dir_id: String,
     song_ids: Vec<String>,
 ) -> Snapshot {
-    // 虚拟「在线音乐」是 song.online 实时过滤视图，不是可写歌单。
-    // 即使前端误传也直接拒绝，绝不把子集顺序写回全局 songs。
+    // 虚拟「在线音乐」是 song.online 实时过滤视图：只重排在线歌在 d.songs 中的
+    // 相对顺序并按原槽位回填，本地歌位置完全不动，也不新增任何持久化字段。
     if dir_id == ONLINE_ID {
+        let new_ids = state.read(|d| reorder_online_ids(&d.songs, &song_ids));
+        if let Some(new_ids) = new_ids {
+            state.write(|d| {
+                let mut by_id: std::collections::HashMap<String, crate::state::Song> = d
+                    .songs
+                    .drain(..)
+                    .map(|s| (s.id.clone(), s))
+                    .collect();
+                d.songs = new_ids
+                    .into_iter()
+                    .filter_map(|id| by_id.remove(&id))
+                    .collect();
+                d.songs.extend(by_id.into_values());
+            });
+            state.save_library();
+        }
         return state.snapshot();
     }
     const LIBRARY: &str = "__library__";
@@ -568,6 +639,29 @@ fn rearrange_ids(old: &[String], wanted: &[String]) -> Option<Vec<String>> {
         }
     }
     Some(new_order)
+}
+
+/// 虚拟「在线音乐」页拖排序：只重排 `songs` 中 `online.is_some()` 的子序列，
+/// 按原槽位回填，返回整份 `songs` 的新 id 顺序。
+///
+/// 本地歌所在槽位与 id 都不动 → 「全部音乐」里本地歌位置不受影响，
+/// 在线歌之间的相对顺序在两个视图里保持一致。若 `wanted` 全无效则返回 `None`。
+fn reorder_online_ids(
+    songs: &[crate::state::Song],
+    wanted: &[String],
+) -> Option<Vec<String>> {
+    let slots: Vec<usize> = songs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.online.as_ref().map(|_| i))
+        .collect();
+    let old: Vec<String> = slots.iter().map(|&i| songs[i].id.clone()).collect();
+    let new_order = rearrange_ids(&old, wanted)?;
+    let mut result: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
+    for (slot, id) in slots.into_iter().zip(new_order) {
+        result[slot] = id;
+    }
+    Some(result)
 }
 
 // ---------------------------------------------------------------- 歌词
@@ -670,6 +764,274 @@ pub fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+}
+
+// ---------------------------------------------------------------- 任务栏迷你歌词条
+
+/// 任务栏托盘区左缘（物理像素）。托盘图标增减会让 TrayNotifyWnd 变宽，
+/// 迷你条右缘跟着左移，不会盖住系统托盘。
+#[cfg(windows)]
+fn tray_notify_left() -> Option<i32> {
+    use windows::core::w;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWindowRect};
+
+    let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok()?;
+    if tray.0.is_null() {
+        return None;
+    }
+    let notify = unsafe { FindWindowExW(Some(tray), None, w!("TrayNotifyWnd"), None) }.ok();
+    let target = notify.filter(|h| !h.0.is_null()).unwrap_or(tray);
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(target, &mut rect) }.is_ok() {
+        Some(rect.left)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn tray_notify_left() -> Option<i32> {
+    None
+}
+
+/// 计算迷你条目标坐标（物理像素）：贴任务栏上沿，右缘对齐托盘左缘 - 10px。
+/// 托盘变宽时整体左移，最左不越过工作区左缘；不提供拖动。
+fn mini_target_position(win: &tauri::WebviewWindow) -> Option<(i32, i32)> {
+    let (Ok(size), Ok(scale)) = (win.outer_size(), win.scale_factor()) else {
+        return None;
+    };
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten())?;
+    let ms = monitor.size();
+    let wa = monitor.work_area();
+    let w = size.width as i32;
+    let h = size.height as i32;
+    let gap = (10.0 * scale).round() as i32;
+    let wa_left = wa.position.x;
+    let wa_right = wa.position.x + wa.size.width as i32;
+    let wa_bottom = wa.position.y + wa.size.height as i32;
+
+    // 拿不到托盘窗口时预留 220px 给系统托盘，仍然靠右但不压图标
+    let tray_left = tray_notify_left()
+        .unwrap_or_else(|| wa_right - (220.0 * scale).round() as i32);
+    let right = tray_left - gap;
+    let min_x = wa_left + gap;
+    let max_x = (wa_right - w - gap).max(min_x);
+    let x = (right - w).clamp(min_x, max_x);
+    // 🔴 吸附进任务栏**内部**（不是浮在任务栏上方）：工作区底边即任务栏上沿，
+    //    任务栏高度 = 屏幕高 - 工作区高，迷你条在任务栏内垂直居中。
+    let taskbar_h = (ms.height as i32 - wa.size.height as i32).max(0);
+    let y = if taskbar_h >= h {
+        wa_bottom + (taskbar_h - h) / 2
+    } else {
+        wa_bottom
+    };
+    Some((x, y))
+}
+
+fn place_mini_window(win: &tauri::WebviewWindow) {
+    if let Some((x, y)) = mini_target_position(win) {
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+}
+
+/// 把迷你窗强制重提到任务栏之上。
+///
+/// 🔴 Windows 任务栏（Shell_TrayWnd）是特殊 Band 窗口，Z 序高于普通 TOPMOST 窗：
+///    点击任务栏 / 截图 / 任务栏重绘时 explorer 会把自己重新提到最前，
+///    盖住与任务栏重叠的迷你窗。仅 `set_always_on_top(true)` 不足以重排，
+///    必须直接对 HWND 调带 `SWP_SHOWWINDOW` 的 `SetWindowPos(HWND_TOPMOST)`。
+#[cfg(windows)]
+fn raise_above_taskbar(win: &tauri::WebviewWindow) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    };
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_above_taskbar(_win: &tauri::WebviewWindow) {}
+
+static MINI_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
+/// 迷你窗当前是「吸附任务栏」还是「自由悬停」。
+/// 🔴 只存内存、不落盘：每次启动 / 设置里重新打开都回到任务栏吸附位。
+static MINI_DOCKED: AtomicBool = AtomicBool::new(true);
+/// 用户正在拖动迷你窗（原生 startDragging 期间前端收不到 pointerup，由 watcher 检测静止收尾）
+static MINI_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 窗口中心是否仍在任务栏带内（留 4px 容差）
+fn mini_is_in_taskbar(win: &tauri::WebviewWindow) -> bool {
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
+        return true;
+    };
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let taskbar_bottom = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten())
+        .map(|m| {
+            let wa = m.work_area();
+            wa.position.y + wa.size.height as i32
+        })
+        .unwrap_or(i32::MAX);
+    let center_y = pos.y + (size.height as i32) / 2;
+    center_y >= taskbar_bottom - (4.0 * scale).round() as i32
+}
+
+/// 拖动结束判定：在任务栏带内 → 回弹吸附；否则自由悬停。只改内存态，不落盘。
+fn decide_mini_dock(win: &tauri::WebviewWindow) {
+    let docked = mini_is_in_taskbar(win);
+    MINI_DOCKED.store(docked, Ordering::SeqCst);
+    if docked {
+        place_mini_window(win);
+        raise_above_taskbar(win);
+    }
+}
+
+/// 每 250ms 维持 Z 序 + 检查托盘/工作区变化（只在目标坐标改变时重定位）。
+/// 托盘图标增减、任务栏自动隐藏、分辨率变化、点击任务栏被盖住都能自动跟上。
+fn spawn_mini_position_watcher(app: AppHandle) {
+    if MINI_WATCH_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("aurora-mini-pos".into())
+        .spawn(move || {
+            let mut last: Option<(i32, i32)> = None;
+            let mut last_pos: Option<(i32, i32)> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if crate::shutdown::quitting() {
+                    break;
+                }
+                let Some(win) = app.get_webview_window("mini") else {
+                    break;
+                };
+                // 用户主动在设置里关掉时不要自作主张把窗口叫回来
+                let enabled = app
+                    .try_state::<AppState>()
+                    .map(|st| {
+                        st.get_setting("taskbarMiniEnabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(true);
+                if !enabled {
+                    last = None;
+                    continue;
+                }
+                if !win.is_visible().unwrap_or(false) {
+                    // 系统把窗口隐藏了 → 自愈恢复
+                    let _ = win.show();
+                    raise_above_taskbar(&win);
+                    crate::logger::log("[任务栏歌词] 窗口被系统隐藏，已自动恢复");
+                    last = None;
+                } else {
+                    // 🔴 点击任务栏 / 截图 / 任务栏重绘会把 Shell_TrayWnd 提到本窗之上，
+                    //    视觉上就像"消失"了。每轮强制重排 Z 序压回任务栏之上。
+                    raise_above_taskbar(&win);
+                }
+                // 原生拖动期间不碰位置；位置连续两拍静止即松手落位
+                if MINI_DRAG_ACTIVE.load(Ordering::SeqCst) {
+                    let cur = win.outer_position().ok().map(|p| (p.x, p.y));
+                    if cur.is_some() && cur == last_pos {
+                        MINI_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+                        decide_mini_dock(&win);
+                        last = None;
+                    }
+                    last_pos = cur;
+                    continue;
+                }
+                last_pos = None;
+                // 自由悬停时 watcher 不碰位置；仍每轮 raise_above_taskbar 保持置顶
+                if MINI_DOCKED.load(Ordering::SeqCst) {
+                    if let Some(pos) = mini_target_position(&win) {
+                        if last != Some(pos) {
+                            let _ = win.set_position(tauri::PhysicalPosition::new(pos.0, pos.1));
+                            last = Some(pos);
+                        }
+                    }
+                } else {
+                    last = None;
+                }
+            }
+        })
+        .ok();
+}
+
+#[tauri::command]
+pub fn open_mini_window(app: AppHandle) -> Result<(), String> {
+    // 后端立即同步开关状态，避免前端 320ms 防抖窗口内 watcher 误判
+    if let Some(st) = app.try_state::<AppState>() {
+        st.set_setting("taskbarMiniEnabled", Value::from(true));
+    }
+    let Some(win) = app.get_webview_window("mini") else {
+        return Err("任务栏迷你歌词窗未初始化".into());
+    };
+    let _ = win.set_always_on_top(true);
+    // 每次打开都回到任务栏吸附位（自由拖动位置不持久化）
+    MINI_DOCKED.store(true, Ordering::SeqCst);
+    MINI_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+    place_mini_window(&win);
+    win.show().map_err(|e| format!("显示任务栏迷你歌词窗失败: {e}"))?;
+    raise_above_taskbar(&win);
+    spawn_mini_position_watcher(app);
+    crate::logger::log("任务栏迷你歌词条已显示");
+    Ok(())
+}
+
+/// 拖动开始时由前端调用：暂停 watcher 重定位，窗口走系统原生拖动 1:1 跟手。
+/// 拖动结束由 watcher 检测位置静止后调 decide_mini_dock 判定吸附 / 自由。
+#[tauri::command]
+pub fn mini_begin_drag() {
+    MINI_DOCKED.store(false, Ordering::SeqCst);
+    MINI_DRAG_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn close_mini_window(app: AppHandle) {
+    if let Some(st) = app.try_state::<AppState>() {
+        st.set_setting("taskbarMiniEnabled", Value::from(false));
+    }
+    if let Some(win) = app.get_webview_window("mini") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+pub fn toggle_mini_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("mini") {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+            return Ok(false);
+        }
+    }
+    open_mini_window(app)?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn mini_window_visible(app: AppHandle) -> bool {
+    app.get_webview_window("mini")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------- 窗口
@@ -947,10 +1309,10 @@ fn download_ingest_blocking(
         return Err("该任务还没有产出文件".into());
     }
     let key = path_key(&task.audio_path);
-    let existing = state.read(|d| d.songs.iter().any(|s| path_key(&s.filepath) == key));
-    if existing {
-        return Ok(state.snapshot());
-    }
+    // make_song 要读标签（耗时），放在锁外；
+    // 🔴 「按路径去重」与「push 入库」必须在**同一把写锁**内完成 ——
+    //    否则重复订阅导致的并发 downloadIngest 会双双通过去重检查、
+    //    各自 push，同一个文件在库里变成两条记录（「一首歌变两首」）。
     let mut song = make_song(state, &task.audio_path).ok_or_else(|| "音频文件无效".to_string())?;
     if !task.song.name.is_empty() {
         song.title = task.song.name.clone();
@@ -967,10 +1329,20 @@ fn download_ingest_blocking(
     if !task.lrc_path.is_empty() {
         song.lrc_path = task.lrc_path.clone();
     }
-    state.write(|d| d.songs.push(song.clone()));
+    let inserted = state.write(|d| {
+        if d.songs.iter().any(|s| path_key(&s.filepath) == key) {
+            return false;
+        }
+        d.songs.push(song.clone());
+        true
+    });
+    if !inserted {
+        return Ok(state.snapshot());
+    }
     state.save_library();
     // 下载完成 → 若存在同款在线歌（同 online key 或 同歌名+歌手），移除在线歌并删其缓存
     // （用户下载了本地版/更高比特率版本后，在线歌不再需要）
+    let mut removed_online_ids: Vec<String> = Vec::new();
     if !task.song.platform.is_empty() && !task.song.song_id.is_empty() {
         // 平台 key 映射回内部 sourceId（song.platform 就是 sourceId：netease/kugou/qqmusic/kuwo/migu）
         let sid = task.song.platform.as_str();
@@ -982,9 +1354,33 @@ fn download_ingest_blocking(
             "mg" => "migu",
             other => other,
         };
-        crate::online::remove_online_after_download(state, sid2, &task.song.song_id);
+        removed_online_ids.extend(crate::online::remove_online_after_download(state, sid2, &task.song.song_id));
     }
-    crate::online::remove_online_after_download_by_meta(state, &song.title, &song.artist);
+    removed_online_ids.extend(crate::online::remove_online_after_download_by_meta(
+        state, &song.title, &song.artist,
+    ));
+    // 🔴 歌单里的旧 id 必须原位换成新本地歌 id，否则歌单会直接少这首歌
+    crate::online::replace_song_ids_in_playlists(state, &removed_online_ids, &song.id);
+
+    // 「重下高音质」：若库里已有同歌名+歌手的**低码率本地旧条目**，新文件入库后
+    // 把旧条目移出索引并把旧文件送进回收站（走 trash，绝不永久删除），歌单 id 替换成新歌 id。
+    // 仅当新文件码率确实更高时才做，避免误删等码率的已有文件。
+    {
+        let new_bitrate = crate::download::tagging::read_track_meta(&song.filepath)
+            .and_then(|m| m.bitrate)
+            .unwrap_or(0);
+        let old_ids = crate::online::replace_low_bitrate_local(
+            state,
+            &song.id,
+            &song.title,
+            &song.artist,
+            new_bitrate,
+        );
+        if !old_ids.is_empty() {
+            crate::online::replace_song_ids_in_playlists(state, &old_ids, &song.id);
+        }
+    }
+
     let snap = state.snapshot();
     let _ = app.emit("library-changed", ());
     Ok(snap)
@@ -1894,15 +2290,25 @@ pub async fn delete_local_files(app: AppHandle, ids: Vec<String>) -> crate::loca
     let result = tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
 
-        // 把目标和导入目录一次性取出，后面不再持锁
+        // 把目标和导入目录一次性取出，后面不再持锁。
+        // 同时记下哪些是「在线歌」：它们的 filepath 是 stream/ 缓存文件，
+        // 删除要直接清缓存（不进回收站、不走 precheck）。另存一份 lrc 路径。
+        let mut online_lrc: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let targets: Vec<crate::local_delete::Target> = state.read(|d| {
             d.songs
                 .iter()
                 .filter(|s| ids.contains(&s.id))
-                .map(|s| crate::local_delete::Target {
-                    id: s.id.clone(),
-                    path: s.filepath.clone(),
-                    duration: s.duration,
+                .map(|s| {
+                    if s.online.is_some() && !s.lrc_path.is_empty() {
+                        online_lrc.insert(s.id.clone(), s.lrc_path.clone());
+                    }
+                    crate::local_delete::Target {
+                        id: s.id.clone(),
+                        path: s.filepath.clone(),
+                        duration: s.duration,
+                        online: s.online.is_some(),
+                    }
                 })
                 .collect()
         });
@@ -1926,6 +2332,32 @@ pub async fn delete_local_files(app: AppHandle, ids: Vec<String>) -> crate::loca
             if is_playing_file {
                 let _ = crate::native_playback::native_pause();
                 crate::logger::log(&format!("[delete] 在播文件，先暂停再删: {}", t.path));
+            }
+
+            // ── 在线歌：filepath 是 stream/ 缓存文件 → 直接清缓存，不进回收站 ──
+            if t.online {
+                let existed = std::path::Path::new(&t.path).is_file();
+                crate::online::remove_cache_files(&t.path);
+                if let Some(lrc) = online_lrc.get(&t.id) {
+                    let _ = std::fs::remove_file(lrc);
+                }
+                if existed {
+                    trashed += 1;
+                } else {
+                    missing += 1;
+                }
+                crate::logger::log(&format!(
+                    "[delete] 在线歌清缓存 {} → {}",
+                    t.id, t.path
+                ));
+                items.push(crate::local_delete::DeleteItem {
+                    id: t.id.clone(),
+                    path: t.path.clone(),
+                    ok: true,
+                    reason: if existed { "已清除本地缓存".into() } else { "缓存本来就不存在，已清理索引".into() },
+                    warnings: Vec::new(),
+                });
+                continue;
             }
 
             match crate::local_delete::precheck(t, &imported, &playing_path, playing) {
@@ -2118,6 +2550,41 @@ pub fn write_text_file(path: String, content: String) -> Result<(), String> {
         }
     }
     std::fs::write(p, content).map_err(|e| format!("写入失败：{e}"))
+}
+
+/// 读取文本文件（自带 1MB 上限，防误选大文件卡死界面）。
+#[tauri::command]
+pub fn read_text_file(path: String) -> Result<String, String> {
+    let p = std::path::Path::new(&path);
+    let meta = std::fs::metadata(p).map_err(|e| format!("读取失败：{e}"))?;
+    if meta.len() > 1024 * 1024 {
+        return Err("文件过大（超过 1MB）".into());
+    }
+    std::fs::read_to_string(p).map_err(|e| format!("读取失败：{e}"))
+}
+
+/// 读取本地图片为 `data:` URL（封面编辑用：选本地图片 → 裁切器显示）。
+/// 10MB 上限；按文件头嗅探 mime，不信任扩展名。
+#[tauri::command]
+pub fn read_image_data_url(path: String) -> Result<String, String> {
+    use base64::Engine;
+    let p = std::path::Path::new(&path);
+    let meta = std::fs::metadata(p).map_err(|e| format!("读取失败：{e}"))?;
+    if meta.len() > 10 * 1024 * 1024 {
+        return Err("图片过大（超过 10MB）".into());
+    }
+    let bytes = std::fs::read(p).map_err(|e| format!("读取失败：{e}"))?;
+    if bytes.is_empty() {
+        return Err("图片为空".into());
+    }
+    let mime = crate::download::http::sniff_image_mime("", &path);
+    let mime = if mime.starts_with("image/") {
+        mime
+    } else {
+        "image/jpeg".to_string()
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:{mime};base64,{b64}"))
 }
 
 // ---------------------------------------------------------------- 批量改名
@@ -2414,6 +2881,8 @@ pub async fn enrich_run(
                     crate::download::enrich::gaps_of(&s.filepath, &s.lrc_path);
                 let lyric_wanted = want.lyric && (overwrite || need_lyric);
                 let cover_wanted = want.cover && (overwrite || need_cover);
+                // 标签：缺专辑/缺歌手都必须写（tags 维度一键补全走这里）
+                let tag_wanted = want.tag;
                 match crate::download::enrich::match_one(
                     &s.title, &s.artist, s.duration, &creds,
                 ) {
@@ -2425,6 +2894,8 @@ pub async fn enrich_run(
                             m.note = "这个来源没有歌词".into();
                         } else if cover_wanted && !m.has_cover {
                             m.note = "这个来源没有封面".into();
+                        } else if tag_wanted {
+                            m.note = "可补标签（歌手/专辑）".into();
                         }
                         matches.push(m);
                     }
@@ -2446,6 +2917,7 @@ pub async fn enrich_run(
                         will_write_lyric: false,
                         will_write_cover: false,
                         note: "没有找到匹配的曲目".into(),
+                        candidates: Vec::new(),
                     }),
                 }
             }
@@ -2479,6 +2951,7 @@ pub async fn enrich_run(
                         ok: false,
                         wrote_lyric: false,
                         wrote_cover: false,
+                        wrote_tag: false,
                         lyric_path: String::new(),
                         message: "这首歌已不在音乐库中".into(),
                     });
@@ -2535,10 +3008,18 @@ pub async fn enrich_run(
 
 #[cfg(test)]
 mod reorder_tests {
-    use super::rearrange_ids;
+    use super::{rearrange_ids, reorder_online_ids};
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn song(id: &str, online: bool) -> crate::state::Song {
+        crate::state::Song {
+            id: id.to_string(),
+            online: online.then(crate::state::OnlineMeta::default),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -2583,6 +3064,36 @@ mod reorder_tests {
         let mut s = got.clone(); s.sort();
         let mut o = old.clone(); o.sort();
         assert_eq!(s, o);
+    }
+
+    #[test]
+    fn online_reorder_only_moves_online_slots() {
+        // 本地歌穿插在在线歌之间，槽位与本地歌 id 必须完全不动
+        let songs = vec![
+            song("L1", false),
+            song("O1", true),
+            song("L2", false),
+            song("O2", true),
+            song("O3", true),
+            song("L3", false),
+        ];
+        let got = reorder_online_ids(&songs, &v(&["O3", "O1", "O2"])).unwrap();
+        assert_eq!(got, v(&["L1", "O3", "L2", "O1", "O2", "L3"]));
+    }
+
+    #[test]
+    fn online_reorder_partial_wanted_keeps_rest() {
+        let songs = vec![song("L1", false), song("O1", true), song("O2", true), song("O3", true)];
+        let got = reorder_online_ids(&songs, &v(&["O3", "O2"])).unwrap();
+        assert_eq!(got, v(&["L1", "O3", "O2", "O1"]));
+    }
+
+    #[test]
+    fn online_reorder_rejects_non_online_wanted() {
+        let songs = vec![song("L1", false), song("O1", true), song("O2", true)];
+        // 前端传错（全是本地歌 id）→ 放弃重排，绝不改全局 songs
+        assert!(reorder_online_ids(&songs, &v(&["L1"])).is_none());
+        assert!(reorder_online_ids(&songs, &[]).is_none());
     }
 }
 

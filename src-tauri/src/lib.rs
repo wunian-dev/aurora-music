@@ -47,6 +47,12 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
             let st = AppState::load(dir);
+            // 🔴 必须最先 manage：Win11 上 WebView2 启动更快，前端 init() 的
+            //    get_snapshot 可能抢在 setup 后半段之前到达；若此时 state 未注册，
+            //    会报 "state not managed for field 'state' on command 'get_snapshot'"
+            //    → 曲库全空、启动幕布卡住。注册后再做其余耗时初始化。
+            app.manage(st);
+            let st = app.state::<AppState>();
             logger::init(&st.dir);
             // 嗅探规则：用户手改 > 远端下发 > 内置默认，校验失败自动回退（写日志）
             download::rules::init(&st.dir);
@@ -74,7 +80,7 @@ pub fn run() {
             // 下载队列：注入 AppHandle 并起常驻调度线程
             st.downloads.set_app(app.handle().clone());
             st.downloads.start();
-            online::enforce_cache_limit(&st);
+            online::enforce_cache_limit(&*st);
             logger::log(&format!(
                 "数据目录 {} · 歌曲 {} 首 · 歌单 {}",
                 st.dir.display(),
@@ -85,7 +91,6 @@ pub fn run() {
             // 恢复上次窗口尺寸
             let w = st.get_u64("windowWidth", 1320);
             let h = st.get_u64("windowHeight", 860);
-            app.manage(st);
             // 系统托盘：常驻图标 + 菜单（失败只写日志，不影响播放）
             tray::init(app.handle());
             if let Some(win) = app.get_webview_window("main") {
@@ -99,6 +104,18 @@ pub fn run() {
             // 这里显式关掉窗口阴影/圆角，避免与 DWM 叠加出黑框
             if let Some(lyr) = app.get_webview_window("lyrics") {
                 let _ = lyr.set_always_on_top(true);
+            }
+
+            // 任务栏迷你歌词条：默认开启，由后端直接决定显示与否（不依赖前端挂载时序）
+            let mini_enabled = app
+                .state::<AppState>()
+                .get_setting("taskbarMiniEnabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if mini_enabled {
+                if let Err(e) = commands::open_mini_window(app.handle().clone()) {
+                    logger::log(&format!("[任务栏歌词] 启动显示失败（忽略）: {e}"));
+                }
             }
 
             // 强杀兜底：只在退出门闩置位后才计时。
@@ -140,6 +157,8 @@ pub fn run() {
             commands::health_scan,
             commands::health_detail,
             commands::write_text_file,
+            commands::read_text_file,
+            commands::read_image_data_url,
             commands::rename_plan,
             commands::rename_apply,
             commands::rename_undo,
@@ -164,6 +183,11 @@ pub fn run() {
             commands::close_lyrics_window,
             commands::toggle_lyrics_window,
             commands::lyrics_window_visible,
+            commands::open_mini_window,
+            commands::close_mini_window,
+            commands::toggle_mini_window,
+            commands::mini_window_visible,
+            commands::mini_begin_drag,
             commands::save_window_size,
             commands::save_lyrics_geometry,
             commands::quit_app,

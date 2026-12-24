@@ -55,13 +55,15 @@ pub fn silence_immediately() {
     }
 }
 
-/// Step 2 — 收掉歌词窗口。必须在 app.exit 之前：
-/// 它是 `visible:false` 的预建窗口，不 destroy 掉 Tauri 不会结束循环。
+/// Step 2 — 收掉歌词与任务栏迷你窗。必须在 app.exit 之前：
+/// 它们是 `visible:false` 的预建窗口，不 destroy 掉 Tauri 不会结束循环。
 pub fn destroy_lyrics_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("lyrics") {
-        match w.destroy() {
-            Ok(()) => log("退出：歌词窗口已销毁"),
-            Err(e) => log(&format!("退出：歌词窗口销毁失败（忽略）: {e}")),
+    for label in ["lyrics", "mini"] {
+        if let Some(w) = app.get_webview_window(label) {
+            match w.destroy() {
+                Ok(()) => log(&format!("退出：{label} 窗口已销毁")),
+                Err(e) => log(&format!("退出：{label} 窗口销毁失败（忽略）: {e}")),
+            }
         }
     }
 }

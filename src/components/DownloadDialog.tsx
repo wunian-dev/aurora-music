@@ -22,7 +22,7 @@ import { ArrowDownToLine,
   FolderOpen,
   ShieldAlert,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useRemoteCover } from "@/lib/cover";
 import { formatSize, formatTime } from "@/lib/format";
@@ -141,11 +141,20 @@ export function DownloadDialog({ open, onClose, anchor, initialTab = "search" }:
       .then(setPlatforms)
       .catch((e) => console.warn("读取平台能力失败:", e));
 
+    // listen() 返回 Promise：cleanup 早于 resolve 时也要退订，避免 StrictMode 残留监听
+    let disposed = false;
     const unsubs: Array<() => void> = [];
-    // 明细事件只更新单条任务，避免整个列表重渲染
+    const keep = (fn: () => void) => {
+      if (disposed) fn();
+      else unsubs.push(fn);
+    };
+    // 明细事件只更新单条任务，避免整个列表重渲染。
+    // 🔴 完成入库 / 失败提示由 App 层常驻订阅唯一负责（一键静默下载时弹窗没打开），
+    //    这里只管展示，不再重复调 downloadIngest 或弹 toast。
     void listen<{ kind: string; task: DownloadTask; stats: QueueStats }>(
       "download:task",
       (e) => {
+        if (disposed) return;
         const { task, stats } = e.payload;
         setStats(stats);
         setTasks((prev) => {
@@ -155,44 +164,21 @@ export function DownloadDialog({ open, onClose, anchor, initialTab = "search" }:
           next[i] = task;
           return next;
         });
-        if (e.payload.kind === "done") void onTaskDone(task);
-        if (e.payload.kind === "failed") {
-          toast.error(`「${task.song.name}」下载失败：${task.error ?? task.message}`);
-        }
       }
-    ).then((fn) => unsubs.push(fn));
+    ).then(keep);
 
     void listen<[string, DownloadTask[], QueueStats]>("download:queue", (e) => {
+      if (disposed) return;
       const [, list, st] = e.payload;
       setTasks(list);
       setStats(st);
-    }).then((fn) => unsubs.push(fn));
+    }).then(keep);
 
-    return () => unsubs.forEach((fn) => fn());
-    // onTaskDone 是稳定引用（useCallback 无依赖变更），不放进依赖避免重订阅
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => {
+      disposed = true;
+      unsubs.forEach((fn) => fn());
+    };
   }, [open, refreshList]);
-
-  // 下载完成 → 自动入库（只做一次，后端有 path 去重）
-  const ingestedRef = useRef<Set<string>>(new Set());
-  const onTaskDone = useCallback(
-    async (task: DownloadTask) => {
-      if (ingestedRef.current.has(task.id)) return;
-      ingestedRef.current.add(task.id);
-      try {
-        const snap = await api.downloadIngest(task.id);
-        applySnapshot(snap);
-        toast.success(
-          `已导入「${task.song.name}」${
-            task.actualQuality ? ` · ${QUALITY_LABEL[task.actualQuality]}` : ""
-          }`
-        );
-      } catch (e) {
-        toast.error(`入库失败：${e}`);
-      }
-    },
-    [applySnapshot]
-  );
 
   // 关闭时清理瞬时状态，避免下次打开看到上一次的解析结果
   useEffect(() => {

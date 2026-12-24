@@ -20,12 +20,14 @@ const LOW_BITRATE: u32 = 128;
 const FAKE_LOSSLESS_BITRATE: u32 = 700;
 
 /// 维度键（与前端一致）
-pub const DIMENSIONS: [(&str, &str); 6] = [
+/// 「无歌词」「无封面」拆成两个独立维度：可以分别处理，互不牵连。
+pub const DIMENSIONS: [(&str, &str); 7] = [
     ("missing", "缺失文件"),
     ("duplicate", "重复曲目"),
     ("tags", "标签残缺"),
     ("quality", "低码率 / 假无损"),
-    ("media", "无歌词 / 无封面"),
+    ("lyric", "无歌词"),
+    ("cover", "无封面"),
     ("naming", "命名不规范"),
 ];
 
@@ -102,7 +104,8 @@ fn count_light(key: &str, songs: &[Song]) -> usize {
             .count(),
         "tags" => songs.iter().filter(|s| tag_gap(s).is_some()).count(),
         "quality" => songs.iter().filter(|s| quality_gap(s).is_some()).count(),
-        "media" => songs.iter().filter(|s| media_gap(s).is_some()).count(),
+        "lyric" => songs.iter().filter(|s| lyric_gap(s).is_some()).count(),
+        "cover" => songs.iter().filter(|s| cover_gap(s).is_some()).count(),
         "naming" => songs
             .iter()
             .filter(|s| s.online.is_none() && naming_gap(&s.filepath).is_some())
@@ -144,7 +147,8 @@ fn single_issue(key: &str, s: &Song) -> Option<Issue> {
         }
         "tags" => (tag_gap(s)?, "enrich"),
         "quality" => (quality_gap(s)?, "none"),
-        "media" => (media_gap(s)?, "enrich"),
+        "lyric" => (lyric_gap(s)?, "enrich"),
+        "cover" => (cover_gap(s)?, "enrich"),
         "naming" => {
             if s.online.is_some() {
                 return None;
@@ -213,28 +217,29 @@ fn quality_gap(s: &Song) -> Option<String> {
     None
 }
 
-fn media_gap(s: &Song) -> Option<String> {
-    let mut gaps: Vec<&str> = Vec::new();
+/// 维度「无歌词」：只看歌词缺失（不管封面）。
+fn lyric_gap(s: &Song) -> Option<String> {
     let lyric_ok = (!s.lrc_path.is_empty() && Path::new(&s.lrc_path).is_file())
         || crate::audio_meta::find_matching_lrc(&s.filepath).is_some();
-    if !lyric_ok {
-        gaps.push("无歌词");
-    }
-    if let Some(meta) = tagging::read_track_meta(&s.filepath) {
-        if meta.cover.is_none() {
-            gaps.push("无封面");
-        }
-    } else {
-        gaps.push("读不到标签");
-    }
-    if gaps.is_empty() {
+    if lyric_ok {
         None
     } else {
-        Some(gaps.join(" / "))
+        Some("无歌词".to_string())
+    }
+}
+
+/// 维度「无封面」：只看内嵌封面缺失（不管歌词）。
+fn cover_gap(s: &Song) -> Option<String> {
+    match tagging::read_track_meta(&s.filepath) {
+        Some(meta) if meta.cover.is_some() => None,
+        Some(_) => Some("无封面".to_string()),
+        None => Some("读不到标签（可能无封面）".to_string()),
     }
 }
 
 /// 命名不规范：残留 `-五年` 之类的署名后缀、或带 `【】` `()` 等营销标记。
+///
+/// 返回的提示带上「规范建议」：明确指出应该改成什么格式，而不只是指出问题。
 fn naming_gap(path: &str) -> Option<String> {
     // 在线歌的缓存文件名是系统生成的 id（如 658991cc000.ogg），不是用户命名 → 不参与命名检查
     // （调用方用 filepath，这里无法区分；改为在 single_issue/count_light 侧跳过 online）
@@ -258,7 +263,9 @@ fn naming_gap(path: &str) -> Option<String> {
     if reasons.is_empty() {
         None
     } else {
-        Some(reasons.join(" / "))
+        // 规范格式：`歌手 - 歌名`；括号/下划线/网址等一律去掉或转成空格
+        let hint = "建议改为「歌手 - 歌名」格式（去掉括号备注/下划线/网址）";
+        Some(format!("{} → {}", reasons.join(" / "), hint))
     }
 }
 

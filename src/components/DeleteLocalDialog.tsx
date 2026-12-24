@@ -51,8 +51,10 @@ export function DeleteLocalDialog({ targets, onClose }: Props) {
       const tail = notes.length > 0 ? `（${notes.join("；")}）` : "";
 
       if (res.trashed > 0) {
+        const onlineCount = targets.filter((t) => t.online).length;
+        const label = onlineCount === targets.length ? "首在线缓存已清除" : "个文件已移入回收站";
         toast.success(
-          `${res.trashed} 个文件已移入回收站` +
+          `${res.trashed} ${label}` +
             (res.skipped > 0 ? `，${res.skipped} 个未删除` : "") +
             tail
         );
@@ -71,6 +73,19 @@ export function DeleteLocalDialog({ targets, onClose }: Props) {
   };
 
   const single = targets.length === 1;
+  const onlineCount = targets.filter((t) => t.online).length;
+  const allOnline = onlineCount === targets.length;
+
+  const title = allOnline ? "清除本地缓存" : "删除本地文件";
+  const description = allOnline
+    ? `这些是在线收听缓存的音频文件，会被直接清除（不进回收站），同时从音乐库移除；下次在线收听会重新缓存。${
+        single ? "" : ` 共 ${targets.length} 首。`
+      }`
+    : onlineCount > 0
+      ? `本地文件会被移入回收站（可还原）；在线歌曲（${onlineCount} 首）的本地缓存会被直接清除（不进回收站）。同时从音乐库移除。`
+      : `文件会被移入回收站（可还原），同时从音乐库移除。${
+          single ? "" : ` 共 ${targets.length} 个文件。`
+        }`;
 
   return (
     <Dialog
@@ -79,10 +94,8 @@ export function DeleteLocalDialog({ targets, onClose }: Props) {
         if (busy) return;
         onClose();
       }}
-      title="删除本地文件"
-      description={`文件会被移入回收站（可还原），同时从音乐库移除。${
-        single ? "" : ` 共 ${targets.length} 个文件。`
-      }`}
+      title={title}
+      description={description}
       width={520}
       footer={
         <>
@@ -90,7 +103,15 @@ export function DeleteLocalDialog({ targets, onClose }: Props) {
             取消
           </Button>
           <Button variant="danger" size="sm" disabled={busy} onClick={() => void confirm()}>
-            {busy ? "正在删除…" : single ? "移入回收站" : `全部移入回收站（${targets.length}）`}
+            {busy
+              ? "正在处理…"
+              : allOnline
+                ? single
+                  ? "清除缓存"
+                  : `全部清除缓存（${targets.length}）`
+                : single
+                  ? "移入回收站"
+                  : `全部移入回收站（${targets.length}）`}
           </Button>
         </>
       }
@@ -101,6 +122,11 @@ export function DeleteLocalDialog({ targets, onClose }: Props) {
             <p className="truncate text-[12px] font-semibold text-ink">
               {s.title}
               {s.artist && <span className="text-ink-3"> · {s.artist}</span>}
+              {s.online && (
+                <span className="ml-1.5 rounded-[6px] bg-accent/12 px-1.5 py-[1px] text-[9.5px] font-semibold text-accent-deep">
+                  在线缓存
+                </span>
+              )}
             </p>
             <p className="mt-0.5 truncate text-[10px] text-ink-3" title={s.filepath}>
               {s.filepath}

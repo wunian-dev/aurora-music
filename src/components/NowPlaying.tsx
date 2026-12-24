@@ -1,13 +1,16 @@
-import { ArrowRight, Download, ListMusic, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Subtitles, Volume1, Volume2, VolumeX, Cloud } from "lucide-react";
+import { ArrowRight, Download, ListMusic, Moon, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Subtitles, Volume1, Volume2, VolumeX, Cloud } from "lucide-react";
 import { motion } from "framer-motion";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlbumArt } from "./AlbumArt";
 import { BitPerfectPill } from "./BitPerfectPill";
 import { ProgressBar } from "./ProgressBar";
 import { Button } from "./ui/Button";
+import { AnchorPopover } from "./ui/AnchorPopover";
 import { EFFECT_MAP } from "@/lib/audio";
 import { PLAY_MODE_META, usePlayer } from "@/store/player";
+import { useSleepTimer } from "@/store/sleepTimer";
 import { useApp } from "@/store/app";
+import { useSettings } from "@/store/settings";
 import { api } from "@/lib/api";
 import { native } from "@/lib/native";
 import type { Song, TrackMeta } from "@/lib/types";
@@ -49,11 +52,59 @@ export function NowPlaying({ onOpenDownload, onOpenSettings }: Props) {
 
   const ModeIcon = MODE_ICON[mode];
   const effectName = EFFECT_MAP[effect]?.name ?? "标准";
-  const nextSong = index >= 0 && index + 1 < queue.length ? queue[index + 1] : null;
+  // 「下一首」预览方向随列表正/倒序：正序 index+1，倒序 index-1（与 player.next 一致）
+  const listDesc = useSettings((s) => Boolean(s.values.listDesc));
+  const nextDir = listDesc ? -1 : 1;
+  const nextSong =
+    index >= 0 && index + nextDir >= 0 && index + nextDir < queue.length
+      ? queue[index + nextDir]
+      : null;
 
   const [showDeviceHint, setShowDeviceHint] = useState(false);
   // 当前曲目的容器信息（格式 / 位深 / 采样率）。读不到就静默隐藏，不影响播放。
   const [trackMeta, setTrackMeta] = useState<TrackMeta | null>(null);
+
+  // ---- 睡眠定时器 ----
+  const sleepMode = useSleepTimer((s) => s.mode);
+  const sleepRemain = useSleepTimer((s) => s.remainMs);
+  const setSleepMinutes = useSleepTimer((s) => s.setMinutes);
+  const setSleepEndOfTrack = useSleepTimer((s) => s.setEndOfTrack);
+  const cancelSleep = useSleepTimer((s) => s.cancel);
+  const [sleepOpen, setSleepOpen] = useState(false);
+  const sleepAnchor = useRef<HTMLButtonElement>(null);
+  /** 浮层打开时给队列面板一个全局信号：暂停歌曲悬停详情，避免卡片残留遮挡 */
+  useEffect(() => {
+    if (sleepOpen) {
+      document.documentElement.dataset.sleepOpen = "1";
+      document.dispatchEvent(new Event("overlay-open"));
+    } else {
+      delete document.documentElement.dataset.sleepOpen;
+    }
+    return () => {
+      delete document.documentElement.dataset.sleepOpen;
+    };
+  }, [sleepOpen]);
+  /** 自定义分钟数（字符串；秒级支持到 1440 分钟 = 24 小时） */
+  const [sleepCustom, setSleepCustom] = useState("");
+  const customMinutes = Number(sleepCustom);
+  const customSleepValid =
+    sleepCustom.trim() !== "" &&
+    Number.isFinite(customMinutes) &&
+    customMinutes >= 1 &&
+    customMinutes <= 1440;
+  const applyCustomSleep = () => {
+    if (!customSleepValid) return;
+    setSleepMinutes(Math.round(customMinutes));
+    setSleepCustom("");
+    setSleepOpen(false);
+  };
+  const sleepActive = sleepMode !== "off";
+  const sleepLabel =
+    sleepMode === "duration"
+      ? `${Math.max(1, Math.ceil(sleepRemain / 60000))} 分钟后暂停`
+      : sleepMode === "end"
+        ? "当前播完后暂停"
+        : "";
 
   useEffect(() => {
     const path = song?.filepath;
@@ -332,6 +383,18 @@ export function NowPlaying({ onOpenDownload, onOpenSettings }: Props) {
               </div>
 
               <div className="flex items-center gap-2">
+                {/* 睡眠定时器：锚点浮层从按钮下方展开 */}
+                <button
+                  ref={sleepAnchor}
+                  className={cn(
+                    "icon-btn h-8 w-8",
+                    sleepActive && "text-accent-deep"
+                  )}
+                  onClick={() => setSleepOpen((v) => !v)}
+                  title={sleepActive ? `睡眠定时：${sleepLabel}` : "睡眠定时"}
+                >
+                  <Moon size={15} strokeWidth={2.1} fill={sleepActive ? "currentColor" : "none"} />
+                </button>
                 <button className="icon-btn h-8 w-8" onClick={toggleMute} title={muted ? "取消静音" : "静音"}>
                   {muted || volume === 0 ? (
                     <VolumeX size={15} strokeWidth={2.1} />
@@ -363,6 +426,102 @@ export function NowPlaying({ onOpenDownload, onOpenSettings }: Props) {
           </div>
         </div>
       </div>
+
+      <AnchorPopover
+        open={sleepOpen}
+        onClose={() => setSleepOpen(false)}
+        anchor={sleepAnchor.current}
+        width={300}
+        label="睡眠定时"
+      >
+        <div className="flex flex-col p-3">
+          <div className="flex items-center gap-2 px-1 pb-2">
+            <Moon size={14} strokeWidth={2.2} className="text-accent-deep" />
+            <p className="text-[13px] font-semibold text-ink">睡眠定时</p>
+            {sleepActive && (
+              <span className="ml-auto rounded-[6px] bg-accent/12 px-1.5 py-0.5 text-[10px] font-semibold text-accent-deep">
+                {sleepMode === "duration"
+                  ? (() => {
+                      const s = Math.max(0, Math.round(sleepRemain / 1000));
+                      const m = Math.floor(s / 60);
+                      const sec = s % 60;
+                      return `${m}:${String(sec).padStart(2, "0")}`;
+                    })()
+                  : "播完暂停"}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {[15, 30, 45, 60, 90].map((min) => (
+              <button
+                key={min}
+                onClick={() => {
+                  setSleepMinutes(min);
+                  setSleepOpen(false);
+                }}
+                className="rounded-inner border border-white/60 bg-white/45 px-2 py-2 text-[12px] font-medium text-ink transition-colors hover:bg-white/70"
+              >
+                {min < 60 ? `${min} 分钟` : `${min / 60} 小时`}
+              </button>
+            ))}
+            {/* 自定义分钟数：数字输入 + 应用按钮，替换原来的「2 小时」固定档 */}
+            <div className="flex items-center gap-1 rounded-inner border border-white/60 bg-white/45 px-1.5 py-1">
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                value={sleepCustom}
+                onChange={(e) => {
+                  // 只接受纯数字（按键阶段就过滤掉其它字符）
+                  const digits = e.target.value.replace(/\D/g, "");
+                  // 最多 4 位（1440 分钟 = 24 小时）
+                  setSleepCustom(digits.slice(0, 4));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") applyCustomSleep();
+                }}
+                placeholder="分钟"
+                aria-label="自定义分钟数"
+                className="w-full min-w-0 bg-transparent text-right text-[12px] font-medium tabular-nums text-ink outline-none placeholder:text-[11px] placeholder:text-ink-3"
+              />
+              <span className="shrink-0 text-[10px] text-ink-3">分</span>
+              <button
+                onClick={() => applyCustomSleep()}
+                disabled={!customSleepValid}
+                className="shrink-0 rounded-[6px] bg-accent px-1.5 py-1 text-[10.5px] font-semibold text-white transition-opacity disabled:opacity-40"
+                title="按时长开始倒计时"
+              >
+                定
+              </button>
+            </div>
+          </div>
+          <button
+            onClick={() => {
+              setSleepEndOfTrack();
+              setSleepOpen(false);
+            }}
+            className="mt-1.5 rounded-inner border border-white/60 bg-white/45 px-3 py-2 text-[12px] font-medium text-ink transition-colors hover:bg-white/70"
+          >
+            播完当前歌曲后暂停
+          </button>
+          {sleepActive && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="mt-1.5"
+              onClick={() => {
+                cancelSleep();
+                setSleepOpen(false);
+              }}
+            >
+              取消定时
+            </Button>
+          )}
+          <p className="mt-2 px-1 text-[10.5px] leading-relaxed text-ink-3">
+            到时会暂停播放；重新打开软件不会保留定时。
+          </p>
+        </div>
+      </AnchorPopover>
     </section>
   );
 }

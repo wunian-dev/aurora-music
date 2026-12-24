@@ -24,6 +24,7 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, "index.html"),
         lyrics: resolve(__dirname, "lyrics.html"),
+        mini: resolve(__dirname, "mini.html"),
       },
     },
   },

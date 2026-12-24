@@ -239,14 +239,15 @@ export const api = {
       { key: "duplicate", label: "重复曲目", count: 4, items: [] },
       { key: "tags", label: "标签残缺", count: 55, items: [] },
       { key: "quality", label: "低码率 / 假无损", count: 14, items: [] },
-      { key: "media", label: "无歌词 / 无封面", count: 31, items: [] },
+      { key: "lyric", label: "无歌词", count: 17, items: [] },
+      { key: "cover", label: "无封面", count: 14, items: [] },
       { key: "naming", label: "命名不规范", count: 9, items: [] },
     ],
   }),
   healthDetail: async (dim: string) => {
     const label: Record<string, string> = {
       missing: "缺失文件", duplicate: "重复曲目", tags: "标签残缺",
-      quality: "低码率 / 假无损", media: "无歌词 / 无封面", naming: "命名不规范",
+      quality: "低码率 / 假无损", lyric: "无歌词", cover: "无封面", naming: "命名不规范",
     };
     const mk = (i: number) => ({
       id: `demo-${dim}-${i}`,
@@ -289,8 +290,15 @@ export const api = {
   renameUndo: async () => "预览环境不支持撤销",
   renameCanUndo: async () => false,
   writeTextFile: async () => {},
+  readTextFile: async () => "{}",
+  readImageDataUrl: async () => "",
   toggleLyricsWindow: async () => false,
   lyricsWindowVisible: async () => false,
+  openMiniWindow: async () => {},
+  closeMiniWindow: async () => {},
+  toggleMiniWindow: async () => false,
+  miniWindowVisible: async () => false,
+  miniBeginDrag: async () => {},
   saveWindowSize: async () => {},
   saveLyricsGeometry: async () => {},
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Disc3, Library, Settings2, SlidersHorizontal, Stethoscope, Subtitles, Trophy } from "lucide-react";
+import { BarChart3, Disc3, Library, Settings2, SlidersHorizontal, Stethoscope, Subtitles, Trophy } from "lucide-react";
 import { api } from "@/lib/api";
 import { useApp } from "@/store/app";
 import { usePlayer } from "@/store/player";
@@ -16,6 +16,8 @@ interface Props {
   onOpenDownload(anchor?: HTMLElement): void;
   /** 听歌成就（插在 音效 / 导入 之间）—— 居中大弹窗，锚点按钮用于从按钮方向展开/收回 */
   onOpenAchievements(anchor?: HTMLElement): void;
+  /** 听歌统计 —— 只读报表弹窗 */
+  onOpenStats(anchor?: HTMLElement): void;
   /** 传回触发按钮本身，弹窗以它为锚点「长出来 / 缩回去」 */
   onOpenSettings(anchor?: HTMLElement): void;
   onOpenHealth(anchor?: HTMLElement): void;
@@ -25,6 +27,7 @@ export function Sidebar({
   onOpenEffects,
   onOpenDownload,
   onOpenAchievements,
+  onOpenStats,
   onOpenSettings,
   onOpenHealth,
 }: Props) {
@@ -114,6 +117,12 @@ export function Sidebar({
         dot={hasUnreadAchievement}
         icon={<Trophy size={17} strokeWidth={2} />}
         onClick={(e) => onOpenAchievements(e.currentTarget)}
+      />
+      <RailButton
+        label="统计"
+        anchor
+        icon={<BarChart3 size={17} strokeWidth={2} />}
+        onClick={(e) => onOpenStats(e.currentTarget)}
       />
       <RailButton
         label="导入"

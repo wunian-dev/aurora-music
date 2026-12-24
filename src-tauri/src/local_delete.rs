@@ -35,6 +35,8 @@ pub struct Target {
     pub path: String,
     /// 音乐库里记录的时长（毫秒），0 = 未知（跳过核对）
     pub duration: u64,
+    /// 在线歌（filepath 是 stream/ 缓存文件）→ 删除走「清缓存」分支，不进回收站
+    pub online: bool,
 }
 
 /// 单条结果。`ok` 为真表示文件已进回收站（或本来就不存在）。
@@ -313,6 +315,7 @@ mod tests {
                 .to_string_lossy()
                 .to_string(),
             duration: 1000,
+            online: false,
         };
         assert!(precheck(&t, &[], "", false).is_ok());
     }
@@ -325,6 +328,7 @@ mod tests {
             id: "1".into(),
             path: path.to_string_lossy().to_string(),
             duration: 0,
+            online: false,
         };
         let dir = std::env::temp_dir().to_string_lossy().to_string();
         let res = precheck(&t, &[dir], &t.path, true);
@@ -341,6 +345,7 @@ mod tests {
             id: "1".into(),
             path: path.to_string_lossy().to_string(),
             duration: 0,
+            online: false,
         };
         let res = precheck(&t, &[r"D:\SomewhereElse".to_string()], "", false);
         let warnings = res.expect("应放行，只给警告");

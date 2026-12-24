@@ -1,18 +1,22 @@
 import { listen } from "@tauri-apps/api/event";
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   CircleSlash,
   Disc3,
   FileMusic,
   Loader2,
   RefreshCw,
   Sparkles,
+  Tags,
   TriangleAlert,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type {
   EnrichApplyItem,
+  EnrichCandidate,
   EnrichConfidence,
   EnrichMatch,
   EnrichScanItem,
@@ -60,7 +64,12 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
   /** 已经跑过一轮匹配（用来区分「匹配中」和「还没开始匹配」） */
   const [matched, setMatched] = useState(false);
   const [matches, setMatches] = useState<EnrichMatch[]>([]);
+  /** 勾选要写的曲目 id 集合 */
   const [chosen, setChosen] = useState<Set<string>>(new Set());
+  /** 每条曲目当前选中的候选（key = song id，value = 候选的下标；缺省 = 0 最高分） */
+  const [pickedCandidate, setPickedCandidate] = useState<Record<string, number>>({});
+  /** 展开查看候选列表的曲目 id */
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [progress, setProgress] = useState<{ done: number; total: number; title: string }>({
     done: 0,
     total: 0,
@@ -80,6 +89,8 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
     setMatches([]);
     setMatched(false);
     setChosen(new Set());
+    setPickedCandidate({});
+    setExpanded(new Set());
     setResult(null);
     setProgress({ done: 0, total: 0, title: "" });
     if (initialWant) setWant(initialWant);
@@ -138,6 +149,8 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
     setPhase("match");
     setMatched(false);
     setProgress({ done: 0, total: idsToMatch.length, title: "" });
+    setPickedCandidate({});
+    setExpanded(new Set());
     try {
       const res = await api.enrichRun(idsToMatch, want, overwrite, []);
       setMatched(true);
@@ -157,19 +170,39 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
     }
   };
 
+  /** 取某条曲目当前选中的候选（缺省 = 最高分那条，即 candidates[0]） */
+  const candidateOf = (m: EnrichMatch) => {
+    const idx = pickedCandidate[m.id] ?? 0;
+    return m.candidates[idx] ?? null;
+  };
+
+  /** 候选上是否可写词 / 图（按 want + 候选自身能力算） */
+  const candidateWillWrite = (m: EnrichMatch, c: EnrichCandidate | null) => {
+    if (!c) return { lyric: false, cover: false };
+    return {
+      lyric: want.lyric && c.hasLyric,
+      cover: want.cover && c.hasCover,
+    };
+  };
+
   const doApply = async () => {
     const picks = matches.filter((m) => chosen.has(m.id));
     if (picks.length === 0) {
       toast.info("还没有勾选任何一项");
       return;
     }
-    const payload: EnrichApplyItem[] = picks.map((m) => ({
-      id: m.id,
-      sourceId: m.sourceId,
-      trackId: m.trackId,
-      wantLyric: m.willWriteLyric,
-      wantCover: m.willWriteCover,
-    }));
+    const payload: EnrichApplyItem[] = picks.map((m) => {
+      const c = candidateOf(m);
+      const w = candidateWillWrite(m, c);
+      return {
+        id: m.id,
+        sourceId: c?.sourceId ?? m.sourceId,
+        trackId: c?.trackId ?? m.trackId,
+        wantLyric: w.lyric,
+        wantCover: w.cover,
+        wantTag: Boolean(want.tag),
+      };
+    });
     setWriting(true);
     setProgress({ done: 0, total: payload.length, title: "" });
     try {
@@ -199,9 +232,35 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
     });
   };
 
+  /** 用户点选了某个候选：记住下标；同时自动勾选该曲目（用户显然想写它） */
+  const pickCandidate = (m: EnrichMatch, idx: number) => {
+    setPickedCandidate((prev) => ({ ...prev, [m.id]: idx }));
+    setChosen((prev) => {
+      const next = new Set(prev);
+      next.add(m.id);
+      return next;
+    });
+  };
+
+  const toggleExpand = (id: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const writeCount = useMemo(
-    () => matches.filter((m) => chosen.has(m.id) && (m.willWriteLyric || m.willWriteCover)).length,
-    [matches, chosen]
+    () =>
+      matches.filter((m) => {
+        if (!chosen.has(m.id)) return false;
+        const c = candidateOf(m);
+        const w = candidateWillWrite(m, c);
+        return w.lyric || w.cover || Boolean(want.tag);
+      }).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [matches, chosen, pickedCandidate, want]
   );
 
   const pct = progress.total > 0 ? (progress.done / progress.total) * 100 : 0;
@@ -210,9 +269,16 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
   const selectableIds = useMemo(
     () =>
       matches
-        .filter((m) => m.confidence !== "none" && (m.willWriteLyric || m.willWriteCover))
+        .filter((m) => {
+          const c = candidateOf(m);
+          if (!c) return false;
+          const w = candidateWillWrite(m, c);
+          if (!(w.lyric || w.cover)) return false;
+          return c.confidence !== "none";
+        })
         .map((m) => m.id),
-    [matches]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [matches, pickedCandidate, want]
   );
   const allSelected = selectableIds.length > 0 && selectableIds.every((id) => chosen.has(id));
   const someSelected = selectableIds.some((id) => chosen.has(id));
@@ -342,6 +408,18 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
           />
           <Disc3 size={13} /> 封面
         </label>
+        <label
+          className="flex items-center gap-2 text-[12px] font-medium text-ink-2"
+          title="补写缺失的歌手 / 专辑标签（已有的不动）"
+        >
+          <input
+            type="checkbox"
+            checked={Boolean(want.tag)}
+            onChange={(e) => setWant((w) => ({ ...w, tag: e.target.checked }))}
+            className="accent-[var(--accent)]"
+          />
+          <Tags size={13} /> 标签
+        </label>
         <div className="ml-auto flex items-center gap-2">
           <span className="text-[11.5px] font-medium text-ink-3">覆盖已有内容</span>
           <Switch checked={overwrite} onCheckedChange={setOverwrite} />
@@ -384,22 +462,48 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
             <div className="flex items-center gap-2 px-1 pb-1 text-[10px] font-semibold text-ink-3">
               <span className="w-4" />
               <span className="min-w-0 flex-1">本地曲目</span>
-              <span className="w-[210px] shrink-0">平台匹配</span>
+              <span className="w-[210px] shrink-0">平台匹配（点「展开候选」可换源）</span>
               <span className="w-[52px] shrink-0 text-right">时长差</span>
               <span className="w-[54px] shrink-0 text-center">置信度</span>
               <span className="w-[62px] shrink-0 text-center">写入</span>
             </div>
             {matches.map((m) => {
               const picked = chosen.has(m.id);
-              const selectable = m.confidence !== "none" && (m.willWriteLyric || m.willWriteCover);
+              const cand = candidateOf(m);
+              const w = candidateWillWrite(m, cand);
+              const selectable = Boolean(cand) && cand!.confidence !== "none" && (w.lyric || w.cover || Boolean(want.tag));
+              const isExpanded = expanded.has(m.id);
+              const chosenIdx = pickedCandidate[m.id] ?? 0;
               return (
-                <MatchRow
-                  key={m.id}
-                  m={m}
-                  picked={picked}
-                  selectable={selectable}
-                  onToggle={() => selectable && toggle(m.id)}
-                />
+                <div key={m.id} className="flex flex-col">
+                  <MatchRow
+                    m={m}
+                    cand={cand}
+                    picked={picked}
+                    selectable={selectable}
+                    willLyric={w.lyric}
+                    willCover={w.cover}
+                    expanded={isExpanded}
+                    candidateCount={m.candidates?.length ?? 0}
+                    onToggle={() => selectable && toggle(m.id)}
+                    onToggleExpand={() => toggleExpand(m.id)}
+                  />
+                  {isExpanded && (
+                    <div className="mb-1 ml-5 flex flex-col gap-1 rounded-[10px] border border-white/70 bg-white/60 p-1.5">
+                      {(m.candidates ?? []).map((c, i) => (
+                        <CandidateCard
+                          key={`${c.sourceId}-${c.trackId}`}
+                          c={c}
+                          selected={i === chosenIdx}
+                          onSelect={() => pickCandidate(m, i)}
+                        />
+                      ))}
+                      {(m.candidates ?? []).length === 0 && (
+                        <p className="px-2 py-1 text-[10.5px] text-ink-3">没有其他候选</p>
+                      )}
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -436,16 +540,29 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
 
 function MatchRow({
   m,
+  cand,
   picked,
   selectable,
+  willLyric,
+  willCover,
+  expanded,
+  candidateCount,
   onToggle,
+  onToggleExpand,
 }: {
   m: EnrichMatch;
+  cand: EnrichCandidate | null;
   picked: boolean;
   selectable: boolean;
+  willLyric: boolean;
+  willCover: boolean;
+  expanded: boolean;
+  candidateCount: number;
   onToggle(): void;
+  onToggleExpand(): void;
 }) {
-  const dt = Math.round(m.durationDeltaMs / 1000);
+  const dt = cand ? Math.round(cand.durationDeltaMs / 1000) : 0;
+  const conf = cand?.confidence ?? "none";
   return (
     <div
       className={cn(
@@ -466,42 +583,134 @@ function MatchRow({
         <p className="truncate text-[10px] text-ink-3">{m.artist || "未知歌手"}</p>
       </div>
       <div className="w-[210px] shrink-0">
-        {m.confidence === "none" ? (
+        {!cand || conf === "none" ? (
           <p className="flex items-center gap-1 text-[10.5px] text-ink-3">
             <TriangleAlert size={10} /> {m.note || "没有匹配"}
           </p>
         ) : (
           <>
-            <p className="truncate text-[11.5px] font-medium text-ink-2" title={`${m.foundTitle} - ${m.foundArtist}`}>
-              {m.foundTitle}
+            <p className="truncate text-[11.5px] font-medium text-ink-2" title={`${cand.foundTitle} - ${cand.foundArtist}`}>
+              {cand.foundTitle}
             </p>
             <p className="truncate text-[10px] text-ink-3">
-              {m.foundArtist} · {m.source}
+              {cand.foundArtist} · {cand.source}
             </p>
           </>
         )}
       </div>
       <span className="w-[52px] shrink-0 text-right text-[10.5px] tabular-nums text-ink-3">
-        {m.confidence === "none" ? "—" : dt === 0 ? "一致" : `±${dt}s`}
+        {conf === "none" ? "—" : dt === 0 ? "一致" : `±${dt}s`}
       </span>
       <span className="flex w-[54px] shrink-0 justify-center">
         <span
           className={cn(
             "rounded-full px-1.5 py-[1px] text-[10px] font-semibold",
-            m.confidence === "high"
+            conf === "high"
               ? "bg-[rgba(31,138,91,0.14)] text-[#1F8A5B]"
-              : m.confidence === "mid"
+              : conf === "mid"
                 ? "bg-[rgba(214,158,46,0.16)] text-[#8a6412]"
                 : "bg-white/70 text-ink-3"
           )}
         >
-          {CONFIDENCE_LABEL[m.confidence]}
+          {CONFIDENCE_LABEL[conf]}
         </span>
       </span>
       <span className="flex w-[62px] shrink-0 justify-center gap-1 text-[10px] font-semibold">
-        <span className={m.willWriteLyric ? "text-accent-deep" : "text-ink-3/50"}>词</span>
-        <span className={m.willWriteCover ? "text-accent-deep" : "text-ink-3/50"}>图</span>
+        <span className={willLyric ? "text-accent-deep" : "text-ink-3/50"}>词</span>
+        <span className={willCover ? "text-accent-deep" : "text-ink-3/50"}>图</span>
       </span>
+      <button
+        type="button"
+        onClick={onToggleExpand}
+        className="flex shrink-0 items-center gap-0.5 rounded-[6px] px-1 py-0.5 text-[10px] font-medium text-ink-3 transition-colors hover:bg-white/60 hover:text-ink"
+        title={expanded ? "收起候选" : `展开查看 ${candidateCount} 个候选（可换源）`}
+        disabled={candidateCount === 0}
+      >
+        {expanded ? <ChevronDown size={11} strokeWidth={2.2} /> : <ChevronRight size={11} strokeWidth={2.2} />}
+        {candidateCount > 1 ? candidateCount : "内容"}
+      </button>
     </div>
+  );
+}
+
+/** 候选卡片：显示平台内容（歌名/歌手/来源/时长差/歌词预览/封面缩略图），点击选中 */
+function CandidateCard({
+  c,
+  selected,
+  onSelect,
+}: {
+  c: EnrichCandidate;
+  selected: boolean;
+  onSelect(): void;
+}) {
+  const dt = Math.round(c.durationDeltaMs / 1000);
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className={cn(
+        "flex items-start gap-2 rounded-[8px] px-2 py-1.5 text-left transition-colors",
+        selected ? "bg-accent/12 ring-1 ring-[var(--accent)]" : "hover:bg-white/70"
+      )}
+    >
+      <span
+        className={cn(
+          "mt-0.5 h-3 w-3 shrink-0 rounded-full border-2",
+          selected ? "border-[var(--accent)] bg-[var(--accent)]" : "border-ink-3/40"
+        )}
+      />
+      {c.coverUrl ? (
+        <img
+          src={c.coverUrl}
+          alt=""
+          className="h-9 w-9 shrink-0 rounded-[5px] object-cover"
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={(e) => {
+            (e.currentTarget as HTMLImageElement).style.display = "none";
+          }}
+        />
+      ) : (
+        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[5px] bg-white/60 text-ink-3/60">
+          <Disc3 size={14} />
+        </span>
+      )}
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <p className="truncate text-[11.5px] font-semibold text-ink">{c.foundTitle}</p>
+          <span className="shrink-0 rounded-full bg-white/70 px-1.5 py-[1px] text-[9.5px] font-medium text-ink-3">
+            {c.source}
+          </span>
+          <span
+            className={cn(
+              "shrink-0 rounded-full px-1.5 py-[1px] text-[9.5px] font-semibold",
+              c.confidence === "high"
+                ? "bg-[rgba(31,138,91,0.14)] text-[#1F8A5B]"
+                : c.confidence === "mid"
+                  ? "bg-[rgba(214,158,46,0.16)] text-[#8a6412]"
+                  : "bg-white/70 text-ink-3"
+            )}
+          >
+            {CONFIDENCE_LABEL[c.confidence]}
+          </span>
+          <span className="ml-auto shrink-0 text-[10px] tabular-nums text-ink-3">
+            {dt === 0 ? "时长一致" : `±${dt}s`}
+          </span>
+        </div>
+        <p className="truncate text-[10px] text-ink-3">
+          {c.foundArtist}
+          {c.foundAlbum ? ` · ${c.foundAlbum}` : ""}
+        </p>
+        {c.lyricPreview && (
+          <p className="mt-1 line-clamp-2 whitespace-pre-wrap text-[10px] leading-snug text-ink-2/80">
+            {c.lyricPreview}
+          </p>
+        )}
+        <div className="mt-0.5 flex items-center gap-2 text-[9.5px] text-ink-3">
+          <span className={c.hasLyric ? "text-[#1F8A5B]" : ""}>歌词 {c.hasLyric ? "有" : "无"}</span>
+          <span className={c.hasCover ? "text-[#1F8A5B]" : ""}>封面 {c.hasCover ? "有" : "无"}</span>
+        </div>
+      </div>
+    </button>
   );
 }

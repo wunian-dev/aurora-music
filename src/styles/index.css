@@ -688,6 +688,12 @@ input[type="range"].slider:active::-webkit-slider-thumb {
   overflow: hidden;
   user-select: none;
 }
+
+.mini-body {
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+}
 /**
  * 桌面歌词玻璃卡片。
  *

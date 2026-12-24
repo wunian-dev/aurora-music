@@ -2,9 +2,11 @@ import {
   CheckCheck,
   Disc3,
   Download,
+  FileMusic,
   FileWarning,
   Files,
   Loader2,
+  PenLine,
   RefreshCw,
   Sparkles,
   Stethoscope,
@@ -14,7 +16,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import type { HealthDimension, HealthDimKey, HealthIssue, HealthOverview } from "@/lib/types";
+import type { EnrichWant, HealthDimension, HealthDimKey, HealthIssue, HealthOverview, Song } from "@/lib/types";
 import { useApp } from "@/store/app";
 import { usePlayer } from "@/store/player";
 import { toast } from "@/store/toast";
@@ -28,15 +30,18 @@ const DIM_ICON: Record<HealthDimKey, React.ReactNode> = {
   duplicate: <Files size={14} />,
   tags: <Tags size={14} />,
   quality: <Disc3 size={14} />,
-  media: <Type size={14} />,
+  lyric: <Type size={14} />,
+  cover: <FileMusic size={14} />,
   naming: <Stethoscope size={14} />,
 };
 
 interface Props {
   open: boolean;
   onClose(): void;
-  /** 从体检页「一键补全」跳到抓取器 */
-  onEnrich(ids: string[]): void;
+  /** 从体检页「一键补全」跳到抓取器；want 依维度自动带（media → 歌词+封面，tags → 标签） */
+  onEnrich(ids: string[], want?: EnrichWant): void;
+  /** 手动补全：编辑选中（或整个维度）歌曲的信息（队列式逐首） */
+  onManualEdit(songs: Song[]): void;
   /** 触发按钮，弹窗以它为锚点「长出来 / 缩回去」 */
   anchor?: HTMLElement | null;
 }
@@ -47,7 +52,7 @@ interface Props {
  * 只读扫描，点哪个维度才算哪个（`health_detail`）。
  * 左侧是维度与计数，中间是问题明细，底部是批量操作。
  */
-export function HealthDialog({ open, onClose, onEnrich, anchor }: Props) {
+export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: Props) {
   const [overview, setOverview] = useState<HealthOverview | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [active, setActive] = useState<HealthDimKey | null>(null);
@@ -56,6 +61,8 @@ export function HealthDialog({ open, onClose, onEnrich, anchor }: Props) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   /** 正在编辑改名的曲目 id 列表（null = 没在改名） */
   const [renaming, setRenaming] = useState<string[] | null>(null);
+  /** 「重下高音质」进行中（防止重复点击） */
+  const [redownloading, setRedownloading] = useState(false);
 
   const runOverview = useCallback(async () => {
     setLoadingOverview(true);
@@ -139,7 +146,32 @@ export function HealthDialog({ open, onClose, onEnrich, anchor }: Props) {
       toast.info("没有要补的曲目");
       return;
     }
-    onEnrich(ids);
+    // 按维度带上默认 want：无歌词 → 只补歌词；无封面 → 只补封面；标签残缺 → 补标签（+封面）
+    const want: EnrichWant =
+      active === "lyric"
+        ? { lyric: true, cover: false, tag: false }
+        : active === "cover"
+          ? { lyric: false, cover: true, tag: false }
+          : { lyric: false, cover: true, tag: true };
+    onEnrich(ids, want);
+  };
+
+  /** 手动补全：把选中（或当前维度全部）的歌带进歌曲信息编辑器，逐首手动改 */
+  const doManualEdit = () => {
+    const ids = selected.size > 0 ? [...selected] : (detail?.items.map((i) => i.id) ?? []);
+    if (ids.length === 0) {
+      toast.info("没有要编辑的曲目");
+      return;
+    }
+    const all = useApp.getState().songs;
+    const songs = ids
+      .map((id) => all.find((s) => s.id === id))
+      .filter((s): s is Song => Boolean(s));
+    if (songs.length === 0) {
+      toast.info("找不到这些曲目");
+      return;
+    }
+    onManualEdit(songs);
   };
 
   /**
@@ -193,6 +225,63 @@ export function HealthDialog({ open, onClose, onEnrich, anchor }: Props) {
     }
   };
 
+  /**
+   * 重下高音质：对选中的（或整个 quality 维度）曲目逐首发起下载。
+   *
+   * 在线歌：直接用其 online.sourceId/trackId 走 resolveTrack → downloadEnqueue。
+   * 本地低码率歌：先联网搜一遍（歌名 + 歌手），取第一条能下载的结果，再 resolveTrack。
+   * 下载完成后入库时会自动替换旧的低码率本地条目（移回收站），见后端 replace_low_bitrate_local。
+   */
+  const doRedownload = async () => {
+    const ids = selected.size > 0 ? [...selected] : (detail?.items.map((i) => i.id) ?? []);
+    if (ids.length === 0) {
+      toast.info("没有要重下的曲目");
+      return;
+    }
+    const all = useApp.getState().songs;
+    const songs = ids
+      .map((id) => all.find((s) => s.id === id))
+      .filter((s): s is (typeof all)[number] => Boolean(s));
+    let queued = 0;
+    let failed = 0;
+    setRedownloading(true);
+    try {
+      for (const song of songs) {
+        try {
+          let sourceId = song.online?.sourceId ?? "";
+          let trackId = song.online?.trackId ?? "";
+          if (!sourceId || !trackId) {
+            // 本地歌：搜索取第一条可下载结果
+            const query = song.artist ? `${song.title} ${song.artist}` : song.title;
+            const res = await api.musicSearch(query);
+            const hit = res.results.find((r) => r.effectiveQuality !== null) ?? res.results[0];
+            if (!hit) throw new Error("没有找到可下载的来源");
+            sourceId = hit.sourceId;
+            trackId = hit.trackId;
+          }
+          // 不传 preferred → 后端取下载设置里的当前音质（downloadQuality）
+          const remote = await api.resolveTrack(sourceId, trackId, undefined, {
+            name: song.title,
+            artist: song.artist,
+            album: song.album,
+            durationSecs: song.duration > 0 ? Math.round(song.duration / 1000) : undefined,
+          });
+          await api.downloadEnqueue(remote);
+          queued += 1;
+        } catch (e) {
+          failed += 1;
+          console.warn(`[重下高音质] ${song.title} 失败`, e);
+        }
+      }
+      if (queued > 0) {
+        toast.success(`已加入下载队列 ${queued} 首（完成后自动替换旧低码率文件）`);
+      }
+      if (failed > 0) toast.error(`${failed} 首没能加入队列（详见日志）`);
+    } finally {
+      setRedownloading(false);
+    }
+  };
+
   /** 进入改名面板：有勾选就用勾选的，没勾选就用当前维度全部 */
   const doRename = () => {
     const ids = selected.size > 0 ? [...selected] : (detail?.items.map((i) => i.id) ?? []);
@@ -218,9 +307,11 @@ export function HealthDialog({ open, onClose, onEnrich, anchor }: Props) {
    */
   const editing = renaming !== null;
 
-  const canEnrich = active === "media" || active === "tags";
+  const canEnrich =
+    active === "lyric" || active === "cover" || active === "tags";
   const canRemove = active === "duplicate" || active === "missing";
   const canRename = active === "naming";
+  const canRedownload = active === "quality";
 
   return (
     <Dialog
@@ -278,9 +369,36 @@ export function HealthDialog({ open, onClose, onEnrich, anchor }: Props) {
           >
             <CheckCheck size={12} /> 忽略本次提醒
           </Button>
+          {(canEnrich || canRename) && (
+            <Button
+              variant="glass"
+              size="sm"
+              disabled={editing || (detail?.items.length ?? 0) === 0}
+              onClick={doManualEdit}
+              title="逐首手动编辑歌曲信息（歌名/歌手/专辑/封面/歌词）"
+            >
+              <PenLine size={13} /> 手动补全
+            </Button>
+          )}
           {canEnrich && (
             <Button variant="accent" size="sm" disabled={editing} onClick={doEnrich}>
-              <Sparkles size={13} /> 一键补全
+              <Sparkles size={13} />{" "}
+              {active === "lyric" ? "补全歌词" : active === "cover" ? "补全封面" : "一键补全"}
+            </Button>
+          )}
+          {canRedownload && (
+            <Button
+              variant="accent"
+              size="sm"
+              disabled={editing || redownloading || (detail?.items.length ?? 0) === 0}
+              onClick={() => void doRedownload()}
+            >
+              {redownloading ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Download size={13} />
+              )}
+              {redownloading ? "正在加入队列…" : "重下高音质"}
             </Button>
           )}
           {canRename && (
@@ -379,7 +497,7 @@ export function HealthDialog({ open, onClose, onEnrich, anchor }: Props) {
               className="h-3.5 w-3.5 accent-[var(--accent)]"
             />
             <span className="min-w-0 flex-1">曲目</span>
-            <span className="w-[160px] shrink-0">问题</span>
+            <span className="w-[240px] shrink-0">问题</span>
           </div>
           <div className="scroll-thin min-h-0 flex-1 overflow-y-auto p-1.5">
             {loadingDetail && (
@@ -489,7 +607,7 @@ function IssueRow({
         )}
       </div>
       <span
-        className="w-[140px] shrink-0 truncate text-[10.5px] text-[#8a6412]"
+        className="w-[240px] shrink-0 break-words text-[10.5px] leading-snug text-[#8a6412]"
         title={item.detail}
       >
         {item.detail}
