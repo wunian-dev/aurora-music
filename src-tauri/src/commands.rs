@@ -768,26 +768,91 @@ pub fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
 
 // ---------------------------------------------------------------- 任务栏迷你歌词条
 
-/// 任务栏托盘区左缘（物理像素）。托盘图标增减会让 TrayNotifyWnd 变宽，
-/// 迷你条右缘跟着左移，不会盖住系统托盘。
+/// 任务栏托盘可视区左缘（物理像素）。
+///
+/// 🔴 不能只取 `TrayNotifyWnd` 的 `GetWindowRect().left`：
+///    Win11 的托盘图标和「显示隐藏的图标（^）」都画在 XAML 树里，
+///    `TrayNotifyWnd` 这个旧 HWND 的矩形包含布局槽位/重排时的瞬时旧值，
+///    会出现左缘比 `^` 按钮实际左边缘偏大（或偏小抖动）的情况，
+///    导致迷你条有时盖住 `^`、有时不盖（2026-12-25 用户反馈）。
+///    这里优先用 UI Automation 找任务栏里所有 `SystemTray.*` 可见元素中
+///    最左边的那个（通常就是 `^` 折叠按钮，没有折叠时是首个托盘图标）的左边缘；
+///    UIA 查询失败再回退 `TrayNotifyWnd` 左缘。结果缓存 1 秒，避免每 250ms 全树遍历。
 #[cfg(windows)]
 fn tray_notify_left() -> Option<i32> {
     use windows::core::w;
     use windows::Win32::Foundation::RECT;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CLSCTX_INPROC_SERVER,
+    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWindowRect};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static CACHE: Mutex<Option<(Instant, i32)>> = Mutex::new(None);
+    if let Ok(g) = CACHE.lock() {
+        if let Some((t, v)) = *g {
+            if t.elapsed() < Duration::from_secs(1) {
+                return Some(v);
+            }
+        }
+    }
 
     let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok()?;
     if tray.0.is_null() {
         return None;
     }
+    let mut tray_rect = RECT::default();
+    if unsafe { GetWindowRect(tray, &mut tray_rect) }.is_err() {
+        return None;
+    }
+
+    // 回退值：TrayNotifyWnd 左缘
     let notify = unsafe { FindWindowExW(Some(tray), None, w!("TrayNotifyWnd"), None) }.ok();
     let target = notify.filter(|h| !h.0.is_null()).unwrap_or(tray);
     let mut rect = RECT::default();
-    if unsafe { GetWindowRect(target, &mut rect) }.is_ok() {
-        Some(rect.left)
+    let hwnd_left = if unsafe { GetWindowRect(target, &mut rect) }.is_ok() {
+        rect.left
     } else {
-        None
+        return None;
+    };
+
+    // 优先值：UIA 树里所有 SystemTray.* 元素的 min(left)
+    let mut uia_left: Option<i32> = None;
+    unsafe {
+        let r: windows::core::Result<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
+        if let Ok(uia) = r {
+            if let Ok(root) = uia.ElementFromHandle(tray) {
+                if let Ok(cond) = uia.CreateTrueCondition() {
+                    if let Ok(els) = root.FindAll(TreeScope_Descendants, &cond) {
+                        let n = els.Length().unwrap_or(0);
+                        for i in 0..n {
+                            let Ok(el) = els.GetElement(i) else { continue };
+                            let Ok(cls) = el.CurrentClassName() else { continue };
+                            if !cls.to_string().starts_with("SystemTray.") {
+                                continue;
+                            }
+                            if let Ok(br) = el.CurrentBoundingRectangle() {
+                                let w = br.right - br.left;
+                                let h = br.bottom - br.top;
+                                if w > 0 && h > 0 && br.left > 0 && br.top >= tray_rect.top - 4 {
+                                    uia_left = Some(uia_left.map_or(br.left, |cur: i32| cur.min(br.left)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    let left = uia_left.unwrap_or(hwnd_left);
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((Instant::now(), left));
+    }
+    Some(left)
 }
 
 #[cfg(not(windows))]
@@ -810,7 +875,7 @@ fn mini_target_position(win: &tauri::WebviewWindow) -> Option<(i32, i32)> {
     let wa = monitor.work_area();
     let w = size.width as i32;
     let h = size.height as i32;
-    let gap = (10.0 * scale).round() as i32;
+    let gap = (12.0 * scale).round() as i32;
     let wa_left = wa.position.x;
     let wa_right = wa.position.x + wa.size.width as i32;
     let wa_bottom = wa.position.y + wa.size.height as i32;
@@ -914,6 +979,14 @@ fn spawn_mini_position_watcher(app: AppHandle) {
     std::thread::Builder::new()
         .name("aurora-mini-pos".into())
         .spawn(move || {
+            // watcher 线程初始化 COM（MTA），供 UIA 查询托盘左缘；已初始化时忽略返回值
+            #[cfg(windows)]
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
             let mut last: Option<(i32, i32)> = None;
             let mut last_pos: Option<(i32, i32)> = None;
             loop {
@@ -963,7 +1036,10 @@ fn spawn_mini_position_watcher(app: AppHandle) {
                 // 自由悬停时 watcher 不碰位置；仍每轮 raise_above_taskbar 保持置顶
                 if MINI_DOCKED.load(Ordering::SeqCst) {
                     if let Some(pos) = mini_target_position(&win) {
-                        if last != Some(pos) {
+                        // 除目标点变化外，窗口实际位置偏离目标（被 DWM/拖动/任务栏重排挪动）
+                        // 也要纠回 —— 只看 last 缓存会在目标点没变时漏纠。
+                        let actual = win.outer_position().ok().map(|p| (p.x, p.y));
+                        if last != Some(pos) || actual != Some(pos) {
                             let _ = win.set_position(tauri::PhysicalPosition::new(pos.0, pos.1));
                             last = Some(pos);
                         }

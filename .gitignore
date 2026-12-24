@@ -48,3 +48,6 @@ src-tauri/.version-stamp
 # 本地调试音源脚本（私有，绝不入库）
 debug-source.js
 test-source-*.js
+
+# 开发版数据目录（与发布版 %APPDATA% 隔离，免得打包/重置脚本误伤本机数据）
+.devdata/

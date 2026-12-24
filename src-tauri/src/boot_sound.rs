@@ -91,10 +91,8 @@ fn remove_all(dir: &Path) {
 ///    前端 `dataDir` 来自 `snapshot`，启动早期还是空字符串，
 ///    传空会让文件写到进程当前目录去。后端取 `app_data_dir()` 永远是对的。
 fn data_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, String> {
-    use tauri::Manager;
-    app.path()
-        .app_data_dir()
-        .map_err(|e| format!("无法定位数据目录：{e}"))
+    // 与 AppState 共用同一套解析：开发版 → src-tauri/.devdata，发布版 → %APPDATA%
+    Ok(crate::state::AppState::resolve_data_dir(app))
 }
 
 /// 当前该用的主题音路径。

@@ -1,6 +1,6 @@
 [package]
 name = "aurora-music"
-version = "2.5.1"
+version = "2.5.2"
 description = "Aurora Music — 本地音乐播放器（Tauri + Rust 后端）"
 authors = ["五年"]
 edition = "2021"
@@ -38,7 +38,7 @@ cpal = "0.15"
 rtrb = "0.3"
 realfft = "3"
 wasapi = "0.28"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_Media_Audio", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_Media_Audio", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility"] }
 keyring = { version = "3.6.3", features = ["windows-native"] }
 rubato = { version = "5", default-features = false, features = ["fft_resampler"] }
 md-5 = "0.10"

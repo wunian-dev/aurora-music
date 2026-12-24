@@ -171,7 +171,9 @@ pub fn init(data_dir: &std::path::Path) {
             base
         }
     };
-    let _ = CURRENT.set(RwLock::new(effective));
+    // 同 sources::init：若 current() 已被提前调用而初始化过 CURRENT，
+    // `CURRENT.set` 会静默失败导致远端/用户规则丢失，必须拿写锁覆盖。
+    *current().write().unwrap_or_else(|e| e.into_inner()) = effective;
 }
 
 /// `deep_merge` 的只读导出（给 `init` 合并两层用）。

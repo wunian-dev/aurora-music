@@ -25,12 +25,10 @@ const MODES: { key: SpectrumMode; label: string }[] = [
 
 /**
  * 频谱特效参数（2026-12-24 用户拍板：不再提供设置开关，直接默认生效）：
- *   mirror  柱底倒影（柱状 / 环形）
  *   breath  低频呼吸（整张频谱轻微缩放）
- *   freeze  暂停时冻结最后一帧再慢衰减
- * 全部恒为 true；保留这个对象是为了保留各处的 fx 读取写法。
+ * 注：柱底倒影已随「频谱底部紧贴分割线」一并移除（2026-12-25）。
  */
-const FX_DEFAULT = { on: true, mirror: true, breath: true, freeze: true };
+const FX_DEFAULT = { breath: true };
 
 /**
  * 实时频谱：数据来自 AnalyserNode（真实 PCM），
@@ -198,7 +196,6 @@ export function VisualizerCard({
         ? 1 + Math.min(0.03, energy * 0.012)
         : 1;
 
-      const fxOn = fxRef.current.on;
 
       // 统一算出这一帧的展示值（0..1）
       const disp = new Float32Array(BARS);
@@ -207,11 +204,11 @@ export function VisualizerCard({
       const m = modeRef.current;
 
       if (m === "mirror") {
-        drawMirror(ctx2d, w, h, disp, colors, breathScale, fxOn);
+        drawMirror(ctx2d, w, h, disp, colors, breathScale);
       } else if (m === "wave") {
-        drawWave(ctx2d, w, h, disp, colors, breathScale, fxOn);
+        drawWave(ctx2d, w, h, disp, colors, breathScale);
       } else {
-        drawBars(ctx2d, w, h, disp, colors, breathScale, fxOn);
+        drawBars(ctx2d, w, h, disp, colors, breathScale);
       }
     };
 
@@ -222,12 +219,12 @@ export function VisualizerCard({
       h: number,
       disp: Float32Array,
       c: { accent: string; deep: string },
-      breathScale: number,
-      fxOn: boolean
+      breathScale: number
     ) => {
       const gap = Math.max(2, w / BARS / 3.2);
       const barW = Math.max(2, (w - gap * (BARS - 1)) / BARS);
-      const baseline = h - 6;
+      // 基线落在画布底边，紧贴卡片底部分割线（border-t），不留空档
+      const baseline = h;
 
       const grad = ctx.createLinearGradient(0, baseline, 0, 8);
       grad.addColorStop(0, c.deep + "66");
@@ -240,40 +237,19 @@ export function VisualizerCard({
       for (let i = 0; i < BARS; i++) {
         const v = disp[i];
         const barH = Math.min(
-          h - 34,
-          Math.max(3, Math.pow(v, 0.78) * (h - 34) * heightGain)
+          h - 24,
+          Math.max(3, Math.pow(v, 0.78) * (h - 24) * heightGain)
         );
         const x = i * (barW + gap);
         const y = baseline - barH;
 
-        // 主体
+        // 主体：底部两角做直角，保证柱脚平齐贴在分割线上
         ctx.fillStyle = grad;
         ctx.beginPath();
         const r = Math.min(barW / 2, 4);
-        ctx.roundRect(x, y, barW, barH, r);
+        ctx.roundRect(x, y, barW, barH, [r, r, 0, 0]);
         ctx.fill();
-
-        // 柱底倒影：baseline 下方画半透明镜像
-        if (fxOn && fxRef.current.mirror) {
-          const mirH = Math.min(barH * 0.34, (h - baseline) * 1.1);
-          if (mirH > 1) {
-            const mirrorGrad = ctx.createLinearGradient(0, baseline + 2, 0, baseline + 2 + mirH);
-            mirrorGrad.addColorStop(0, c.accent + "55");
-            mirrorGrad.addColorStop(0.6, c.deep + "22");
-            mirrorGrad.addColorStop(1, c.deep + "00");
-            ctx.fillStyle = mirrorGrad;
-            ctx.beginPath();
-            ctx.roundRect(x, baseline + 2, barW, mirH, Math.min(barW / 2, 3));
-            ctx.fill();
-          }
-        }
       }
-
-      // 底部基线
-      ctx.fillStyle = "rgba(120,126,180,0.16)";
-      ctx.beginPath();
-      ctx.roundRect(0, baseline + 1, w, 1.5, 1);
-      ctx.fill();
     };
 
     /** 波形：把 48 段值连成平滑曲线，下面填充渐变（示波器感） */
@@ -283,12 +259,12 @@ export function VisualizerCard({
       h: number,
       disp: Float32Array,
       c: { accent: string; deep: string },
-      breathScale: number,
-      fxOn: boolean
+      breathScale: number
     ) => {
-      const padX = 6;
-      const baseline = h - 8;
-      const usable = (h - 40) * breathScale;
+      const padX = 0;
+      // 波形填充底部紧贴卡片分割线，不留空档
+      const baseline = h;
+      const usable = (h - 28) * breathScale;
       const stepX = (w - padX * 2) / (BARS - 1);
 
       // 采样点
@@ -346,12 +322,7 @@ export function VisualizerCard({
       // 曲线上的小圆点：pts[i] 只是采样点，主线是平滑贝塞尔曲线，
       // 采样点并不落在曲线上 —— 画圆点会脱离曲线变成「脏点」（用户截图）。
       // 波形靠线条本身已经足够清晰，这里不再画点。
-
-      // 基线
-      ctx.fillStyle = "rgba(120,126,180,0.16)";
-      ctx.beginPath();
-      ctx.roundRect(0, baseline + 1, w, 1.5, 1);
-      ctx.fill();
+      // 内部不再另画基线，底部由卡片分割线的 border-t 收边。
     };
 
     /**
@@ -364,8 +335,7 @@ export function VisualizerCard({
       h: number,
       disp: Float32Array,
       c: { accent: string; deep: string },
-      breathScale: number,
-      fxOn: boolean
+      breathScale: number
     ) => {
       const gap = Math.max(2, w / BARS / 3.2);
       const barW = Math.max(2, (w - gap * (BARS - 1)) / BARS);
@@ -403,14 +373,12 @@ export function VisualizerCard({
         ctx.roundRect(x, midY - barH, barW, barH, r);
         ctx.fill();
 
-        // 下半镜像（高度 = 上半的 ~0.62，避免过长顶出卡片；透明度由渐变控制）
-        if (fxOn && fxRef.current.mirror) {
-          const mirH = barH * 0.6;
-          ctx.fillStyle = downGrad;
-          ctx.beginPath();
-          ctx.roundRect(x, midY, barW, mirH, r);
-          ctx.fill();
-        }
+        // 下半镜像（高度 = 上半的 ~0.6，镜像形态本身的构成部分）
+        const mirH = barH * 0.6;
+        ctx.fillStyle = downGrad;
+        ctx.beginPath();
+        ctx.roundRect(x, midY, barW, mirH, r);
+        ctx.fill();
       }
     };
 
@@ -492,10 +460,10 @@ export function VisualizerCard({
       </div>
 
       <div className="relative z-[1] mt-2 min-h-0 flex-1">
-        <canvas ref={canvasRef} className="h-full w-full" />
+        <canvas ref={canvasRef} className="block h-full w-full" />
       </div>
 
-      <div className="relative z-[1] mt-2 flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2">
+      <div className="relative z-[1] flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2">
         <div className="min-w-0">
           <p className="truncate text-[12.5px] font-semibold text-ink-2">
             音效 · {effectName}

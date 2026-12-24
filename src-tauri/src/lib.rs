@@ -42,10 +42,8 @@ pub fn run() {
             });
         })
         .setup(|app| {
-            let dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            // 开发版数据目录在 src-tauri/.devdata（打包动不到）；发布版仍是 %APPDATA%
+            let dir = AppState::resolve_data_dir(app.handle());
             let st = AppState::load(dir);
             // 🔴 必须最先 manage：Win11 上 WebView2 启动更快，前端 init() 的
             //    get_snapshot 可能抢在 setup 后半段之前到达；若此时 state 未注册，

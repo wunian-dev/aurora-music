@@ -71,10 +71,46 @@ struct Store {
 pub fn init(dir: &std::path::Path) {
     let path = dir.join("sources.json");
     let _ = USER_PATH.set(path.clone());
-    let data = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or(Value::Null);
+    let next = load_store(&path);
+    let (n, active) = (next.apis.len(), next.active_id.clone());
+    // 🔴 不能用 `let _ = STORE.set(...)`：OnceLock 一旦被任何提前到来的调用方
+    //    （`store()` / `store_mut()` 里的 `get_or_init`）用空默认值初始化过，
+    //    `set` 会静默返回 Err，把读到的真实音源整个丢掉 —— 表现为「磁盘 sources.json
+    //    有 3 条，启动却随机加载 0 条」（2026-12-25 实锤）。
+    //    这里始终拿写锁覆盖已初始化的 Store，保证后执行者一定生效。
+    {
+        let mut guard = store_mut();
+        *guard = next;
+    }
+    // 若运行时此前基于空 Store 初始化过（无激活脚本/空声明），强制失效并重建
+    runtime::clear_declared();
+    alert::reset();
+    bump_active_version();
+    log(&format!(
+        "[sources] 已加载 {} 个自定义音源 · 激活 {:?}",
+        n, active
+    ));
+}
+
+/// 从磁盘解析音源列表（纯函数，不碰全局 OnceLock，便于单测）。
+/// 文件不存在 = 首次运行属正常；读取/解析失败必须写日志，绝不静默当成空列表。
+fn load_store(path: &PathBuf) -> Store {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log(&format!("[sources] 读取 sources.json 失败（未改动磁盘文件）: {e}"));
+            }
+            return Store::default();
+        }
+    };
+    let data: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            log(&format!("[sources] sources.json 解析失败（未改动磁盘文件）: {e}"));
+            return Store::default();
+        }
+    };
     let mut apis = data
         .get("apis")
         .and_then(|v| v.as_array())
@@ -100,12 +136,7 @@ pub fn init(dir: &std::path::Path) {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .filter(|id| apis.iter().any(|a| a.get("id").and_then(|v| v.as_str()) == Some(id.as_str())));
-    let _ = STORE.set(RwLock::new(Store { apis, active_id }));
-    log(&format!(
-        "[sources] 已加载 {} 个自定义音源 · 激活 {:?}",
-        store().apis.len(),
-        store().active_id
-    ));
+    Store { apis, active_id }
 }
 
 /// 版本计数：每次启用/停用/删除激活项 +1。运行时用它判断"当前 iframe 是否还配得上 active"。
@@ -129,6 +160,15 @@ fn store_mut() -> std::sync::RwLockWriteGuard<'static, Store> {
 
 fn persist(st: &Store) {
     let Some(path) = USER_PATH.get() else { return };
+    // 覆盖前若磁盘上还有非空音源列表，先留一份 .bak 快照 —— 防误清空后可找回
+    if path.exists() {
+        let old = load_store(path);
+        if !old.apis.is_empty() {
+            let bak = path.with_extension("json.bak");
+            let old_body = json!({ "apis": old.apis, "activeId": old.active_id });
+            let _ = std::fs::write(bak, serde_json::to_string(&old_body).unwrap_or_default());
+        }
+    }
     let body = json!({ "apis": st.apis, "activeId": st.active_id });
     if let Err(e) = write_atomic(path, &serde_json::to_string(&body).unwrap_or_default()) {
         log(&format!("[sources] 保存失败: {e}"));
@@ -525,6 +565,18 @@ fn rand3() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn load_store_reads_apis_and_active_from_file() {
+        let dir = std::env::temp_dir().join(format!("aurora-src-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("sources.json");
+        std::fs::write(&p, r#"{"apis":[{"id":"a1","script":"gz_xxx"},{"id":"a2","script":"gz_yyy"}],"activeId":"a2"}"#).unwrap();
+        let st = super::load_store(&p);
+        assert_eq!(st.apis.len(), 2);
+        assert_eq!(st.active_id.as_deref(), Some("a2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
@@ -954,3 +1006,4 @@ pub fn declared_qualities_for(source_id: &str) -> Option<Vec<crate::download::Qu
         Some(out)
     }
 }
+

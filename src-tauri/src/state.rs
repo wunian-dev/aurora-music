@@ -219,6 +219,36 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// 解析数据目录：
+    /// - **开发版**（`tauri dev` / `debug_assertions`）：`<项目根>/src-tauri/.devdata`，
+    ///   打包脚本动不到用户本机数据；**从空白开始**（用户 2026-12-25 拍板，不从发布版复制）。
+    ///   该目录在 `.gitignore` 里，也不会被打进安装包 —— 打包不会带上开发测试数据。
+    /// - **发布版**（`tauri build` 的安装版 / 便携版）：`%APPDATA%/<identifier>`（原目录不变）。
+    pub fn resolve_data_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PathBuf {
+        use tauri::Manager;
+        let prod = app
+            .path()
+            .app_data_dir()
+            .unwrap_or_else(|_| PathBuf::from("."));
+        if !cfg!(debug_assertions) {
+            return prod;
+        }
+        // 二进制在 src-tauri/target/<profile>/ 下：parent=target/debug，ancestors(3)=项目根
+        // .devdata 放项目根（.gitignore 里忽略），打包不会带上
+        let dev = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .and_then(|p| p.ancestors().nth(3).map(|p| p.to_path_buf()))
+            .map(|p| p.join(".devdata"));
+        match dev {
+            Some(d) => {
+                let _ = std::fs::create_dir_all(&d);
+                d
+            }
+            None => prod,
+        }
+    }
+
     pub fn load(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
 
