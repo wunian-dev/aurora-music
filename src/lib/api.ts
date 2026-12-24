@@ -125,8 +125,11 @@ export const api = {
   //    启动早期是空字符串，传空会让文件写到进程当前目录去。
   /** 当前自定义主题音的绝对路径；没导入过返回 null（前端回落内置） */
   bootSoundPath: () => invoke<string | null>("boot_sound_path"),
+  bootSoundSrc: () => invoke<string | null>("boot_sound_src"),
   /** 导入。失败时 reject 的 message 是可直接显示给用户的中文原因 */
   importBootSound: (src: string) => invoke<string>("import_boot_sound", { src }),
+  importBootSoundWavB64: (dataUrl: string) =>
+    invoke<string>("import_boot_sound_wav_b64", { dataUrl }),
   /** 移除自定义，回落到内置 */
   clearBootSound: () => invoke<void>("clear_boot_sound"),
   /** 读任意音频的时长（秒），用于导入前即时提示 */

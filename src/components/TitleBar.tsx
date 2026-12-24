@@ -30,11 +30,27 @@ export function TitleBar() {
   const [srcNoticeOpen, setSrcNoticeOpen] = useState(true);
   const brandRef = useRef<HTMLButtonElement>(null);
 
+  /** 新版本提示是否已读（点开过弹窗 → 停止呼吸光晕）。按版本号存，新版本会重新呼吸。 */
+  const [updateSeen, setUpdateSeen] = useState(false);
+  // 有新版本时：从 localStorage 读「这一版的提示是否已读过」
+  useEffect(() => {
+    if (!update || update.check !== "update") return;
+    try {
+      const seen = localStorage.getItem(`updateSeen:${update.latest}`) === "1";
+      setUpdateSeen(seen);
+    } catch {
+      setUpdateSeen(false);
+    }
+  }, [update]);
+
   // 后端启动时查到了新版本会推这个事件（延迟 6 秒）
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void listen<UpdateCheck>("update-available", (e) => {
       const p = e.payload;
+      void api.nativeLog(
+        `update-available 收到: check=${p?.check} latest=${(p as { latest?: string })?.latest} current=${(p as { current?: string })?.current}`
+      );
       if (p?.check !== "update") return;
 
       // 🔴 前端再校验一次「latest 是否真的大于 current」。
@@ -45,7 +61,8 @@ export function TitleBar() {
       // 这类错位（开发期常见），界面就会显示一个已过期的"有新版本"。
       // 双保险的成本只有几行，但能挡住「明明同版本还提示」这类
       // 看起来像 bug、实际很难解释的现象。
-      if (compareSemver(p.latest, p.current) <= 0) return;
+      // 只在 current 也存在时才做比较（缺字段时不误杀，交给后端的判断）
+      if (p.current && compareSemver(p.latest, p.current) <= 0) return;
 
       setUpdate(p);
       setCachedUpdate(p);
@@ -116,7 +133,18 @@ export function TitleBar() {
               data-popover-anchor
               onClick={() => {
                 setNoticeOpen((v) => {
-                  if (!v) setDlAck(true);
+                  if (!v) {
+                    setDlAck(true);
+                    // 点开即已读：停止呼吸光晕，并记住这一版（换新版本会重新呼吸）
+                    if (update.check === "update" && update.latest) {
+                      try {
+                        localStorage.setItem(`updateSeen:${update.latest}`, "1");
+                      } catch {
+                        /* localStorage 不可用时忽略 */
+                      }
+                    }
+                    setUpdateSeen(true);
+                  }
                   return !v;
                 });
               }}
@@ -127,8 +155,14 @@ export function TitleBar() {
                 Aurora Music
               </span>
               {/* 6px 小圆点实测几乎看不见（用户截图确认），改成带文字的胶囊。
-                  白点去掉：它和「新」字挤在一起像脏点，文字本身已经说明了意思 */}
-              <span className="relative rounded-full bg-accent px-[7px] py-[2.5px] text-[9.5px] font-semibold leading-none text-white shadow-[0_3px_10px_-3px_var(--accent-glow)] transition group-hover:brightness-110">
+                  白点去掉：它和「新」字挤在一起像脏点，文字本身已经说明了意思。
+                  2026-12-24：加「呼吸光晕」（update-badge）——外层 blur 光晕缓慢扩散，
+                  胶囊本体极轻 scale，不做颜色闪烁；点开后加 is-seen 停止呼吸（已读）。 */}
+              <span
+                className={`relative rounded-full bg-accent px-[7px] py-[2.5px] text-[9.5px] font-semibold leading-none text-white shadow-[0_3px_10px_-3px_var(--accent-glow)] transition group-hover:brightness-110 update-badge ${
+                  updateSeen ? "is-seen" : ""
+                }`}
+              >
                 {update.check === "update" ? `新版本 ${update.latest}` : "有新版本"}
                 {dlDoneUnseen && (
                   <span

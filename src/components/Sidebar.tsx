@@ -21,6 +21,8 @@ interface Props {
   /** 传回触发按钮本身，弹窗以它为锚点「长出来 / 缩回去」 */
   onOpenSettings(anchor?: HTMLElement): void;
   onOpenHealth(anchor?: HTMLElement): void;
+  /** 关于 Aurora Music（AU 徽章点击）：使用说明弹窗，以徽章为锚点展开 */
+  onOpenAbout(anchor?: HTMLElement): void;
 }
 
 export function Sidebar({
@@ -30,6 +32,7 @@ export function Sidebar({
   onOpenStats,
   onOpenSettings,
   onOpenHealth,
+  onOpenAbout,
 }: Props) {
   const currentId = useApp((s) => s.currentId);
   const goTo = useApp((s) => s.goTo);
@@ -151,16 +154,19 @@ export function Sidebar({
       />
 
       <div className="mt-auto flex flex-col items-center gap-1.5">
-        <div
-          className="flex h-9 w-9 items-center justify-center rounded-full text-[10.5px] font-bold text-white"
+        <button
+          type="button"
+          onClick={(e) => onOpenAbout(e.currentTarget)}
+          className="press flex h-9 w-9 items-center justify-center rounded-full text-[10.5px] font-bold text-white"
           style={{
             background: "linear-gradient(150deg, var(--accent), var(--accent-deep))",
             boxShadow: "0 10px 20px -10px var(--accent-glow)",
           }}
-          title="本地 · 无需登录"
+          title="关于 Aurora Music（点击查看使用说明）"
+          aria-label="关于 Aurora Music"
         >
           AU
-        </div>
+        </button>
         {/* 版本号从后端读（与 Cargo.toml 同源），不写死 —— 否则发版时容易忘改。
             显示**完整 semver**（2.0.0），与「关于」页、更新提示里的版本号一致；
             截成 2.0 会让用户以为是另一个版本。读不到就不渲染。 */}

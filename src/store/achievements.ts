@@ -49,15 +49,23 @@ export const useAchievements = create<AchievementsState>((set, get) => ({
   lastUnlock: null,
 
   async hydrate() {
-    try {
-      const raw = await api.achievementsGet();
-      const data = normalizeData(raw);
-      pruneCounters(data);
-      set({ data, loaded: true, tick: get().tick + 1 });
-    } catch (e) {
-      console.warn("[achievements] 加载失败（按全新用户处理）", e);
-      set({ loaded: true, tick: get().tick + 1 });
+    // 🔴 加载失败绝不能把 loaded 设为 true：否则之后 noteSongStart/noteTick 会
+    //    往空数据里累计，20 秒后 flush 把空数据写回 achievements.json ——
+    //    旧成就被永久覆盖（用户实测：更新版本后成就被清零）。
+    //    失败时重试几次；仍失败就保持 loaded=false（不统计、不写盘，等下次启动）。
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const raw = await api.achievementsGet();
+        const data = normalizeData(raw);
+        pruneCounters(data);
+        set({ data, loaded: true, tick: get().tick + 1 });
+        return;
+      } catch (e) {
+        console.warn(`[achievements] 加载失败（第 ${attempt + 1} 次）`, e);
+        await new Promise((r) => window.setTimeout(r, 250 * (attempt + 1)));
+      }
     }
+    console.warn("[achievements] 加载始终失败：本次会话不统计、不写盘（保护已有成就数据）");
   },
 
   async reset() {
@@ -109,6 +117,8 @@ function scheduleSave(immediate = false) {
 
 function flush() {
   try {
+    // 🔴 没成功加载过就绝不写盘：空数据写回去会把历史成就覆盖掉
+    if (!useAchievements.getState().loaded) return;
     void api
       .achievementsSet(getData() as unknown as Record<string, unknown>)
       .catch((e) => console.warn("[achievements] 保存失败", e));

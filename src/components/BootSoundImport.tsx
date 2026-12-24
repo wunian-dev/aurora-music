@@ -26,9 +26,17 @@ import { Play, RotateCcw, Square, Upload } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, mediaUrl } from "@/lib/api";
-import { playBootSound, BUILTIN_BOOT_SRC } from "@/lib/bootSound";
+import {
+  playBootSound,
+  builtinBootSrc,
+  getBuiltinPick,
+  setBuiltinPick,
+  BUILTIN_COUNT,
+  type BootSoundHandle,
+} from "@/lib/bootSound";
 import { toast } from "@/store/toast";
 import { Button } from "./ui/Button";
+import { BootSoundCropper } from "./BootSoundCropper";
 
 /** 与后端 `boot_sound.rs` 的常量保持一致。改一处必须改两处。 */
 const MIN_SECONDS = 3;
@@ -37,14 +45,21 @@ const MAX_SECONDS = 20;
 /** 试听时长上限（毫秒）。最长的自定义音频也只有 20 秒，留半秒余量。 */
 const PREVIEW_MAX_MS = MAX_SECONDS * 1000 + 500;
 
+/** 内置三段的名字（与 public/boot/boot-theme-N.mp3 对应） */
+const BUILTIN_NAMES = ["质感女·中文", "质感女·英文", "中国奥罗拉"] as const;
+
 export function BootSoundImport() {
   /** 当前自定义音频路径（null = 用内置） */
   const [customPath, setCustomPath] = useState<string | null>(null);
+  /** 选中的内置段 1~3（localStorage，启动早于 settings hydrate） */
+  const [builtinPick, setBuiltinPickState] = useState<number>(() => getBuiltinPick());
   const [busy, setBusy] = useState(false);
   const [playing, setPlaying] = useState(false);
+  /** 超长音频 → 裁切弹窗目标（path + 时长） */
+  const [cropTarget, setCropTarget] = useState<{ path: string; duration: number } | null>(null);
 
   /** 试听句柄。切换/卸载时必须 stop，否则声音一直挂着 */
-  const previewRef = useRef<{ stop: (d?: number) => void; kill: () => void; setVolume: (v: number) => void; switchSrc: (s: string) => void } | null>(null);
+  const previewRef = useRef<BootSoundHandle | null>(null);
 
   const refresh = useCallback(() => {
     void api
@@ -80,7 +95,7 @@ export function BootSoundImport() {
       return;
     }
     try {
-      const src = customPath ? await mediaUrl(customPath) : BUILTIN_BOOT_SRC;
+      const src = customPath ? await mediaUrl(customPath) : builtinBootSrc(builtinPick);
       const h = playBootSound(src, 0.85);
       previewRef.current = h;
       setPlaying(true);
@@ -142,9 +157,8 @@ export function BootSoundImport() {
         return;
       }
       if (secs > MAX_SECONDS) {
-        toast.error(
-          `太长了：这段音频有 ${secs.toFixed(1)} 秒，最长只能 ${MAX_SECONDS} 秒。可以先用剪辑工具截取一段`
-        );
+        // 超长 → 进裁切弹窗（用户选片段 → WAV → 后端落盘）。不再直接拒绝。
+        setCropTarget({ path: picked, duration: secs });
         return;
       }
 
@@ -162,14 +176,23 @@ export function BootSoundImport() {
     }
   };
 
-  /** 恢复内置 */
+  /** 选择内置第 n 段（1~3）：只改偏好，不删自定义；真正恢复见 resetToBuiltin */
+  const pickBuiltin = (n: number) => {
+    stopPreview();
+    setBuiltinPick(n);
+    setBuiltinPickState(n);
+    toast.success(`已选择内置主题音 ${n}（${BUILTIN_NAMES[n - 1]}），下次启动生效`);
+  };
+
+  /** 恢复内置（并恢复选中的内置段） */
   const resetToBuiltin = async () => {
     setBusy(true);
     try {
       stopPreview();
       await api.clearBootSound();
       setCustomPath(null);
-      toast.success("已恢复为内置主题音");
+      // 保持当前选中的内置段；用户在「恢复内置」旁选 1/2/3 决定用哪段
+      toast.success(`已恢复为内置主题音 ${builtinPick}（${BUILTIN_NAMES[builtinPick - 1]}）`);
     } catch (e) {
       toast.error(`恢复失败：${e}`);
     } finally {
@@ -199,7 +222,46 @@ export function BootSoundImport() {
         )}
       </div>
 
-      {/* 限制说明：用户嫌小字碍眼已去掉；不满足时长/格式时由导入失败弹窗提示具体原因。 */}
+      {/* 内置主题音三选一（自定义存在时也保留，方便先选好再恢复内置） */}
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <span className="text-[10.5px] font-medium text-ink-2">
+          内置音效{!customPath ? "" : "（当前为自定义）"}
+        </span>
+        {Array.from({ length: BUILTIN_COUNT }, (_, i) => i + 1).map((n) => {
+          const active = builtinPick === n;
+          return (
+            <button
+              key={n}
+              type="button"
+              onClick={() => pickBuiltin(n)}
+              disabled={busy}
+              title={`内置 ${n}：${BUILTIN_NAMES[n - 1]}`}
+              className={
+                "rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 " +
+                (active
+                  ? "bg-accent text-white shadow-[0_2px_8px_rgba(122,100,242,0.35)]"
+                  : "bg-white/55 text-ink-2 hover:bg-white/80")
+              }
+            >
+              {n} · {BUILTIN_NAMES[n - 1]}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 裁切弹窗：超过 20 秒的音频在这里选片段（WAV → 后端落盘） */}
+      <BootSoundCropper
+        open={!!cropTarget}
+        path={cropTarget?.path ?? ""}
+        duration={cropTarget?.duration ?? 0}
+        onClose={() => setCropTarget(null)}
+        onDone={(saved, secs) => {
+          setCropTarget(null);
+          setCustomPath(saved);
+          stopPreview();
+          toast.success(`开场主题音已更新（${secs.toFixed(1)} 秒），下次启动生效`);
+        }}
+      />
     </div>
   );
 }

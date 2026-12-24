@@ -2202,6 +2202,7 @@ pub fn update_result_json(r: crate::download::updatecheck::CheckResult) -> serde
             current,
             url,
             notes,
+            notes_full,
             published,
             setup_url,
             portable_url,
@@ -2212,6 +2213,7 @@ pub fn update_result_json(r: crate::download::updatecheck::CheckResult) -> serde
             "current": current,
             "url": url,
             "notes": notes,
+            "notesFull": notes_full,
             "published": published,
             "setupUrl": setup_url,
             "portableUrl": portable_url,
@@ -2509,32 +2511,59 @@ fn achievements_path(state: &State<'_, AppState>) -> std::path::PathBuf {
     state.dir.join("achievements.json")
 }
 
-/// 读成就数据。文件不存在 / JSON 损坏都返回 `{}`（调用方按"全新用户"处理）。
+/// 成就数据备份路径（每次写盘前把旧文件拷到这里，主文件缺失/损坏时据此恢复）
+fn achievements_bak_path(state: &State<'_, AppState>) -> std::path::PathBuf {
+    state.dir.join("achievements.json.bak")
+}
+
+/// 读成就数据。主文件不存在 / JSON 损坏时尝试从 `.bak` 恢复；
+/// 两者都没有才返回 `{}`（调用方按"全新用户"处理）。
+///
+/// 🔴 以前这里在主文件缺失时直接返回 `{}`：一旦文件在某次异常中被删/损坏，
+///    前端会把空数据当基底继续累计、20 秒后写回 → 历史成就被永久覆盖（用户实测清零）。
+///    现在优先回退备份，尽量不丢历史数据。
 #[tauri::command]
 pub fn achievements_get(state: State<'_, AppState>) -> serde_json::Value {
     let path = achievements_path(&state);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::json!({})),
-        Err(_) => serde_json::json!({}),
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            return v;
+        }
     }
+    // 主文件读不到 / 损坏 → 尝试备份
+    let bak = achievements_bak_path(&state);
+    if let Ok(text) = std::fs::read_to_string(&bak) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            crate::logger::log("[成就] 主文件缺失/损坏，已从 .bak 恢复");
+            return v;
+        }
+    }
+    serde_json::json!({})
 }
 
-/// 写成就数据（整对象覆盖，原子写盘）。
+/// 写成就数据（整对象覆盖，原子写盘；写前把旧文件备份到 `.bak`）。
 #[tauri::command]
 pub fn achievements_set(
     state: State<'_, AppState>,
     data: serde_json::Value,
 ) -> Result<(), String> {
     let path = achievements_path(&state);
+    // 写前备份旧文件（只在旧文件存在且可读时）—— 下次写盘前覆盖它，保留最近一份
+    if path.is_file() {
+        let _ = std::fs::copy(&path, achievements_bak_path(&state));
+    }
     let text = serde_json::to_string_pretty(&data).map_err(|e| format!("序列化失败：{e}"))?;
     crate::state::write_atomic(&path, text.as_bytes());
     Ok(())
 }
 
-/// 清空成就数据（删除文件，下次读取回到全新状态）。
+/// 清空成就数据（删除文件，下次读取回到全新状态）。删前先备份。
 #[tauri::command]
 pub fn achievements_reset(state: State<'_, AppState>) -> Result<(), String> {
     let path = achievements_path(&state);
+    if path.is_file() {
+        let _ = std::fs::copy(&path, achievements_bak_path(&state));
+    }
     if path.exists() {
         std::fs::remove_file(&path).map_err(|e| format!("删除失败：{e}"))?;
     }

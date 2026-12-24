@@ -106,6 +106,16 @@ pub fn boot_sound_path<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Option<St
     find_existing(&dir).map(|p| p.to_string_lossy().to_string())
 }
 
+/// 同步返回开场主题音的播放地址（`media://` 或 `None` = 用内置）。
+///
+/// 启动时一次 IPC 同时拿到「有没有自定义」和「地址」，
+/// 前端据此只装**一个**音源 —— 避免先播内置再换源自定义时漏出内置的前 1~2 秒。
+#[tauri::command]
+pub fn boot_sound_src<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Option<String> {
+    let dir = data_dir(&app).ok()?;
+    find_existing(&dir).map(|p| crate::media::media_url(&p.to_string_lossy()))
+}
+
 /// 导入自定义主题音。
 ///
 /// 返回导入后的**绝对路径**，前端直接交给 `media_url` 播放。
@@ -189,6 +199,82 @@ pub fn clear_boot_sound<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(
     remove_all(&dir);
     crate::logger::log("开场主题音已恢复为内置默认");
     Ok(())
+}
+
+/// 导入前端裁切好的音频（base64 PCM WAV）。
+///
+/// 用途：选到的音频超过 20 秒时，前端弹裁切弹窗，用户拖选片段后用
+/// OfflineAudioContext 切片并编码成 16-bit WAV（纯前端零依赖），
+/// 再把 base64 传给这里落盘为 `boot-theme.wav`。
+///
+/// 校验口径与 `import_boot_sound` 完全一致（时长 3~20 秒、格式只收 wav），
+/// 失败返回可直接展示的中文原因。
+#[tauri::command]
+pub fn import_boot_sound_wav_b64<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    data_url: String,
+) -> Result<String, String> {
+    // 接受纯 base64 或 data:audio/wav;base64,... 形式
+    let b64 = data_url
+        .rsplit_once("base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&data_url)
+        .trim();
+    if b64.is_empty() {
+        return Err("裁切后的音频为空".into());
+    }
+
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("音频数据解码失败：{e}"))?;
+
+    // 必须在落盘前校验：先写临时文件，读出时长校验通过才改名替换。
+    // 🔴 临时文件后缀必须是 `.wav`：`lofty::Probe::open` 按**扩展名**识别格式，
+    //    用 `.wav.part` 会直接「读不出时长」。所以用 `boot-theme.tmp.wav`，
+    //    校验通过后再 rename 到 `boot-theme.wav`（校验失败时删掉临时文件，
+    //    不会破坏已有的自定义音频）。
+    let dir = data_dir(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+    let tmp = dir.join(format!("{STEM}.tmp.wav"));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("写入失败：{e}"))?;
+
+    let secs = duration_seconds(&tmp).ok_or_else(|| {
+        let _ = std::fs::remove_file(&tmp);
+        "读不出这段音频的时长，文件可能已损坏。".to_string()
+    })?;
+
+    let bad = |msg: String| -> String {
+        let _ = std::fs::remove_file(&tmp);
+        msg
+    };
+    if secs < MIN_SECONDS {
+        return Err(bad(format!(
+            "太短了：这段音频只有 {:.1} 秒，最短需要 {} 秒。",
+            secs, MIN_SECONDS as u32
+        )));
+    }
+    if secs > MAX_SECONDS {
+        return Err(bad(format!(
+            "太长了：这段音频有 {:.1} 秒，最长只能 {} 秒。",
+            secs, MAX_SECONDS as u32
+        )));
+    }
+
+    let dest = dir.join(format!("{STEM}.wav"));
+    remove_all(&dir);
+    std::fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存失败：{e}")
+    })?;
+
+    crate::logger::log(&format!(
+        "开场主题音已导入（裁切片段）: {} · {:.1}s · wav",
+        dest.display(),
+        secs
+    ));
+
+    Ok(dest.to_string_lossy().to_string())
 }
 
 /// 读一段音频的时长（秒）。供前端在导入**之前**做即时提示：

@@ -583,7 +583,7 @@
         font-family: inherit;
         opacity: 0;
         transform: translateY(12px) scale(0.96);
-        /* 第一轮动画播完（6.6s）才出现 */
+        /* 第一轮动画播完（6.6s）才出现；自动跳转时长另由 App.tsx 的 BOOT_AUTO_ENTER_MS 控制 */
         animation: btnIn 0.85s cubic-bezier(0.16, 1, 0.3, 1) 6.6s both;
         box-shadow:
           0 16px 38px -14px rgba(88, 70, 220, 0.85),

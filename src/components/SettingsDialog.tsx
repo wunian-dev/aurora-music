@@ -200,6 +200,11 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
       settings.get<number>("lyricHeldThresholdMs", HELD_THRESHOLD_DEFAULT)
     )
   );
+  // 歌词特效（2026-12-24，默认开，可单独关）
+  const fxGlow = settings.get<boolean>("lyricFxGlow", true);
+  const fxFade = settings.get<boolean>("lyricFxFade", true);
+  const fxBase = settings.get<boolean>("lyricFxBase", true);
+  const fxEntrance = settings.get<boolean>("lyricFxEntrance", true);
 
   const pickAccent = (key: string) => {
     applyAccent(key);
@@ -229,7 +234,7 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
           [
             ["appearance", "外观", <Palette size={13} key="p" />],
             ["audio", "音频输出", <Speaker size={13} key="a" />],
-            ["lyrics", "桌面歌词", <Subtitles size={13} key="s" />],
+            ["lyrics", "歌词", <Subtitles size={13} key="s" />],
             ["account", "音源账号", <Cloud size={13} key="c" />],
             ["sources", "音源脚本", <Boxes size={13} key="b" />],
             ["rules", "嗅探检测", <Code2 size={13} key="r" />],
@@ -378,21 +383,25 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
 
       {tab === "lyrics" && (
         <div className="space-y-4">
-          {/* 任务栏迷你歌词条：默认开启，随托盘图标占位自动左移 */}
-          <div className="flex items-center justify-between gap-3 rounded-inner border border-white/55 bg-white/40 px-3 py-2.5">
-            <div className="min-w-0">
-              <p className="text-[12px] font-semibold text-ink">任务栏迷你歌词条</p>
+          {/* 任务栏迷你歌词条：默认开启，随托盘图标占位自动左移。
+              与下方特效卡片同一行结构（p-3 + px-2.5 + items-center），
+              开关右缘落在同一条垂直线上。 */}
+          <div className="rounded-inner border border-white/60 bg-white/40 p-3">
+            <div className="flex items-center gap-3 rounded-[10px] px-2.5 py-1.5">
+              <div className="min-w-0 flex-1">
+                <p className="text-[12px] font-semibold text-ink">任务栏迷你歌词条</p>
+              </div>
+              <Switch
+                checked={settings.get<boolean>("taskbarMiniEnabled", true)}
+                onCheckedChange={(v) => {
+                  settings.set("taskbarMiniEnabled", v);
+                  void (v ? api.openMiniWindow() : api.closeMiniWindow()).catch((e) =>
+                    toast.error(`切换任务栏歌词失败：${e}`)
+                  );
+                }}
+                label="任务栏迷你歌词条"
+              />
             </div>
-            <Switch
-              checked={settings.get<boolean>("taskbarMiniEnabled", true)}
-              onCheckedChange={(v) => {
-                settings.set("taskbarMiniEnabled", v);
-                void (v ? api.openMiniWindow() : api.closeMiniWindow()).catch((e) =>
-                  toast.error(`切换任务栏歌词失败：${e}`)
-                );
-              }}
-              label="任务栏迷你歌词条"
-            />
           </div>
 
           <div>
@@ -488,7 +497,8 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
                如果这版仍然卡死，说明不是混合模式的问题，需要继续 T2/T3。
           */}
           <div className="rounded-inner border border-white/60 bg-white/40 p-3">
-            <div className="flex items-start gap-3">
+            {/* 与特效卡片同一行结构（px-2.5 + items-center），开关右缘才能对齐 */}
+            <div className="flex items-center gap-3 rounded-[10px] px-2.5 py-1">
               <div className="min-w-0 flex-1">
                 <p className="text-[11.5px] font-semibold text-ink-2">歌词区流体背景</p>
               </div>
@@ -523,6 +533,38 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
                 </p>
               </>
             )}
+          </div>
+
+          {/* 歌词/频谱特效开关（2026-12-24）—— 统一单列 + 统一行结构：
+              label 左、Switch 右且垂直居中，所有 Switch 落在同一条垂直线上（右侧对齐）。 */}
+          <div className="rounded-inner border border-white/60 bg-white/40 p-3">
+            {/* 标题也套 px-2.5：否则它比下一张卡片的标题左端少 2.5px */}
+            <div className="rounded-[10px] px-2.5">
+              <p className="text-[11.5px] font-semibold text-ink-2">歌词特效</p>
+            </div>
+            <div className="mt-1 flex flex-col gap-1">
+              {[
+                { key: "lyricFxGlow", label: "逐字发光", desc: "唱到的字外发光", value: fxGlow },
+                { key: "lyricFxFade", label: "唱过淡出", desc: "唱完先保持再渐隐", value: fxFade },
+                { key: "lyricFxBase", label: "当前行底座", desc: "竖条 + 内阴影 + 内边框", value: fxBase },
+                { key: "lyricFxEntrance", label: "逐字入场", desc: "新行逐字错峰淡入上浮", value: fxEntrance },
+              ].map((it) => (
+                <div
+                  key={it.key}
+                  className="flex items-center gap-3 rounded-[10px] bg-white/35 px-2.5 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[11px] font-semibold text-ink-2">{it.label}</p>
+                    <p className="truncate text-[9.5px] text-ink-3">{it.desc}</p>
+                  </div>
+                  <Switch
+                    checked={Boolean(it.value)}
+                    onCheckedChange={(v) => settings.set(it.key, v)}
+                    label={it.label}
+                  />
+                </div>
+              ))}
+            </div>
           </div>
 
           {/* 长音涟漪：拖长音的那一个字会抬起来再落下。

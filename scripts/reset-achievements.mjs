@@ -63,14 +63,15 @@ const identifier = readIdentifier();
 let total = 0;
 
 console.log(`[reset-achievements] 应用标识: ${identifier}`);
-for (const dir of appDataRoots(identifier)) {
-  total += cleanDir(dir);
-}
 
-// 仓库内误放的数据文件（防误打包）：只查固定几处，不做全盘扫描
+// 🔴 不再删除 `%APPDATA%/<identifier>/achievements.json`！
+//    AppData 里的数据本来就不会被打进安装包（tauri 只打包程序文件），
+//    删它没有任何防污染价值，反而会在开发机打包时把**用户真实的成就数据删掉**
+//    （2026-12-24 实测：发版后成就、统计全部清零，不可恢复）。
+//    只清理仓库内可能被误放的文件（防误打包），不碰用户数据目录。
 for (const dir of [ROOT, join(ROOT, "release"), join(ROOT, "dist"), join(ROOT, "src-tauri")]) {
   total += cleanDir(dir);
 }
 
 if (total === 0) console.log("  没有找到成就数据文件（已是干净状态）");
-else console.log(`✅ 已清理 ${total} 个成就数据文件`);
+else console.log(`✅ 已清理仓库内 ${total} 个误放的成就数据文件（用户 AppData 数据未动）`);

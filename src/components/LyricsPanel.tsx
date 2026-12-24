@@ -41,6 +41,25 @@ const FONT_STEPS = [
   { name: "大", active: 23, normal: 17 },
 ] as const;
 
+/**
+ * 歌词特效读取：全部从设置读，缺省值按 2026-12-24 拍板（默认开，可关）。
+ *   glow      1 · 逐字弹性发光（扫到的字外发光 + 亮度）
+ *   fade      2 · 唱过累加淡出（唱完先保持、再渐隐）
+ *   base      3 · 当前行精致底座（竖条 + 内阴影 + 内边框）
+ *   entrance  7 · 逐字入场（新行每个字错峰淡入上浮）
+ */
+function readFx(settings: ReturnType<typeof useSettings.getState>) {
+  return {
+    glow: Boolean(settings.get("lyricFxGlow", true)),
+    fade: Boolean(settings.get("lyricFxFade", true)),
+    base: Boolean(settings.get("lyricFxBase", true)),
+    entrance: Boolean(settings.get("lyricFxEntrance", true)),
+  };
+}
+
+/** 唱完一行的「保持满对比度」时长（ms），之后才开始淡出 */
+const FADE_HOLD_MS = 1500;
+
 export function LyricsPanel({ className }: { className?: string }) {
   const song = usePlayer((s) => s.current());
   const lyrics = usePlayer((s) => s.lyrics);
@@ -64,6 +83,11 @@ export function LyricsPanel({ className }: { className?: string }) {
     Math.max(0, Number(settings.get("lyricFontStep", 0)) || 0)
   );
   const fs = FONT_STEPS[fontStep];
+  // 歌词特效（1/2/3/5/7，默认开，可在设置页关）
+  const fx = readFx(settings);
+  /** 帧循环读它：用 ref 避免设置变化重建整个帧循环 */
+  const fxRef = useRef(fx);
+  fxRef.current = fx;
   // 长音涟漪阈值：在设置页可调，这里夹紧到安全范围，
   // 防止别人手改配置文件塞进 0 或 99999 导致"每字都抬"或"永不触发"。
   const heldThreshold = Math.min(
@@ -213,6 +237,24 @@ export function LyricsPanel({ className }: { className?: string }) {
           ? new Map(heldList.map((a) => [a.charIndex, a]))
           : null;
 
+        // ---- 唱完后的「保持 → 淡出」：用行级 CSS 变量驱动已唱行的透明度。
+        //      每帧只写 1 个变量（当前行所在行的下一行开始算），不遍历全表。
+        //      时间基准用真实 position（elapsed 是估计值，够用）。
+        if (fxRef.current.fade) {
+          // 只从「刚唱完的那一行」往回找 6 行：更早的行早已淡到下限，不用每帧碰。
+          // 每帧至多写 6 个 CSS 变量，行数再多也不影响开销。
+          for (let k = Math.max(0, found - 1); k >= Math.max(0, found - 6); k--) {
+            const row = rowRefs.current[k];
+            if (!row) continue;
+            const end = lineList[k + 1]?.timeMs;
+            if (end === undefined) continue;
+            const passedMs = estimated - end;
+            // 保持期：1；之后 2.2s 内线性淡到 0.55
+            const t = Math.min(1, Math.max(0, (passedMs - FADE_HOLD_MS) / 2200));
+            row.style.setProperty("--lyric-fade", String(1 - t * 0.45));
+          }
+        }
+
         // 逐字：每个字一条渐变背景，扫色 = 平移渐变分界点。
         // background-size 是 200%，所以 position 从 100% → 0%
         // 正好让分界点从字的右边走到左边，走完即整字着色。
@@ -220,36 +262,56 @@ export function LyricsPanel({ className }: { className?: string }) {
           const el = charRefs.current[`${found}:${ci}`];
           if (!el) continue;
           const r = spanRatio(spans[ci], elapsed);
-          el.style.backgroundPosition = `${((1 - r) * 100).toFixed(1)}% 0`;
+          const posPct = (1 - r) * 100;
+
+          // ---- 扫色 = 平移两段渐变的分界点（background-size 200%）。
+          el.style.backgroundImage =
+            "linear-gradient(90deg, var(--lyric-sung) 50%, var(--lyric-base) 50%)";
+          el.style.backgroundSize = "200% 100%";
+          el.style.backgroundPosition = `${posPct.toFixed(1)}% 0`;
+
+          // ---- 逐字弹性发光（1）：扫到但未唱完的字给外发光；
+          //      用 r 决定强度（0..1，靠近 0.5 时最亮），唱完即收。
+          let glowAmt = 0;
+          if (fxRef.current.glow && r > 0 && r < 1) {
+            glowAmt = Math.sin(Math.PI * r); // 0→1→0
+          }
 
           // 涟漪：只对"唱出来的字"生效
           const anim = heldMap?.get(ci);
-          if (!anim) {
-            if (el.style.transform) {
-              el.style.transform = "";
-              el.style.opacity = "";
-              el.style.filter = "";
-            }
-            continue;
+          if (anim) {
+            const { durationMs, delayMs } = heldLetterTiming(
+              anim.index,
+              anim.total,
+              Math.max(0, lineEnd - lineStart),
+              elapsed,
+              1
+            );
+            // 进度 0..1：延迟未到 = 0，走完 = 1
+            const t = Math.min(
+              1,
+              Math.max(0, (elapsed - delayMs) / Math.max(1, durationMs))
+            );
+            // 抬升曲线：正弦拱形，中段最高
+            const lift = Math.sin(Math.PI * t) * anim.strength;
+            el.style.transform = `translateY(${(-5 * lift).toFixed(2)}px) scale(${(1 + 0.07 * lift).toFixed(3)})`;
+            el.style.opacity = String(1 - 0.18 * lift);
+            const bright = 1 + 0.35 * lift;
+            el.style.filter =
+              lift > 0.02
+                ? `drop-shadow(0 0 ${(6 * lift).toFixed(1)}px rgba(255,255,255,0.55)) brightness(${bright.toFixed(2)})`
+                : "";
+          } else if (glowAmt > 0.02) {
+            el.style.filter = `drop-shadow(0 0 ${(4 * glowAmt).toFixed(1)}px rgba(255,255,255,${
+              (0.5 * glowAmt).toFixed(2)
+            }))`;
+            el.style.transform = "";
+            el.style.opacity = "";
+          } else if (el.style.filter) {
+            el.style.filter = "";
+            el.style.transform = "";
+            el.style.opacity = "";
           }
-          const { durationMs, delayMs } = heldLetterTiming(
-            anim.index,
-            anim.total,
-            Math.max(0, lineEnd - lineStart),
-            elapsed,
-            1
-          );
-          // 进度 0..1：延迟未到 = 0，走完 = 1
-          const t = Math.min(
-            1,
-            Math.max(0, (elapsed - delayMs) / Math.max(1, durationMs))
-          );
-          // 抬升曲线：正弦拱形，中段最高
-          const lift = Math.sin(Math.PI * t) * anim.strength;
-          el.style.transform = `translateY(${(-5 * lift).toFixed(2)}px) scale(${(1 + 0.07 * lift).toFixed(3)})`;
-          el.style.opacity = String(1 - 0.18 * lift);
-          el.style.filter =
-            lift > 0.02 ? `brightness(${(1 + 0.35 * lift).toFixed(2)})` : "";
         }
       }
     });
@@ -350,6 +412,9 @@ export function LyricsPanel({ className }: { className?: string }) {
               const passed = i < lyricIndex;
               const text = line.text || "♪";
               const chars = splitChars(text);
+              // 已唱行：唱完后「保持 → 淡出」的透明度由帧循环写入行级变量
+              // （默认 1；没变量时用 0.72 兜底，等价于原来的 ink-3/75 观感）
+              const fadeStyle = passed && fx.fade ? { ["--lyric-fade" as string]: "0.72" } : undefined;
               return (
                 <div
                   key={`${line.timeMs}-${i}`}
@@ -357,9 +422,27 @@ export function LyricsPanel({ className }: { className?: string }) {
                   onClick={() => seek(line.timeMs)}
                   className={cn(
                     "relative max-w-full cursor-pointer self-start rounded-[10px] px-2 py-1.5 transition-colors duration-300 ease-soft",
-                    active ? "bg-white/45" : "hover:bg-white/25"
+                    active ? "" : "hover:bg-white/25"
                   )}
+                  style={{
+                    ...fadeStyle,
+                    ...(active && fx.base
+                      ? {
+                          // 3 · 当前行精致底座：半透明白 + 1px 内边框 + 内阴影
+                          background: "rgba(255,255,255,0.42)",
+                          boxShadow:
+                            "inset 0 0 0 1px rgba(255,255,255,0.55), inset 0 1px 10px rgba(255,255,255,0.35), 0 2px 10px rgba(30,32,80,0.06)",
+                        }
+                      : {}),
+                  }}
                 >
+                  {/* 3 · 当前行左侧竖条（与任务栏迷你条同一视觉体系） */}
+                  {active && fx.base && (
+                    <span
+                      className="absolute left-0 top-1/2 h-[62%] w-[2.5px] -translate-y-1/2 rounded-full bg-accent-deep/80"
+                      aria-hidden
+                    />
+                  )}
                   {/* ---------- 单层文字 + 渐变扫色 ----------
                       旧做法是「底色层 + 绝对定位的彩色层」叠两个文字层，
                       靠 clip-path 揭开上层。问题：
@@ -375,10 +458,17 @@ export function LyricsPanel({ className }: { className?: string }) {
                       active
                         ? "font-semibold leading-[1.5] tracking-tight"
                         : passed
-                          ? "leading-[1.7] text-ink-3/75"
+                          ? "leading-[1.7] text-ink-3"
                           : "leading-[1.7] text-ink-3"
                     )}
-                    style={{ fontSize: `${active ? fs.active : fs.normal}px` }}
+                    style={{
+                      fontSize: `${active ? fs.active : fs.normal}px`,
+                      ...(passed && fx.fade
+                        ? { opacity: "var(--lyric-fade, 0.75)" }
+                        : passed
+                          ? { opacity: 0.75 }
+                          : undefined),
+                    }}
                   >
                     {active
                       ? chars.map((ch, ci) => (
@@ -387,7 +477,12 @@ export function LyricsPanel({ className }: { className?: string }) {
                             ref={(el) => {
                               charRefs.current[`${i}:${ci}`] = el;
                             }}
-                            className="inline-block whitespace-pre will-change-transform"
+                            className={cn(
+                              "inline-block whitespace-pre will-change-transform",
+                              // 7 · 逐字入场：新行每个字错峰淡入上浮（120ms 内错峰，30ms/字）
+                              //    仅在「这一行刚变成当前行」时生效；靠 key 变化触发一次性动画。
+                              fx.entrance && "lyric-char-in"
+                            )}
                             style={{
                               // 两段渐变：左段高亮色、右段底色。
                               // 用 background-size 拉宽到一个字宽，
@@ -399,6 +494,8 @@ export function LyricsPanel({ className }: { className?: string }) {
                               WebkitBackgroundClip: "text",
                               backgroundClip: "text",
                               color: "transparent",
+                              // 逐字入场的错峰延迟（第 5 个之后不再加，防止行太长等太久）
+                              animationDelay: fx.entrance ? `${Math.min(ci, 6) * 22}ms` : undefined,
                             }}
                           >
                             {ch}

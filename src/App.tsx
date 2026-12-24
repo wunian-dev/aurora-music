@@ -10,6 +10,7 @@ import { HealthDialog } from "@/components/HealthDialog";
 import { EffectsPanel } from "@/components/EffectsPanel";
 import { AchievementsPanel } from "@/components/AchievementsPanel";
 import { StatsPanel } from "@/components/StatsPanel";
+import { AboutDialog } from "@/components/AboutDialog";
 import { AchievementCelebration } from "@/components/AchievementCelebration";
 import { LyricsPanel } from "@/components/LyricsPanel";
 import { NowPlaying } from "@/components/NowPlaying";
@@ -22,7 +23,7 @@ import { Toasts } from "@/components/ui/Toasts";
 import { api } from "@/lib/api";
 import { QUALITY_LABEL, type DownloadTask, type EnrichWant, type QueueStats, type Song } from "@/lib/types";
 import { engine } from "@/lib/audio";
-import { playBootSound, resolveBootSoundSrc, BUILTIN_BOOT_SRC } from "@/lib/bootSound";
+import { playBootSound, resolveBootSoundSrc, builtinBootSrc, getBuiltinPick } from "@/lib/bootSound";
 import { native } from "@/lib/native";
 import { useApp } from "@/store/app";
 import { usePlayer } from "@/store/player";
@@ -32,6 +33,13 @@ import { toast } from "@/store/toast";
 import { lockedAudioHint, lockedAudioPlatform } from "@/lib/utils";
 import { LyricBridge } from "@/components/LyricBridge";
 import { bootSourcesRuntime } from "@/lib/sources-runtime";
+
+/**
+ * 开场幕布自动进入的时长（ms）。
+ * 默认内置音（质感女·中文）时长 10.03s，在 10s 开始切走淡出 0.7s，正好收尾。
+ * 🔴 与按钮出现时机解耦：`#boot-enter` 仍在 6.6s 淡入（见 index.html），这里只控制自动跳转。
+ */
+const BOOT_AUTO_ENTER_MS = 10000;
 
 export default function App() {
   const init = useApp((s) => s.init);
@@ -63,6 +71,14 @@ export default function App() {
     setStatsOpen(true);
   };
   const closeStats = () => setStatsOpen(false);
+  // 关于 Aurora Music（AU 徽章 → 使用说明弹窗）
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const aboutAnchor = useRef<HTMLElement | null>(null);
+  const openAbout = (anchor?: HTMLElement) => {
+    if (anchor) aboutAnchor.current = anchor;
+    setAboutOpen(true);
+  };
+  const closeAbout = () => setAboutOpen(false);
   const [downloadOpen, setDownloadOpen] = useState(false);
   /** 本次打开网络导入落在哪个页签（在线音乐空态会直达 search） */
   const [downloadTab, setDownloadTab] = useState<DownloadTab>("search");
@@ -305,7 +321,7 @@ export default function App() {
    * 启动幕布的离场：**由用户点击按钮触发，不再自动关闭**。
    *
    * 交互流程：
-   *   ① 第一轮动画播放（约 6.6 秒）→ 按钮「推门而入」淡入
+   *   ① 第一轮动画播放（约 6.6 秒）→ 按钮「推门而入」淡入（自动跳转仍是 10s，见 BOOT_AUTO_ENTER_MS）
    *   ② 用户点击 → 幕布淡出 → 露出主界面
    *
    * 🔴 为什么不自动关：
@@ -318,9 +334,6 @@ export default function App() {
    *    不依赖 ready —— ready 只用于决定按钮**是否可点**（置灰 vs 可点）。
    */
   useEffect(() => {
-    // 与 index.html 的 #boot-enter animation-delay 保持一致
-    const BOOT_AUTO_ENTER_MS = 6600;
-
     const boot = document.getElementById("boot");
     const btn = document.getElementById("boot-enter") as HTMLButtonElement | null;
     if (!boot || !btn) return;
@@ -347,17 +360,20 @@ export default function App() {
      *        · 用户关了 → `stop(0.15)`，音量本来就是 0，一秒都听不到
      *        · 用户开着 → `setVolume(1)`，从当前正确进度无缝接上，不漏拍
      *
-     * 🔴 自定义路径查询为什么不 await：
-     *    那是一次 IPC（查文件存不存在），一般 <5ms，但**不能保证**。
-     *    所以先用内置路径立刻起播，查到有自定义再**无缝换源**（`switchSrc`）。
-     *    换源后 `currentTime` 保持不变 —— 用户听完不会察觉中间换过文件。
+     * 🔴 音源选择：空源元素先建好，`bootSoundSrc()` 一次 IPC（<5ms，失败回落内置）
+     *    拿到最终地址后 `setSrc` 只装一次 —— 不先播内置再换源（那样会先漏 1~2 秒内置音）。
      *
      * 🔴 播放行为（用户拍板）：
      *    · 不循环，播完即静默；
      *    · 自动模式在切页那一刻淡出（0.7s，与幕布 leaving 同步）；
      *    · 手动模式播完就停，不主动淡出。
      */
-    const sound = playBootSound(BUILTIN_BOOT_SRC, 0);
+    // 🔴 不再「先用内置起播，查到自定义再换源」：
+    //    内置与自定义音频头里有 1~2 秒延迟/前导静音，换源时 keepTime=0 且内置早已可闻，
+    //    用户会听到内置先响 1~2 秒才切到自定义（2026-12-25 反馈）。
+    //    现在先建空源元素（占住自动播放许可、保住时间轴），一次 IPC 查到最终地址后**只装一次源**：
+    //    有自定义 → 只播自定义；没有 → 只播内置。全程同一个元素，绝不出两次声。
+    const sound = playBootSound("", 0);
     let soundStopped = false;
     /** 淡出时长（秒）。自动模式切页用 0.7，与 `.leaving` 的 0.7s 过渡对齐 */
     const stopSound = (duration = 0.7) => {
@@ -387,21 +403,26 @@ export default function App() {
     applySoundSetting();
     const unsubSound = useSettings.subscribe(applySoundSetting);
 
-    // 后台静默换源：有自定义主题音就换过去，没有就继续用内置。
-    // 失败只记日志 —— 内置那份已经在播了，换源不成功不影响任何东西。
+    // 解析最终音源（自定义优先，否则内置），装一次。失败只记日志并回落内置。
     void resolveBootSoundSrc()
       .then((src) => {
-        if (soundStopped || !src) return;
-        sound.switchSrc(src);
+        if (soundStopped) return;
+        sound.setSrc(src || builtinBootSrc(getBuiltinPick()));
       })
-      .catch((e) => console.warn("[bootSound] 换用自定义音频失败，继续用内置", e));
+      .catch((e) => {
+        console.warn("[bootSound] 解析开场音源失败，回落内置", e);
+        if (!soundStopped) sound.setSrc(builtinBootSrc(getBuiltinPick()));
+      });
 
     // ready 未就绪时按钮不可点，避免在数据没加载完时露出空界面。
     // 🔴 用 class 控制视觉，不用内联 style.opacity ——
     //    内联样式会覆盖 `btnIn` 动画的终态（opacity: 1），
     //    导致按钮永远停在 0.55 的半透明状态。
-    btn.disabled = !ready;
-    btn.classList.toggle("is-waiting", !ready);
+    // 🔴 这里用 getState() 实时读（本 effect 只跑一次，捕获的 ready 是初始 false）：
+    //    真正的禁用状态由下面的 [ready] effect 负责同步。
+    const readyNow = useApp.getState().ready;
+    btn.disabled = !readyNow;
+    btn.classList.toggle("is-waiting", !readyNow);
 
     /**
      * 幕布离场。**必须幂等** —— 现在有两个入口（按钮 click、document 冒泡），
@@ -440,7 +461,7 @@ export default function App() {
     }
 
     const onClick = () => {
-      if (!ready) return;
+      if (!useApp.getState().ready) return;
       leave();
     };
     // 键盘：Enter / Space 都能触发（button 原生支持，这里只补一层保险）
@@ -473,24 +494,55 @@ export default function App() {
       }
     }, 30000);
 
-    // ---- 自动跳转 ----
-    // 设置项 `bootAutoEnter` 为真时，第一轮动画播完（按钮淡入的时刻）自动离开。
-    // 时刻与 index.html 里 `#boot-enter` 的 animation-delay 对齐（6.6s）——
-    // 用户看到按钮"出现的那一下"就自动进，而不是更早（动画没播完）或更晚（显得卡）。
-    let autoTimer = 0;
-    if (ready && useSettings.getState().get<boolean>("bootAutoEnter", false)) {
-      autoTimer = window.setTimeout(leave, BOOT_AUTO_ENTER_MS);
-    }
-
     return () => {
       btn.removeEventListener("click", onClick);
       document.removeEventListener("click", onDocClick);
       window.clearTimeout(hint);
-      if (autoTimer) window.clearTimeout(autoTimer);
       unsubSound();
       // 组件卸载（例如设置项变化导致 effect 重建）时也要收音，
       // 否则多次重复进入会叠出多条音轨。
       stopSound();
+    };
+    // 🔴 依赖必须是 []（只在挂载时跑一次）：
+    //    之前依赖 [ready] → ready 变成 true 时清理会 stopSound() 并重新
+    //    playBootSound()，音乐会从 0 重播，表现为「声音先播了一段又从头开始」。
+    //    `ready` 只影响按钮可点状态与自动跳转，放到下面的独立 effect 里处理。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 幕布按钮可点状态 + 自动跳转（与音频 effect 解耦）：
+  // ready 变化只改按钮 / 定时器，不碰音频，避免音乐从头重播。
+  useEffect(() => {
+    const btn = document.getElementById("boot-enter") as HTMLButtonElement | null;
+    if (!btn) return;
+    btn.disabled = !ready;
+    btn.classList.toggle("is-waiting", !ready);
+
+    // ---- 自动跳转 ----
+    // 设置项 `bootAutoEnter` 为真时，第一轮动画播完（按钮淡入的时刻）自动离开。
+    //
+    // 🔴 计时基准必须用「幕布出现时刻」__bootShownAt（index.html 内联脚本记录），
+    //    不能用此刻重新起 10s：画面动画（CSS）从页面加载就开始了，而这里
+    //    要等 ready（snapshot+IPC，实测 200~800ms）。若从此刻起 10s，画面早跑、
+    //    声音被延后，表现就是「开场音效播放滞后、没播完就切进主界面」。
+    //    所以按「已展示时长」反推剩余时间；remaining<=0 时立刻离开。
+    let autoTimer = 0;
+    if (ready && useSettings.getState().get<boolean>("bootAutoEnter", false)) {
+      const shownAt =
+        typeof (window as unknown as { __bootShownAt?: number }).__bootShownAt === "number"
+          ? (window as unknown as { __bootShownAt?: number }).__bootShownAt!
+          : performance.now();
+      const remaining = Math.max(0, BOOT_AUTO_ENTER_MS - (performance.now() - shownAt));
+      autoTimer = window.setTimeout(() => {
+        // 幕布还在才触发（别重复 leave / 别对已移除的幕布操作）
+        if (document.getElementById("boot")) {
+          const b = document.getElementById("boot-enter") as HTMLButtonElement | null;
+          if (b) b.click(); // 复用原 click 路径（leave 幂等）
+        }
+      }, remaining);
+    }
+    return () => {
+      if (autoTimer) window.clearTimeout(autoTimer);
     };
   }, [ready]);
 
@@ -781,6 +833,7 @@ export default function App() {
           onOpenEffects={openEffects}
           onOpenAchievements={openAchievements}
           onOpenStats={openStats}
+          onOpenAbout={openAbout}
           onOpenDownload={openDownload}
           onOpenSettings={(a) => openSettings(undefined, a)}
           onOpenHealth={(a) => {
@@ -826,6 +879,7 @@ export default function App() {
         onClose={closeAchievements}
       />
       <StatsPanel open={statsOpen} anchor={statsAnchor.current} onClose={closeStats} />
+      <AboutDialog open={aboutOpen} anchor={aboutAnchor.current} onClose={closeAbout} />
       <AchievementCelebration />
       <DownloadDialog
         anchor={downloadAnchor.current}

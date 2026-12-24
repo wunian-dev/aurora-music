@@ -129,6 +129,8 @@ pub enum CheckResult {
         url: String,
         /// Release 说明（前 N 行，用于提示里显示要点）
         notes: String,
+        /// Release 完整说明（上限 200 行，用于「关于」弹窗的版本更新内容区）
+        notes_full: String,
         /// 发布时间（ISO8601）
         published: String,
         /// 安装版安装包直链（Release 资产 `*-Setup.exe`，没有则为空）
@@ -203,6 +205,18 @@ pub fn compare_release(release: &Value, current: &str) -> CheckResult {
         .join("\n")
         .trim()
         .to_string();
+    // 完整说明（上限 200 行）：给「关于 Aurora Music」的版本更新内容区用。
+    // 提示条仍用上面 8 行版本，保持简洁。
+    let notes_full = release
+        .get("body")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .lines()
+        .take(200)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
 
     // 从 release.assets 里挑出安装版 / 便携版直链（browser_download_url）
     let mut setup_url = String::new();
@@ -239,6 +253,7 @@ pub fn compare_release(release: &Value, current: &str) -> CheckResult {
         current: format!("{}.{}.{}", cur.major, cur.minor, cur.patch),
         url,
         notes,
+        notes_full,
         published: release
             .get("published_at")
             .and_then(|x| x.as_str())
@@ -431,6 +446,27 @@ mod tests {
         match r {
             CheckResult::Update { notes, .. } => {
                 assert_eq!(notes.lines().count(), 8, "说明应截到 8 行");
+            }
+            other => panic!("应检测到更新: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn notes_full_keeps_all_lines_up_to_200() {
+        let long_body = (1..=20).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        let r = compare_release(&release("v2.1.0", json!({ "body": long_body })), "2.0.0");
+        match r {
+            CheckResult::Update { notes_full, .. } => {
+                assert_eq!(notes_full.lines().count(), 20, "完整说明不应被截成 8 行");
+                // 上限 200 行
+                let huge = (1..=300).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\n");
+                let r2 = compare_release(&release("v2.1.0", json!({ "body": huge })), "2.0.0");
+                match r2 {
+                    CheckResult::Update { notes_full, .. } => {
+                        assert_eq!(notes_full.lines().count(), 200);
+                    }
+                    other => panic!("应检测到更新: {other:?}"),
+                }
             }
             other => panic!("应检测到更新: {other:?}"),
         }

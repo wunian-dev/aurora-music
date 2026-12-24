@@ -926,3 +926,76 @@ input[type="range"].slider:active::-webkit-slider-thumb {
   -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 50%, rgba(0, 0, 0, 0.86) 72%, transparent 96%);
   mask-image: radial-gradient(circle at 50% 50%, #000 50%, rgba(0, 0, 0, 0.86) 72%, transparent 96%);
 }
+
+/* ---------- 歌词逐字入场（7）：新行变当前行时，每个字错峰淡入上浮 ----------
+   只用 opacity + translateY，一行最多 ~6 个错峰（由组件里 animationDelay 控制）。
+   动画结束后停在最终态，不循环、不重播。 */
+@keyframes lyric-char-in {
+  0%   { opacity: 0; transform: translateY(5px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+.lyric-char-in {
+  animation: lyric-char-in 260ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+/* 减少动效偏好：直接结束，不给动画 */
+@media (prefers-reduced-motion: reduce) {
+  .lyric-char-in {
+    animation: none;
+  }
+}
+
+/* ------------------------------------------------------------------ 新版本提示 · 呼吸光晕
+   质感做法（对照 lyric-dot-breathe 的慢节奏）：
+   - 胶囊本体只做极轻的 scale（1 → 1.018），不做颜色闪烁、不做位移；
+   - 外层用 ::after 画一圈 accent 光晕，缓慢扩散并淡出（4.2s，ease-in-out，无限循环）；
+   - 光晕用 currentColor / var(--accent-glow) 跟随主题，暗黑主题下自动变冷紫。
+   点击查看后（.is-seen）停止动画，保持静态——表示已读，不再打扰。 */
+@keyframes update-badge-glow {
+  0%,
+  100% {
+    opacity: 0.0;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(1.16);
+  }
+}
+/* 胶囊本体：呼吸时轻微变大一点点（很克制） */
+@keyframes update-badge-lift {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.02);
+  }
+}
+.update-badge {
+  position: relative;
+  animation: update-badge-lift 4.2s ease-in-out infinite;
+  will-change: transform;
+}
+.update-badge::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 999px;
+  background: var(--accent-glow);
+  filter: blur(6px);
+  opacity: 0;
+  pointer-events: none;
+  animation: update-badge-glow 4.2s ease-in-out infinite;
+  will-change: opacity, transform;
+}
+/* 已读（点开过提示）→ 停止呼吸，回归静态徽章 */
+.update-badge.is-seen,
+.update-badge.is-seen::after {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .update-badge,
+  .update-badge::after {
+    animation: none;
+  }
+}

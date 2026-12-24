@@ -55,8 +55,12 @@ interface Props {
   className?: string;
 }
 
-/** 离屏画布缩放比。0.28 意味着只渲染 7.8% 的像素，再由 CSS 拉伸 */
-const SCALE = 0.28;
+/**
+ * 离屏画布缩放比。0.28 意味着只渲染 7.8% 的像素，再由 CSS 拉伸。
+ * 2026-12-24：提到 0.42 —— 低分辨率放大带来的边缘阶梯感（「生硬」的一部分）
+ * 在 0.28 时能看出来；0.42 仍只有 17.6% 像素，成本很低但过渡明显更细腻。
+ */
+const SCALE = 0.42;
 
 /** 色团数量。T5 就是把它改成 2 */
 const BLOBS = 4;
@@ -260,8 +264,11 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
     let blobs: Blob[] = FALLBACK.map((c, i) => ({
       ...c,
       radius: 0.42 + (i % 3) * 0.08,
-      fx: 0.13 + i * 0.037,
-      fy: 0.17 + i * 0.029,
+      // 🔴 2026-12-24 顺滑优化：原来 fx 0.13~0.24Hz（4~7 秒一圈）太快，
+      //    肉眼能看出"一圈一圈"的僵硬感。降到 0.05~0.1Hz（10~20 秒一圈），
+      //    更像缓慢游动的流体，而不是一直在转的风扇。
+      fx: 0.052 + i * 0.014,
+      fy: 0.061 + i * 0.011,
       px: (i * Math.PI) / 2,
       py: (i * Math.PI) / 3,
       drift: i * 1.7,
@@ -293,17 +300,53 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
     const t0 = performance.now();
     let lastDraw = 0;
 
+    /**
+     * 顺滑优化（2026-12-24）：
+     * - 位置用「缓入缓出」的相位重映射：sin(π·u) 式平滑，避免
+     *   纯 sin 轨迹在两端自动减速、中点突然加速造成的「一顿一窜」感。
+     * - 能量只让半径 + 中心做微幅呼吸，不做位移突变。
+     * - 色值切换：封面取色完成后 800ms 内线性过渡（不再瞬间跳色）。
+     */
+    /** 目标色（取色完成后写入），draw 里按 T 插值到当前色 */
+    let targetColors: ColorTriple[] | null = null;
+    /** 颜色过渡进度 0..1 */
+    let colorMix = 1;
+    /** 过渡起始时的「基准色」快照：插值要基于基准 + 进度算，不能每帧对当前值累加（会过冲） */
+    let mixFrom: ColorTriple[] | null = null;
+    const COLOR_MIX_MS = 800;
+
     const draw = (now: number) => {
       if (!alive) return;
       raf = requestAnimationFrame(draw);
 
-      // 暂停时降到 4fps：既不空转烧 GPU，也不至于恢复播放时画面跳变
-      const minInterval = playingRef.current ? 0 : 250;
+      // 🔴 暂停时不要降帧到 4fps（2026-12-24 修复）：旧逻辑 `playing ? 0 : 250`
+      //    让色团每 250ms 才挪一次，肉眼就是「一卡一卡」。暂停态本身也在缓慢漂移，
+      //    降到 4fps 会把漂移切成幻灯片。现在暂停时压到 30fps（约 33ms），
+      //    既省到几乎等于没有的 GPU，又保持连续顺滑。
+      const minInterval = playingRef.current ? 0 : 33;
       if (now - lastDraw < minInterval) return;
+      const dt = Math.min(64, now - lastDraw || 16); // 帧间隔（ms），供过渡用
       lastDraw = now;
 
       if (w <= 0 || h <= 0) return;
       const t = (now - t0) / 1000;
+
+      // 颜色过渡推进（封面取色完成后）：基准色 + easeOutCubic 进度插值，绝不累加
+      if (targetColors && mixFrom && colorMix < 1) {
+        colorMix = Math.min(1, colorMix + dt / COLOR_MIX_MS);
+        const k = 1 - (1 - colorMix) ** 3; // easeOutCubic
+        blobs = blobs.map((b, i) => {
+          const from = mixFrom![i % mixFrom!.length];
+          const tc = targetColors![i % targetColors!.length];
+          const dh = ((tc.h - from.h + 540) % 360) - 180; // 色相最短弧
+          return {
+            ...b,
+            h: from.h + dh * k,
+            s: from.s + (tc.s - from.s) * k,
+            l: from.l + (tc.l - from.l) * k,
+          };
+        });
+      }
 
       // 🔴 T1 唯一改动点：这里**不再设置 globalCompositeOperation = "lighter"**。
       //    默认就是 source-over。每次绘制前显式重置，防止别处改过残留。
@@ -320,9 +363,17 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
       );
 
       for (const b of blobs) {
-        // 李萨如轨迹：两个轴不同频率，路径不快速闭合，看起来像缓慢游动
-        const cx = w * (0.5 + 0.34 * Math.sin(t * b.fx * 2 * Math.PI + b.px));
-        const cy = h * (0.5 + 0.3 * Math.cos(t * b.fy * 2 * Math.PI + b.py) + 0.06 * Math.sin(t * 0.3 + b.drift));
+        //    中间变快，观感是「停一下 → 窜一段」。
+        //    现在用 smooth(u) = u - sin(2πu)/(2π)（经典 eased 波形），
+        //    速度分布更均匀，游动感连续。
+        const ux = (t * b.fx) % 1;
+        const uy = (t * b.fy) % 1;
+        const ex = ux - Math.sin(2 * Math.PI * ux) / (2 * Math.PI);
+        const ey = uy - Math.sin(2 * Math.PI * uy) / (2 * Math.PI);
+        // 能量带来的「呼吸」：中心轻微向画布中心收缩/外扩 3%
+        const breath = 1 + energy * 0.03 * Math.sin(t * 0.9 + b.drift);
+        const cx = w * (0.5 + 0.34 * Math.sin(ex * 2 * Math.PI + b.px) * breath);
+        const cy = h * (0.5 + 0.3 * Math.cos(ey * 2 * Math.PI + b.py) + 0.06 * Math.sin(t * 0.3 + b.drift));
         const r = short * b.radius * boost;
 
         const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
@@ -340,11 +391,14 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
     };
     raf = requestAnimationFrame(draw);
 
-    // 封面取色是异步的：完成后直接换色，下一次 draw 自然用上
+    // 封面取色是异步的：完成后写入目标色，由 draw 做 800ms 平滑过渡（不瞬间跳色）
     if (coverUrl) {
       void pickColors(coverUrl).then((colors) => {
         if (!alive || colors.length === 0) return;
-        blobs = blobs.map((b, i) => ({ ...b, ...colors[i % colors.length] }));
+        // 快照当前色作为插值基准（防止基于被逐帧改写的 blobs 累加过冲）
+        mixFrom = blobs.map((b) => ({ h: b.h, s: b.s, l: b.l }));
+        targetColors = colors;
+        colorMix = 0;
       });
     }
 

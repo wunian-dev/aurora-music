@@ -645,6 +645,8 @@ export type UpdateCheck =
       url: string;
       /** 更新说明（已截到前 8 行） */
       notes: string;
+      /** 完整更新说明（上限 200 行，用于「关于」弹窗的版本更新内容区） */
+      notesFull?: string;
       published: string;
       /** 安装版安装包直链（Release 资产 *-Setup.exe） */
       setupUrl?: string;

@@ -4,28 +4,21 @@
  * 播放启动页的品牌音乐。音频来源有两层，**对用户完全无感**：
  *
  *   ① 自定义：用户在设置里导入的，存在 `%APPDATA%\...\boot-theme.<ext>`
- *   ② 内置：打包的 `public/boot-theme.mp3`（12.92 秒）
+ *   ② 内置：打包的三段，见 `BUILTIN_BOOT_SRCS`（public/boot/boot-theme-1~3.mp3）
  *
  * 🔴 用户拍板（2026-12-12）：**两条路径没有区别**，都从头播。
- *    所以原先「内置音频从原音频 3.4s 起播」的特殊逻辑已删除 ——
- *    `currentTime` 一律从 0 开始。
  *
  * ## 行为约定（用户拍板，别改）
  *
  *   ① **不循环**。播完就停，之后静默。
- *   ② **自动模式切页时淡出**。`bootAutoEnter` 打开时 6.6s 离开幕布，
- *      用 0.7s 淡出（与 `.leaving` 的 0.7s 过渡同步）。
+ *   ② **自动模式切页时淡出**（0.7s，与 `.leaving` 同步）。
  *   ③ **手动模式播完就停**，不主动淡出。
- *   ④ **音量 0 起播**，设置读到后再抬 —— 见 App.tsx 的调用注释。
+ *   ④ **音量 0 起播**，设置读到后再抬起 —— 见 App.tsx 的调用注释。
+ *   ⑤ 🔴 2026-12-25 用户拍板：**不要淡入淡出效果**（曾加过起播淡入 + 结尾淡出，
+ *      引发自动播放/同步问题，整体回退）。只有切页那一下的 0.7s 淡出保留（原来就有）。
  *
  * ## 为什么用 <audio> 而不是 AudioBufferSource
- *
- * 启动页要尽早出声。`fetch + decodeAudioData` 至少几十到上百毫秒，
- * 其间 CSS 时间轴已经在跑，音画就错位了。`<audio>` 解析到文件头就开始播。
- *
- * 但**淡出**必须平滑：`audio.volume` 在 WebView2 上被量化成十几档，
- * 直接降有明显台阶感。所以淡出时把元素接进 Web Audio 的 GainNode，
- * 用 `linearRampToValueAtTime` 做真渐变。
+ * 启动页要尽早出声。`<audio>` 解析到文件头就开始播。
  *
  * 🔴 与主播放引擎（`lib/audio.ts` 的 `engine`）**完全独立**：
  *    不共用 AudioContext，避免被用户的 EQ / 混响 / 限幅预设染色。
@@ -33,8 +26,64 @@
 
 import { api, mediaUrl } from "./api";
 
-/** 内置音频。放 public/ 下，Vite 原样拷进 dist/，可用绝对路径引用 */
-export const BUILTIN_BOOT_SRC = "/boot-theme.mp3";
+/**
+ * 内置主题音三段（放 public/boot/，Vite 原样拷进 dist/）。
+ * 1 = 质感女·中文（默认）；2 = 质感女·英文；3 = 中国奥罗拉（原版）。
+ */
+export const BUILTIN_COUNT = 3;
+export const BUILTIN_BOOT_SRCS = [
+  "/boot/boot-theme-1.mp3",
+  "/boot/boot-theme-2.mp3",
+  "/boot/boot-theme-3.mp3",
+] as const;
+/** 默认内置段（质感女·中文） */
+export const BUILTIN_BOOT_SRC = BUILTIN_BOOT_SRCS[0];
+
+/**
+ * 选中的内置段（1~3）。
+ * 🔴 用 localStorage 而不是 settings：启动页起播早于 settings hydrate，
+ *    必须同步读出才能一次装对源（见 App.tsx 的「只装一次源」注释）。
+ */
+const BUILTIN_PICK_KEY = "bootBuiltinPick";
+
+export function normalizeBuiltinPick(v: unknown): number {
+  const n = Number(v);
+  return n === 1 || n === 2 || n === 3 ? n : 1;
+}
+
+export function getBuiltinPick(): number {
+  // 旧的 1/2/3 编号含义已变（1、3 对调），按文件内容重新映射，避免老用户选错段。
+  try {
+    const raw = localStorage.getItem(BUILTIN_PICK_KEY);
+    const n = Number(raw);
+    if (raw !== null && n >= 1 && n <= 3) {
+      const mapped = n === 1 ? 3 : n === 3 ? 1 : 2;
+      if (!localStorage.getItem(BUILTIN_PICK_KEY + ":v2")) {
+        localStorage.setItem(BUILTIN_PICK_KEY, String(mapped));
+        localStorage.setItem(BUILTIN_PICK_KEY + ":v2", "1");
+      }
+      return normalizeBuiltinPick(localStorage.getItem(BUILTIN_PICK_KEY));
+    }
+    localStorage.setItem(BUILTIN_PICK_KEY + ":v2", "1");
+    return 1;
+  } catch {
+    return 1;
+  }
+}
+
+export function setBuiltinPick(n: number) {
+  const v = normalizeBuiltinPick(n);
+  try {
+    localStorage.setItem(BUILTIN_PICK_KEY, String(v));
+    localStorage.setItem(BUILTIN_PICK_KEY + ":v2", "1");
+  } catch {
+    /* 忽略 */
+  }
+}
+
+export function builtinBootSrc(n: number): string {
+  return BUILTIN_BOOT_SRCS[normalizeBuiltinPick(n) - 1];
+}
 
 /**
  * 解析该播哪个音频。
@@ -47,16 +96,24 @@ export const BUILTIN_BOOT_SRC = "/boot-theme.mp3";
  *    而不是让整段开场音消失。开场音是锦上添花，不能因为一个查询失败就彻底静音。
  */
 export async function resolveBootSoundSrc(): Promise<string> {
+  // 一次 IPC 直接拿到最终地址（自定义 → media://，没有 → null）。
+  // 失败时回退到两步查询；仍然失败才回落内置。
   try {
-    const path = await api.bootSoundPath();
-    if (path) {
-      const url = await mediaUrl(path);
-      if (url) return url;
-    }
+    const url = await api.bootSoundSrc();
+    if (url) return url;
   } catch (e) {
-    console.warn("[bootSound] 查询自定义音频失败，回落内置", e);
+    console.warn("[bootSound] 查询自定义音频地址失败，尝试分步查询", e);
+    try {
+      const path = await api.bootSoundPath();
+      if (path) {
+        const url = await mediaUrl(path);
+        if (url) return url;
+      }
+    } catch (e2) {
+      console.warn("[bootSound] 查询自定义音频失败，回落内置", e2);
+    }
   }
-  return BUILTIN_BOOT_SRC;
+  return builtinBootSrc(getBuiltinPick());
 }
 
 export interface BootSoundHandle {
@@ -67,35 +124,30 @@ export interface BootSoundHandle {
   /** 设置音量 0~1（用于"读到设置后再抬起来"） */
   setVolume: (v: number) => void;
   /**
-   * 无缝换源。
-   *
-   * 用途：先用内置音频立刻起播（零延迟），后台查到用户有自定义的再换过去。
-   * 🔴 换源后 `currentTime` 保持不变 —— 用户听不出中间换过文件。
-   *    如果新文件比当前进度还短，就从头播（否则会卡在末尾）。
-   */
-  switchSrc: (src: string) => void;
-  /**
    * 自然播完时回调（不含手动 stop / kill）。
    *
    * 用途：设置页的「试听」按钮要在音频**真的播完**时变回「试听」。
-   *
-   * 🔴 不能用「固定时长定时器」代替 —— 早期实现按 20 秒上限定时器复位，
-   *    试听一首 3 秒的音频，按钮要多挂 17 秒才恢复，用户会以为还在播。
-   *
    * 可多次注册；音频已结束才注册的话**不会**被调用（那时该看自己的状态）。
    */
   onEnded: (cb: () => void) => void;
+  /**
+   * 首次装载音源（空 src 起播时用）。已经设置过 src 或已停止则忽略。
+   * 若 `play()` 曾被自动播放策略拦截（未真正播过），这里再试一次。
+   */
+  setSrc: (src: string) => void;
 }
 
 /**
  * 播放主题音。
  *
- * @param src     已经解析好的音频地址（`/boot-theme.mp3` 或 `media://` 地址）
+ * @param src     已经解析好的音频地址（`/boot/boot-theme-N.mp3` 或 `media://` 地址），可为空串占位
  * @param volume  初始音量 0~1，默认 1
  */
 export function playBootSound(src: string, volume = 1): BootSoundHandle {
   const el = document.createElement("audio");
-  el.src = src;
+  // 🔴 src 允许为空：启动时先建元素，查到最终地址后只装一次源（绝不出两次声）。
+  let hasSrc = !!src;
+  if (hasSrc) el.src = src;
   el.preload = "auto";
   el.loop = false; // 🔴 用户明确要求不循环
   // 🔴 初始音量必须在 play() 之前设好。设成 0 时元素是"开播但无声"，
@@ -104,7 +156,7 @@ export function playBootSound(src: string, volume = 1): BootSoundHandle {
   el.style.display = "none";
   (document.getElementById("boot") ?? document.body).appendChild(el);
 
-  // ---- Web Audio 淡出链（按需创建） ----
+  // ---- Web Audio 淡出链（仅 stop 时按需创建） ----
   let ctx: AudioContext | null = null;
   let gain: GainNode | null = null;
   let source: MediaElementAudioSourceNode | null = null;
@@ -133,15 +185,10 @@ export function playBootSound(src: string, volume = 1): BootSoundHandle {
 
   const setVolume = (v: number) => {
     const target = Math.max(0, Math.min(1, v));
-    if (gain && ctx) {
-      gain.gain.cancelScheduledValues(ctx.currentTime);
-      gain.gain.setValueAtTime(target, ctx.currentTime);
-    } else {
-      try {
-        el.volume = target;
-      } catch {
-        /* 忽略 */
-      }
+    try {
+      el.volume = target;
+    } catch {
+      /* 忽略 */
     }
   };
 
@@ -216,53 +263,41 @@ export function playBootSound(src: string, volume = 1): BootSoundHandle {
     endedCallbacks.add(cb);
   };
 
-  /**
-   * 无缝换源。
-   *
-   * 🔴 关键点：换 `src` 会让元素重新加载、`currentTime` 归零。
-   *    所以要记下切换瞬间的进度，`loadedmetadata` 后补回去。
-   * 🔴 换源期间必须保持音量 —— `el.load()` 不会重置 volume，
-   *    但如果此时还在"音量 0 等设置"的状态，也不该提前抬起来。
-   */
-  const switchSrc = (next: string) => {
-    if (stopped || !next || next === el.src) return;
-    const keepTime = el.currentTime;
-    const wasPlaying = !el.paused && !el.ended;
+  let played = false;
+  const startPlay = () => {
+    // 🔴 不设 currentTime —— 内置和自定义都从头播（用户拍板）。
+    void el.play().then(
+      () => {
+        played = true;
+      },
+      (e) => {
+        // 最常见原因：WebView2 的自动播放策略。启动页不是用户手势触发，
+        // 被拦是正常的 —— 只记日志，不弹提示（用户没做错什么）。
+        console.warn("[bootSound] 自动播放被拦或解码失败，静默跳过", e);
+      },
+    );
+  };
+
+  const setSrc = (next: string) => {
+    if (stopped || !next) return;
+    if (hasSrc) {
+      // 已装源：仅当上次播放被自动播放策略拦截（未真正播过）时才重试
+      if (el.paused && el.currentTime === 0 && !el.ended && !played) startPlay();
+      return;
+    }
+    hasSrc = true;
     try {
       el.src = next;
       el.load();
-      el.addEventListener(
-        "loadedmetadata",
-        () => {
-          if (stopped) return;
-          // 新文件可能比当前进度短：那就从头开始，不要卡在末尾
-          const d = Number.isFinite(el.duration) ? el.duration : 0;
-          try {
-            el.currentTime = d > 0 && keepTime < d - 0.5 ? keepTime : 0;
-          } catch {
-            /* 忽略 */
-          }
-          if (wasPlaying) {
-            void el.play().catch((e) => {
-              console.warn("[bootSound] 换源后续播失败", e);
-            });
-          }
-        },
-        { once: true },
-      );
+      startPlay();
     } catch (e) {
-      console.warn("[bootSound] 换源失败，保持当前音频", e);
+      console.warn("[bootSound] 设置音源失败", e);
     }
   };
 
   // ---- 起播 ----
   try {
-    // 🔴 不设 currentTime —— 内置和自定义都从头播（用户拍板）。
-    void el.play().catch((e) => {
-      // 最常见原因：WebView2 的自动播放策略。启动页不是用户手势触发，
-      // 被拦是正常的 —— 只记日志，不弹提示（用户没做错什么）。
-      console.warn("[bootSound] 自动播放被拦或解码失败，静默跳过", e);
-    });
+    if (hasSrc) startPlay();
 
     el.addEventListener(
       "ended",
@@ -289,5 +324,5 @@ export function playBootSound(src: string, volume = 1): BootSoundHandle {
     console.warn("[bootSound] 播放失败", e);
   }
 
-  return { stop, kill, setVolume, switchSrc, onEnded };
+  return { stop, kill, setVolume, onEnded, setSrc };
 }

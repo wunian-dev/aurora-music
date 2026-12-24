@@ -277,8 +277,10 @@ pub fn run() {
             native_playback::native_probe_rate,
             boot_sound::boot_sound_path,
             boot_sound::import_boot_sound,
+            boot_sound::import_boot_sound_wav_b64,
             boot_sound::clear_boot_sound,
             boot_sound::boot_sound_duration,
+            boot_sound::boot_sound_src,
         ])
         // 🔴 关键点：窗口事件注册在 Builder 上（不是 run 回调里），
         // 这是 Tauri 唯一保证送达 CloseRequested / Destroyed 的位置。

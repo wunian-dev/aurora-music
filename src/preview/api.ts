@@ -352,7 +352,11 @@ export const api = {
   nativeStop: async () => {},
   // ---- 开场主题音（预览环境无后端，一律走内置） ----
   bootSoundPath: async () => null,
+  bootSoundSrc: async () => null,
   importBootSound: async () => {
+    throw new Error("预览环境不支持导入音频");
+  },
+  importBootSoundWavB64: async () => {
     throw new Error("预览环境不支持导入音频");
   },
   clearBootSound: async () => {},
