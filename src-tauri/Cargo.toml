@@ -1,6 +1,6 @@
 [package]
 name = "aurora-music"
-version = "2.6.1"
+version = "2.6.2"
 description = "Aurora Music — 本地音乐播放器（Tauri + Rust 后端）"
 authors = ["五年"]
 edition = "2021"

@@ -323,10 +323,13 @@ const BRIDGE_FN = `function (tk) {
     if (msg.type === "init") {
       g.__lx_currentScriptInfo = msg.payload;
       try {
-        // 执行用户脚本
-        // @ts-ignore Function 构造在沙箱允许
-        var fn = new Function(msg.payload.rawScript);
-        fn();
+        // 🔴 不用 new Function / eval：主窗口 CSP 是 script-src 'self' 'unsafe-inline'，
+        //    没有 unsafe-eval，会把第三方音源脚本全部拦死。
+        //    改成创建 script 元素注入：属于 unsafe-inline 允许的内联脚本，
+        //    不需要放开 eval；用 text 属性而非 innerHTML，脚本里含 HTML 结束标记也不会截断。
+        var userScript = document.createElement("script");
+        userScript.text = msg.payload.rawScript;
+        (document.head || document.documentElement).appendChild(userScript);
       } catch (e) {
         send("initError", String((e && e.message) || e));
       }
@@ -450,13 +453,14 @@ export async function start(id: string): Promise<RuntimeStatus> {
   // 局部诊断计数（不再往主窗口 window 写 __src* 调试字段）
   const diag = { pong: false, raw: false, rawErr: "", initErr: "", len: bridgeCode.length };
   const probe = '<scr' + 'ipt>try{parent.postMessage({__lx:' + JSON.stringify(myToken) + ',type:"raw"},"*")}catch(e){parent.postMessage({__lx:' + JSON.stringify(myToken) + ',type:"rawerr",payload:String(e)},"*")}</scr' + 'ipt>';
-  // 🔴 用 data: URL 的独立 html 文档（内联脚本，Chromium 实测可执行）。
-  //    srcdoc / blob: URL 在部分 WebView2 + sandbox 下脚本不执行（pong=false）。
+  // 🔴 用 srcdoc（内联脚本，Chromium + 当前 CSP 实测可执行）：
+  //    srcdoc 明确继承父文档 CSP，inline script 在 unsafe-inline 下可运行；
+  //    data: URL 在部分 WebView2 版本里行为不一致，已不作为首选。
   const html = '<!doctype html><html><head><meta charset="utf-8"></head><body>' + probe + '<scr' + 'ipt>' + bridgeCode + '</scr' + 'ipt></body></html>';
   try {
-    iframeEl.src = "data:text/html;charset=utf-8," + encodeURIComponent(html);
-  } catch (e) {
     iframeEl.srcdoc = html;
+  } catch (e) {
+    iframeEl.src = "data:text/html;charset=utf-8," + encodeURIComponent(html);
   }
   document.body.appendChild(iframeEl);
   iframe = iframeEl;

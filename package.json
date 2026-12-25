@@ -1,11 +1,11 @@
 {
   "name": "aurora-music",
   "private": true,
-  "version": "2.6.1",
+  "version": "2.6.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node scripts/check-contract.mjs && node scripts/check-release-notes.mjs && node tools/check-karaoke.mjs && node tools/check-eq.mjs && node tools/check-ended.mjs && node tools/check-release-markdown.mjs && node tools/check-lyric-fx.mjs && node tools/check-online-queue.mjs && tsc --noEmit && vite build",
+    "build": "node scripts/check-contract.mjs && node scripts/check-release-notes.mjs && node tools/check-karaoke.mjs && node tools/check-eq.mjs && node tools/check-ended.mjs && node tools/check-release-markdown.mjs && node tools/check-lyric-fx.mjs && node tools/check-online-queue.mjs && node tools/check-sources-runtime.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "node scripts/check-version.mjs && tauri dev",

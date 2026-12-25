@@ -1093,6 +1093,13 @@ pub fn open_mini_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 从任务栏迷你歌词条双击打开主界面：复用托盘的恢复逻辑（隐藏/最小化到托盘都能拉回）。
+/// 仅做窗口 unminimize/show/set_focus，纯窗口句柄调用、无 IO/锁等待，放同步命令在主线程执行。
+#[tauri::command]
+pub fn open_main_window(app: AppHandle) {
+    crate::tray::show_main(&app);
+}
+
 /// 拖动开始时由前端调用：暂停 watcher 重定位，窗口走系统原生拖动 1:1 跟手。
 /// 拖动结束由 watcher 检测位置静止后调 decide_mini_dock 判定吸附 / 自由。
 #[tauri::command]

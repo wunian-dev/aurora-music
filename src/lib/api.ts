@@ -250,6 +250,8 @@ export const api = {
   miniWindowVisible: () => invoke<boolean>("mini_window_visible"),
   /** 迷你条拖动开始（暂停 watcher 重定位，走系统原生拖动） */
   miniBeginDrag: () => invoke<void>("mini_begin_drag"),
+  /** 双击任务栏迷你歌词条打开并聚焦主界面 */
+  openMainWindow: () => invoke<void>("open_main_window"),
   saveWindowSize: (width: number, height: number) =>
     invoke<void>("save_window_size", { width, height }),
 

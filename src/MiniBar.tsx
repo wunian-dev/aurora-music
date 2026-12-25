@@ -67,6 +67,13 @@ export function MiniBar() {
     void emitTo("main", "mini-control", { action }).catch(() => {});
   };
 
+  /** 双击歌词条空白/封面/歌词区打开主界面；播放控制按钮与左侧拖动手柄不触发 */
+  const openMain = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button") || target?.closest("[data-mini-drag-handle]")) return;
+    void api.openMainWindow().catch((err) => console.warn("[mini] 打开主界面失败", err));
+  };
+
   /**
    * 左侧竖杠 = 唯一拖拽手柄。用 Tauri 原生 startDragging()（Windows 下走系统
    * WM_NCLBUTTONDOWN），窗口与鼠标 1:1 同步，不受 WebView DPI / IPC 延迟影响。
@@ -89,6 +96,7 @@ export function MiniBar() {
     <div className="flex h-full w-full items-center p-[4px]">
       <div
         className="flex h-full w-full items-center gap-2 rounded-[11px] px-2"
+        onDoubleClick={openMain}
         style={{
           background: "rgba(26,28,36,0.86)",
           border: "1px solid rgba(255,255,255,0.10)",
@@ -96,6 +104,7 @@ export function MiniBar() {
       >
         {/* 左侧细竖线 = 唯一拖拽手柄（命中区加宽到 12px 便于抓取） */}
         <span
+          data-mini-drag-handle
           className="flex h-8 w-3 shrink-0 cursor-grab items-center justify-center active:cursor-grabbing"
           title="拖动调整位置"
           onPointerDown={onDragDown}
@@ -124,10 +133,10 @@ export function MiniBar() {
         </div>
 
         <div className="min-w-0 flex-1 leading-[1.35]">
-          <p className="truncate text-[11px] font-semibold text-white/90" title={label}>
+          <p className="truncate text-[11px] font-semibold text-white/90" title={label ? `${label}（双击打开主界面）` : "双击打开主界面"}>
             {label || "Aurora Music"}
           </p>
-          <p className="mt-[1px] truncate text-[11.5px] font-medium text-white" title={line}>
+          <p className="mt-[1px] truncate text-[11.5px] font-medium text-white" title={line ? `${line}（双击打开主界面）` : "双击打开主界面"}>
             {line}
           </p>
         </div>

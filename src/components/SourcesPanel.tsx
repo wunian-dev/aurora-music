@@ -55,7 +55,7 @@ export function SourcesPanel() {
   const [rt, setRt] = useState<RuntimeStatus>(runtimeStatus());
 
   const load = useCallback(() => {
-    api
+    return api
       .sourcesList()
       .then((s) => setState(s))
       .catch((e) => setMsg(`读取音源失败: ${e}`));
@@ -117,8 +117,18 @@ export function SourcesPanel() {
       setMsg("");
       try {
         await api.sourcesSetActive(nextId);
+        // 先刷新 activeId 再初始化：否则 15s 初始化期间头部仍显示旧音源名 + loading，
+        // 看起来像「点的是 A，初始化的却是 B」（用户实测截图）。
+        await load();
         await syncActiveRuntime(nextId);
-        setMsg(nextId ? `已启用「${item.name}」` : `已停用「${item.name}」`);
+        const finalState = runtimeStatus().state;
+        setMsg(
+          !nextId
+            ? `已停用「${item.name}」`
+            : finalState === "ready"
+              ? `已启用「${item.name}」`
+              : `「${item.name}」初始化失败，请查看上方错误原因或更换音源`
+        );
         load();
       } catch (e) {
         setMsg(`切换失败: ${e}`);

@@ -201,6 +201,7 @@ pub fn run() {
             commands::toggle_mini_window,
             commands::mini_window_visible,
             commands::mini_begin_drag,
+            commands::open_main_window,
             commands::save_window_size,
             commands::save_lyrics_geometry,
             commands::quit_app,

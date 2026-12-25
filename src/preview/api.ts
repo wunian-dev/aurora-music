@@ -358,6 +358,10 @@ export const api = {
   closeMiniWindow: async () => {},
   miniWindowVisible: async () => false,
   miniBeginDrag: async () => {},
+  openMainWindow: async () => {
+    const w = window as unknown as { __previewOpenMainCount?: number };
+    w.__previewOpenMainCount = (w.__previewOpenMainCount ?? 0) + 1;
+  },
   saveWindowSize: async () => {},
   saveLyricsGeometry: async () => {},
 
@@ -447,7 +451,11 @@ export const api = {
   }),
   quit: async () => {},
   // 自定义音源：预览模式内存假装，不落盘
-  sourcesList: async () => previewSources(),
+  sourcesList: async () => {
+    const hook = (window as unknown as { __mockSourcesList?: () => Promise<unknown> }).__mockSourcesList;
+    if (hook) return hook();
+    return previewSources();
+  },
   sourcesImportFile: async (path: string) => previewImport(path.split(/[\\/]/).pop() || "local.js", path, null),
   sourcesImportUrl: async (url: string) => previewImport("在线音源（预览）", null, url),
   sourcesRemove: async (ids: string[]) => {
@@ -456,11 +464,17 @@ export const api = {
     return previewSources();
   },
   sourcesSetActive: async (id: string | null) => {
+    const hook = (window as unknown as { __mockSourcesSetActive?: (id: string | null) => Promise<unknown> }).__mockSourcesSetActive;
+    if (hook) return hook(id);
     previewSourceState.activeId = id;
     return { activeId: id };
   },
   // 运行时：预览模式空实现（不支持执行脚本）
-  sourcesScript: async () => null,
+  sourcesScript: async (id: string) => {
+    const hook = (window as unknown as { __mockSourcesScript?: (id: string) => Promise<unknown> }).__mockSourcesScript;
+    if (hook) return hook(id);
+    return null;
+  },
   sourcesHttp: async () => ({ statusCode: 200, headers: {}, bytes: 2, raw: "{}" }),
   sourcesCrypto: async (op: string, args: unknown[]) => {
     if (op === "md5") {
