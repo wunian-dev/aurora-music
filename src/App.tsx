@@ -84,6 +84,9 @@ export default function App() {
   const [downloadOpen, setDownloadOpen] = useState(false);
   /** 本次打开网络导入落在哪个页签（在线音乐空态会直达 search） */
   const [downloadTab, setDownloadTab] = useState<DownloadTab>("search");
+  /** 队列栏「查看更多网络结果」传入的搜索词与序号 */
+  const [downloadInitialSearch, setDownloadInitialSearch] = useState<{ query: string; nonce: number } | null>(null);
+  const downloadSearchNonceRef = useRef(0);
   // 抓取器：要补的歌曲 id（空数组 = 整库）+ 可选的默认 want（体检按维度带入）
   const [enrich, setEnrich] = useState<{
     open: boolean;
@@ -115,7 +118,19 @@ export default function App() {
   /** 打开网络导入。anchor = 触发按钮，弹窗以它为锚点长出来 */
   const openDownload = (anchor?: HTMLElement, tab: DownloadTab = "search") => {
     if (anchor) downloadAnchor.current = anchor;
+    setDownloadInitialSearch(null);
     setDownloadTab(tab);
+    setDownloadOpen(true);
+  };
+
+  /** 队列栏混合搜索底部「查看更多网络结果」：打开下载弹窗搜索页并自动搜当前关键词 */
+  const openOnlineMore = (anchor?: HTMLElement, query?: string) => {
+    const q = (query ?? "").trim();
+    if (!q) return;
+    if (anchor) downloadAnchor.current = anchor;
+    downloadSearchNonceRef.current += 1;
+    setDownloadInitialSearch({ query: q, nonce: downloadSearchNonceRef.current });
+    setDownloadTab("search");
     setDownloadOpen(true);
   };
 
@@ -936,6 +951,7 @@ export default function App() {
 
         <QueuePanel
           onOpenDownload={openDownload}
+          onSearchOnlineMore={openOnlineMore}
           onOpenEnrich={openEnrich}
           onEditSongInfo={openEditSongs}
         />
@@ -954,6 +970,7 @@ export default function App() {
         anchor={downloadAnchor.current}
         open={downloadOpen}
         initialTab={downloadTab}
+        initialSearch={downloadInitialSearch}
         onClose={() => setDownloadOpen(false)}
       />
       <EnrichDialog

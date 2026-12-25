@@ -3,8 +3,12 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  Copy,
+  ExternalLink,
   FileCode2,
   Globe,
+  HelpCircle,
   Link2,
   Power,
   ShieldAlert,
@@ -17,6 +21,11 @@ import type { UserSourceInfo, UserSourceState } from "@/lib/types";
 import { toast } from "@/store/toast";
 import { Button } from "./ui/Button";
 import { Badge } from "./ui/Badge";
+
+/** 洛雪音源合集仓库（README 内含多个在线导入 .js 直链与加速链接） */
+const LX_SOURCE_TUTORIAL_URL = "https://github.com/pdone/lx-music-source";
+/** 作者官方国内镜像（Netlify，内容与仓库同步，实测连通快；备用镜像 lx-ms.pages.dev） */
+const LX_SOURCE_MIRROR_URL = "https://lx-ms.netlify.app";
 
 /**
  * 「自定义音源」面板。
@@ -41,6 +50,8 @@ export function SourcesPanel() {
   const [msg, setMsg] = useState("");
   const [url, setUrl] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  /** 新手说明折叠状态：null = 未手动点过（无音源时默认展开引导，有音源后默认收起） */
+  const [guideToggled, setGuideToggled] = useState<boolean | null>(null);
   const [rt, setRt] = useState<RuntimeStatus>(runtimeStatus());
 
   const load = useCallback(() => {
@@ -152,6 +163,20 @@ export function SourcesPanel() {
 
   const apis = state?.apis ?? [];
   const active = apis.find((a) => a.id === state?.activeId) ?? null;
+  const guideOpen = guideToggled ?? apis.length === 0;
+
+  const openGuideUrl = (target: string) => {
+    void api.openExternal(target).catch((e) => {
+      toast.error(`无法打开浏览器：${e}`);
+    });
+  };
+
+  const copyGuideUrl = (target: string) => {
+    navigator.clipboard
+      .writeText(target)
+      .then(() => toast.success(`已复制地址：${target}`))
+      .catch(() => toast.info(target));
+  };
 
   return (
     <div className="flex min-h-full flex-col gap-3">
@@ -181,6 +206,90 @@ export function SourcesPanel() {
             免责声明：脚本内容与运行结果（可用性、音质、合规性）由第三方作者负责，与本软件无关；脚本依赖的上游接口可能随时失效，失败时可停用或更换脚本。
           </span>
         </p>
+      </div>
+
+      {/* ---------- 新手折叠教程：第一次去仓库拿链接 → 粘贴导入 → 启用 ---------- */}
+      <div className="rounded-inner border border-white/60 bg-white/40">
+        <button
+          type="button"
+          aria-expanded={guideOpen}
+          onClick={() => setGuideToggled(!guideOpen)}
+          className="flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-white/45"
+        >
+          <HelpCircle size={14} className="shrink-0 text-accent-deep" />
+          <span className="min-w-0 flex-1 text-[11.5px] font-semibold text-ink">
+            第一次用音源？查看新手导入教程（附音源地址）
+          </span>
+          <span className="shrink-0 text-[10px] text-ink-3">{guideOpen ? "收起" : "展开"}</span>
+          <ChevronDown
+            size={14}
+            className={`shrink-0 text-ink-3 transition-transform ${guideOpen ? "rotate-180" : ""}`}
+          />
+        </button>
+
+        {guideOpen && (
+          <div className="border-t border-white/50 px-3 pb-3 pt-2.5 text-[10.5px] leading-relaxed text-ink-2">
+            <p className="text-ink-3">
+              本软件不内置音源。只需导入一个第三方洛雪（LX Music）自定义音源脚本（<code className="font-mono text-[10px]">.js</code>），就可以在线搜歌和下载。跟着下面 4 步走即可：
+            </p>
+
+            <ol className="mt-2 space-y-1.5 pl-4 list-decimal marker:font-semibold marker:text-accent-deep">
+              <li>
+                <span className="font-semibold text-ink">去仓库或镜像复制链接</span>：点击下方「打开镜像」（推荐，更稳定）或「打开原地址」，找到音源列表（如 ChangQing、DouBao 等，任选一个即可）。
+              </li>
+              <li>
+                <span className="font-semibold text-ink">选一条 .js 直链</span>：在镜像站里复制该音源的「本站链接」或「加速链接」；在 GitHub 仓库里则复制第一条原始链接，打不开再换第二条「加速链接」。
+              </li>
+              <li>
+                <span className="font-semibold text-ink">粘贴进本软件导入</span>：回到本页，把刚复制的链接粘贴到下方「在线导入」输入框，点「导入」按钮。（也可以下载 .js 文件后用「本地导入 .js」）
+              </li>
+              <li>
+                <span className="font-semibold text-ink">启用后再去搜歌</span>：导入成功后，在下方音源卡片右侧点「启用」，看到「运行中」绿色徽标后，就可以去在线搜索里搜歌下载了。
+              </li>
+            </ol>
+
+            {/* 地址与操作按钮：国内镜像与 GitHub 原地址并排两列、按钮吸底对齐 */}
+            <div className="mt-2.5 grid grid-cols-2 items-stretch gap-2">
+              <div className="flex flex-col rounded-[10px] border border-accent/30 bg-accent-soft/30 p-2.5">
+                <span className="text-[10px] font-semibold text-accent-deep">国内镜像（推荐 · 更稳定）</span>
+                <p className="mt-1 break-all font-mono text-[9.5px] font-medium leading-snug text-accent-deep">
+                  {LX_SOURCE_MIRROR_URL}
+                </p>
+                <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-2">
+                  <Button size="sm" onClick={() => openGuideUrl(LX_SOURCE_MIRROR_URL)}>
+                    <ExternalLink size={12} /> 打开镜像
+                  </Button>
+                  <Button size="sm" variant="glass" onClick={() => copyGuideUrl(LX_SOURCE_MIRROR_URL)}>
+                    <Copy size={12} /> 复制链接
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-col rounded-[10px] border border-white/70 bg-white/45 p-2.5">
+                <span className="text-[10px] font-semibold text-ink-3">GitHub 原地址</span>
+                <p className="mt-1 break-all font-mono text-[9.5px] font-medium leading-snug text-ink-2">
+                  {LX_SOURCE_TUTORIAL_URL}
+                </p>
+                <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-2">
+                  <Button size="sm" variant="glass" onClick={() => openGuideUrl(LX_SOURCE_TUTORIAL_URL)}>
+                    <ExternalLink size={12} /> 打开原地址
+                  </Button>
+                  <Button size="sm" variant="glass" onClick={() => copyGuideUrl(LX_SOURCE_TUTORIAL_URL)}>
+                    <Copy size={12} /> 复制链接
+                  </Button>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-2 space-y-1 text-[10px] text-ink-3">
+              <p>
+                <span className="font-semibold text-ink-2">常见问题：</span>导入报错时先看链接是否以 <code className="font-mono">.js</code> 结尾（要复制脚本本身的链接，不要复制 GitHub 普通网页链接）。
+              </p>
+              <p>镜像说明：上面镜像站是作者 README 提供的同步站点（另一备用镜像为 lx-ms.pages.dev）；镜像站里每个音源都直接列出可导入的 .js 链接，复制后粘贴到下方「在线导入」即可。</p>
+              <p>以后某个音源搜不到歌或提示初始化失败，通常是上游接口变动，换另一个音源链接导入并启用即可。</p>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* ---------- 导入区 ---------- */}

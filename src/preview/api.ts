@@ -528,7 +528,11 @@ export const api = {
   updateDownload: async () => ({ path: "C:/demo/updates/Aurora-Music-Setup.exe", fileName: "Aurora-Music-Setup.exe", size: 0 }),
   updateCancelDownload: async () => {},
   updateInstall: async () => {},
-  onlineAdd: async () => ({ kind: "failed" as const, message: "preview 不支持在线收听" }),
+  onlineAdd: async () => {
+    const hook = (window as unknown as { __mockOnlineAdd?: () => Promise<{ kind: "failed"; message: string }> }).__mockOnlineAdd;
+    if (hook) return hook();
+    return { kind: "failed" as const, message: "preview 不支持在线收听" };
+  },
   onlineClearCache: async () => ({ removed: 0, removedSongs: 0 }),
   onlineCacheStats: async () => ({ bytes: 0, files: 0, limit: 1073741824 }),
   onlineRepair: async () => ({ ok: false, cover: false, lyric: false }),
@@ -667,6 +671,8 @@ export const api = {
 
   // ---- 关键词搜索（预览：假数据只驱动 UI）----
   musicSearch: async (query: string): Promise<SearchResponse> => {
+    const hook = (window as unknown as { __mockMusicSearch?: (q: string) => Promise<SearchResponse> }).__mockMusicSearch;
+    if (hook) return hook(query);
     await wait(420);
     const mk = (
       i: number,

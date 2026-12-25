@@ -542,14 +542,16 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   seek(ms) {
     // 用户主动拖动 = 他的位置优先，立刻解除切歌窗口的残留屏蔽
     suppressTailUntil = 0;
+    // 位置与播放记忆必须同步先写（原先写在 return 后面，永远不会执行）：
+    // 进度条立即跳到目标位置，重启也能记住用户这次拖到的位置。
+    set({ position: ms, lyricIndex: -1 });
+    savePlaybackMemory(get().playingId || get().current()?.id || "", ms, true);
     // 必须把 invoke 的失败暴露出来：以前是 void，错误被吞进虚空，
     // 表现成"拖了没反应"却看不到任何线索。
     return native.seek(ms).then(
       () => void native.log(`store.seek 完成 ${ms}ms`),
       (e) => void native.log(`store.seek 失败 ${ms}ms: ${e}`)
     );
-    set({ position: ms, lyricIndex: -1 });
-    savePlaybackMemory(get().playingId || get().current()?.id || "", ms, true);
   },
 
   setVolume(v) {

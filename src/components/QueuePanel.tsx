@@ -1,11 +1,11 @@
-import { ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, ChevronsUpDown, Disc3, Download, GripVertical, ListMusic, MoreHorizontal, PenLine, Play, Plus, Search, Trash2, FolderSearch, FileMusic, Sparkles, X, FileX2, Cloud } from "lucide-react";
+import { ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, ChevronsUpDown, Clock, Disc3, Download, GripVertical, Headphones, History, ListMusic, Loader2, MoreHorizontal, Music4, PenLine, Play, Plus, Search, Trash2, FolderSearch, FileMusic, Sparkles, X, FileX2, Cloud } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { createPortal } from "react-dom";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useMemo, useState, useEffect, useRef } from "react";
+import { useCallback, useMemo, useState, useEffect, useRef } from "react";
 import { api } from "@/lib/api";
 import { formatTime } from "@/lib/format";
-import { LIBRARY_ID, ONLINE_ID, type Song } from "@/lib/types";
+import { LIBRARY_ID, ONLINE_ID, type SearchResult, type SearchResponse, type Song } from "@/lib/types";
 import { useApp } from "@/store/app";
 import { usePlayer } from "@/store/player";
 import { useSettings } from "@/store/settings";
@@ -17,6 +17,24 @@ import { useContextMenu } from "./ui/ContextMenu";
 import { SongAvatar, useHasCover } from "./AlbumArt";
 import type { DownloadTab } from "./DownloadDialog";
 import { DeleteLocalDialog } from "./DeleteLocalDialog";
+import { useRemoteCover } from "@/lib/cover";
+import { enqueueOnlineResult, listenToOnlineResult } from "@/lib/onlineActions";
+import {
+  ONLINE_DEBOUNCE_MS,
+  SCOPE_OPTIONS,
+  SEARCH_BLUR_CLOSE_MS,
+  SEARCH_HISTORY_LIMIT,
+  SEARCH_HISTORY_SETTING_KEY,
+  parseSearchHistory,
+  pushSearchHistory,
+  removeSearchHistory,
+  buildLibraryKeys,
+  firstPlayableOnline,
+  isAlreadyInLibrary,
+  onlineSearchTarget,
+  topOnlineResults,
+  type OnlineScope,
+} from "@/lib/localOnlineMatch";
 
 const MAX_ROWS = 400;
 
@@ -31,11 +49,14 @@ const DEFAULT_SORT: SortState = { key: null, asc: true };
 
 export function QueuePanel({
   onOpenDownload,
+  onSearchOnlineMore,
   onOpenEnrich,
   onEditSongInfo,
 }: {
   /** 传回触发按钮本身，弹窗以它为锚点「长出来 / 缩回去」 */
   onOpenDownload(anchor?: HTMLElement, tab?: DownloadTab): void;
+  /** 混合搜索底部「查看更多网络结果」：带当前关键词打开完整搜索弹窗 */
+  onSearchOnlineMore?(anchor?: HTMLElement, query?: string): void;
   /** 补全歌词与封面；传空数组 = 整库 */
   onOpenEnrich(ids: string[]): void;
   /** 编辑歌曲信息（右键菜单入口） */
@@ -66,6 +87,85 @@ export function QueuePanel({
 
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  // 混合搜索范围：全部（本地+网络）/ 仅本地 / 仅网络，默认「全部」
+  const [searchScope, setSearchScope] = useState<OnlineScope>("all");
+  const [onlineState, setOnlineState] = useState<"idle" | "loading" | "done" | "error">("idle");
+  const [onlineResp, setOnlineResp] = useState<SearchResponse | null>(null);
+  /** onlineResp 对应的关键词（防旧词结果闪现在新词下） */
+  const [onlineQuery, setOnlineQuery] = useState("");
+  /** 递增代次：query/scope 每次变化立即 +1，作废所有在飞的旧请求 */
+  const onlineSeqRef = useRef(0);
+  const [onlineBusyKey, setOnlineBusyKey] = useState<string | null>(null);
+  const libraryKeySet = useMemo(() => buildLibraryKeys(librarySongs), [librarySongs]);
+
+  // ---- 最近 5 次搜索记录 + 光标不在输入栏 10s 自动收起 ----
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const composingRef = useRef(false);
+  const [inputFocused, setInputFocused] = useState(false);
+  const rawHistory = useSettings((st) => st.values[SEARCH_HISTORY_SETTING_KEY]);
+  const recentSearches = useMemo(() => parseSearchHistory(rawHistory), [rawHistory]);
+
+  const recordSearch = useCallback((term: string) => {
+    const st = useSettings.getState();
+    const cur = parseSearchHistory(st.get(SEARCH_HISTORY_SETTING_KEY, []));
+    const next = pushSearchHistory(cur, term);
+    if (next !== cur) st.set(SEARCH_HISTORY_SETTING_KEY, next);
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setQuery("");
+    setSearchScope("all");
+    setInputFocused(false);
+  }, []);
+
+  // 光标不在输入栏连续 10s → 自动收起搜索框；重新聚焦输入框立即取消倒计时
+  useEffect(() => {
+    if (!searchOpen || inputFocused) return;
+    const timer = window.setTimeout(() => {
+      closeSearch();
+    }, SEARCH_BLUR_CLOSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchOpen, inputFocused, closeSearch]);
+
+  // 仅输入浏览不点击时：停止输入 1.5s 且不在输入法拼写中，也把最终关键词记入历史（去重置顶）
+  useEffect(() => {
+    const q = query.trim();
+    if (!searchOpen || !q) return;
+    const timer = window.setTimeout(() => {
+      if (!composingRef.current) recordSearch(q);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [query, searchOpen, recordSearch]);
+
+  // 网络搜索：350ms 防抖 + 代次守卫。本地段不受影响；失败只落网络段一行提示，不弹 toast。
+  useEffect(() => {
+    const target = onlineSearchTarget(searchOpen, searchScope, query);
+    const seq = ++onlineSeqRef.current;
+    if (!target) {
+      setOnlineState("idle");
+      setOnlineResp(null);
+      setOnlineQuery("");
+      return;
+    }
+    setOnlineState("loading");
+    const timer = window.setTimeout(() => {
+      void api.musicSearch(target)
+        .then((r) => {
+          if (onlineSeqRef.current !== seq) return;
+          setOnlineResp(r);
+          setOnlineQuery(target);
+          setOnlineState("done");
+        })
+        .catch((e) => {
+          if (onlineSeqRef.current !== seq) return;
+          void api.nativeLog(`[队列网络搜索] 失败: ${e}`).catch(() => {});
+          setOnlineResp(null);
+          setOnlineState("error");
+        });
+    }, ONLINE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchOpen, searchScope, query]);
   // 排序状态：null = 保持导入顺序。持久化到设置，下次打开还是上次的排法。
   // 直接订阅 settings 的 values（而不是 useState 惰性初始化）——
   // 组件可能先于快照 hydrate 挂载，那样会把默认值固化下来。
@@ -333,6 +433,12 @@ export function QueuePanel({
   const totalMs = useMemo(() => songs.reduce((acc, s) => acc + (s.duration || 0), 0), [songs]);
 
   const songIndexMap = useMemo(() => new Map(songs.map((s, i) => [s.id, i])), [songs]);
+  const activeSearchText = searchOpen ? query.trim() : "";
+  const isDualSearch = activeSearchText.length > 0;
+  const onlineVisible = onlineState === "done" && onlineQuery === activeSearchText
+    ? topOnlineResults(onlineResp?.results ?? [])
+    : [];
+  const failedOnlineSources = (onlineResp?.sources ?? []).filter((x) => x.state === "timeout" || x.state === "error");
   const dragOverRef = useRef(dragOver);
   dragOverRef.current = dragOver;
   const dragMovedRef = useRef(false);
@@ -577,6 +683,67 @@ export function QueuePanel({
     ]);
   };
 
+  const playLocalSong = (song: Song) => {
+    if (query.trim()) recordSearch(query);
+    if (currentSong?.id === song.id) toggle();
+    else void playIndex(songIndexMap.get(song.id) ?? 0);
+  };
+
+  const runOnlineListen = async (r: SearchResult) => {
+    if (r.effectiveQuality === null || onlineBusyKey) return;
+    if (query.trim()) recordSearch(query);
+    setOnlineBusyKey(`l:${r.sourceId}:${r.trackId}`);
+    try {
+      await listenToOnlineResult(r);
+    } finally {
+      setOnlineBusyKey(null);
+    }
+  };
+
+  const runOnlineDownload = async (r: SearchResult) => {
+    if (r.effectiveQuality === null || onlineBusyKey) return;
+    if (query.trim()) recordSearch(query);
+    setOnlineBusyKey(`d:${r.sourceId}:${r.trackId}`);
+    try {
+      await enqueueOnlineResult(r);
+    } finally {
+      setOnlineBusyKey(null);
+    }
+  };
+
+  const renderSongRow = (song: Song) => {
+    const isCurrent = currentSong?.id === song.id;
+              // 插入指示线：拖到这一行时，看落点在它上方还是下方
+              const overPos = dragOver?.id === song.id ? dragOver.pos : null;
+              return (
+                <SongRow
+                  key={song.id}
+                  song={song}
+                  // 序号 = 真实正序位置（songs 下标 + 1）：
+                  // 倒序显示时从上到下是 N…1，序号与正序严格一一对应，
+                  // 拖动落盘后直接对照序号即可确认顺序。
+                  num={(songIndexMap.get(song.id) ?? 0) + 1}
+                  active={isCurrent}
+                  playing={isCurrent && playing}
+                  onPlay={() => {
+                    if (isCurrent) toggle();
+                    else void playIndex(songIndexMap.get(song.id) ?? 0);
+                  }}
+                  onContext={(e) => rowMenu(e, song)}
+                  // ---- 拖拽（pointer 实现，见 dragFrom 的注释） ----
+                  wasDragged={() => dragMovedRef.current}
+                  canDrag={canDrag}
+                  dragging={dragFrom === song.id}
+                  dropIndicator={overPos}
+                  onHandleDown={() => setDragFrom(song.id)}
+                  // 拖拽中禁止悬停详情：否则鼠标扫过的每一行都会在
+                  // 220ms 后各弹一张卡片，叠成一堆（用户反馈截图）。
+                  hoverEnabled={!dragFrom}
+                />
+              );
+  };
+
+
   return (
     <aside className="relative flex w-[332px] shrink-0 flex-col overflow-hidden rounded-card glass">
       <div className="flex items-center justify-between px-4 pt-4">
@@ -596,8 +763,11 @@ export function QueuePanel({
             className="icon-btn h-7 w-7"
             data-active={searchOpen}
             onClick={() => {
-              setSearchOpen((v) => !v);
-              if (searchOpen) setQuery("");
+              if (searchOpen) closeSearch();
+              else {
+                setSearchOpen(true);
+                window.setTimeout(() => searchInputRef.current?.focus(), 0);
+              }
             }}
             title="搜索当前列表"
           >
@@ -620,21 +790,132 @@ export function QueuePanel({
         {searchOpen && (
           <motion.div
             initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 42, opacity: 1 }}
+            animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
             className="overflow-hidden px-4"
           >
-            <div className="mt-2 flex items-center gap-2 rounded-ctl bg-white/60 px-3 py-1.5 ring-1 ring-white/70">
+            <div className={cn(
+              "mt-2 flex items-center gap-2 rounded-ctl bg-white/60 px-3 py-1.5 ring-1 transition-shadow",
+              inputFocused ? "ring-accent/40" : "ring-white/70"
+            )}>
               <Search size={12} className="text-ink-3" />
               <input
+                ref={searchInputRef}
                 autoFocus
                 value={query}
+                onFocus={() => setInputFocused(true)}
+                onBlur={() => setInputFocused(false)}
+                onCompositionStart={() => { composingRef.current = true; }}
+                onCompositionEnd={() => { composingRef.current = false; }}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索歌名或歌手"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    if (query) setQuery("");
+                    else closeSearch();
+                  } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    const q = query.trim();
+                    if (!q) return;
+                    recordSearch(q);
+                    // 回车只播放（本地第一条 / 网络首条可播），绝不触发下载
+                    if (searchScope !== "online" && filtered.length > 0) {
+                      playLocalSong(filtered[0]);
+                    } else if (searchScope !== "local" && onlineState === "done" && onlineQuery === q) {
+                      const first = firstPlayableOnline(onlineResp?.results ?? []);
+                      if (first) void runOnlineListen(first);
+                    }
+                  }
+                }}
+                placeholder="搜索本地或网络歌曲"
                 className="w-full bg-transparent text-[12px] font-medium text-ink outline-none placeholder:text-ink-3"
               />
             </div>
+            <div className="mt-1.5 flex items-center justify-between gap-2 pb-1">
+              <div className="flex items-center gap-1 rounded-full bg-white/45 p-0.5">
+                {SCOPE_OPTIONS.map((sc) => (
+                  <button
+                    key={sc.key}
+                    type="button"
+                    onClick={() => setSearchScope(sc.key)}
+                    className={cn(
+                      "rounded-full px-2.5 py-0.5 text-[10px] font-semibold transition-colors",
+                      searchScope === sc.key
+                        ? "bg-white text-accent-deep shadow-[0_1px_4px_-1px_rgba(30,32,80,0.2)]"
+                        : "text-ink-3 hover:text-ink-2"
+                    )}
+                  >
+                    {sc.label}
+                  </button>
+                ))}
+              </div>
+              <span className="truncate text-[9.5px] text-ink-3">
+                {searchScope === "local" ? "只搜当前列表" : searchScope === "online" ? "只搜网络歌曲" : "本地 + 网络一起搜"}
+              </span>
+            </div>
+
+            {/* 最近搜索记录：光标在输入栏且关键词为空时展示（最多 5 条） */}
+            {inputFocused && !query.trim() && recentSearches.length > 0 && (
+              <div
+                data-testid="recent-searches"
+                className="mb-1.5 rounded-[10px] border border-white/70 bg-white/55 px-2 py-1.5"
+              >
+                <div className="flex items-center justify-between px-1 pb-1">
+                  <span className="flex items-center gap-1 text-[9.5px] font-semibold text-ink-3">
+                    <History size={10} /> 最近搜索
+                  </span>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                    onClick={() => {
+                      useSettings.getState().set(SEARCH_HISTORY_SETTING_KEY, []);
+                      searchInputRef.current?.focus();
+                    }}
+                    className="text-[9px] text-ink-3 transition-colors hover:text-accent-deep"
+                  >
+                    清空
+                  </button>
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  {recentSearches.slice(0, SEARCH_HISTORY_LIMIT).map((term) => (
+                    <div
+                      key={term}
+                      role="button"
+                      tabIndex={-1}
+                      data-history-item={term}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        recordSearch(term);
+                        setQuery(term);
+                        searchInputRef.current?.focus();
+                      }}
+                      className="group flex cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 py-1 text-left text-[11px] text-ink-2 transition-colors hover:bg-white/80"
+                    >
+                      <Clock size={11} className="shrink-0 text-ink-3" />
+                      <span className="min-w-0 flex-1 truncate">{term}</span>
+                      <button
+                        type="button"
+                        title="删除这条记录"
+                        aria-label={`删除搜索记录 ${term}`}
+                        onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          useSettings.getState().set(
+                            SEARCH_HISTORY_SETTING_KEY,
+                            removeSearchHistory(recentSearches, term)
+                          );
+                          searchInputRef.current?.focus();
+                        }}
+                        className="rounded p-0.5 text-ink-3 opacity-60 transition hover:bg-black/5 hover:text-ink group-hover:opacity-100"
+                      >
+                        <X size={10} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -692,7 +973,10 @@ export function QueuePanel({
             <button
               className="pill h-7 shrink-0 px-2.5"
               data-active={currentId === LIBRARY_ID}
-              onClick={() => void goTo(LIBRARY_ID)}
+              onClick={() => {
+                if (searchOpen) closeSearch();
+                void goTo(LIBRARY_ID);
+              }}
             >
               全部音乐
             </button>
@@ -701,7 +985,10 @@ export function QueuePanel({
             <button
               className="pill h-7 shrink-0 px-2.5"
               data-active={currentId === ONLINE_ID}
-              onClick={() => void goTo(ONLINE_ID)}
+              onClick={() => {
+                if (searchOpen) closeSearch();
+                void goTo(ONLINE_ID);
+              }}
               title={`在线音乐 · ${onlineCount} 首（按 song.online 实时过滤）`}
             >
               <Cloud size={12} strokeWidth={2.1} className="mr-1" />
@@ -712,7 +999,10 @@ export function QueuePanel({
                 key={p.id}
                 className="pill h-7 max-w-[132px] shrink-0 truncate px-2.5"
                 data-active={currentId === p.id}
-                onClick={() => void goTo(p.id)}
+                onClick={() => {
+                  if (searchOpen) closeSearch();
+                  void goTo(p.id);
+                }}
                 onContextMenu={(e) => playlistMenu(e, p.id, p.name)}
                 title={`${p.name} · ${p.songIds.length} 首`}
               >
@@ -769,6 +1059,7 @@ export function QueuePanel({
           左右 px-2 与 gap-2 也保持一致，否则表头文字会和内容错位。
           行内不显示歌手（在悬停浮层里），但表头给一个"歌手"入口：
           按歌手排序是真实需求，不需要为此在行里多占一列。 */}
+      {(!isDualSearch || searchScope === "local") && (
       <div className="mt-1 flex h-6 shrink-0 items-center gap-2 px-4 text-[10px] font-semibold text-ink-3">
         <button
           className={cn(
@@ -812,17 +1103,92 @@ export function QueuePanel({
         <span className="w-6 shrink-0" />
       </div>
 
+      )}
+
       {/* 列表 */}
       <div ref={listRef} className="scroll-thin mt-1 min-h-0 flex-1 overflow-y-auto px-2">
-        {filtered.length === 0 ? (
+        {isDualSearch ? (
+          <div className="flex flex-col gap-1 pb-2" data-testid="dual-search">
+            {searchScope !== "online" && (
+              <section data-testid="local-section">
+                <div className="flex items-center justify-between px-2 pb-1 pt-1 text-[10.5px] font-semibold text-ink-3">
+                  <span>本地曲库</span>
+                  <span className="tabular-nums">{filtered.length}</span>
+                </div>
+                {filtered.length === 0 ? (
+                  <p className="px-2 py-2 text-[10.5px] text-ink-3">本地列表没有匹配「{activeSearchText}」的歌曲</p>
+                ) : (
+                  <div className="flex flex-col gap-0.5">
+                    {filtered.slice(0, MAX_ROWS).map(renderSongRow)}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {searchScope !== "local" && (
+              <section data-testid="online-section" className={cn(searchScope === "online" && "pt-1")}>
+                <div className="flex items-center justify-between px-2 pb-1 pt-1.5 text-[10.5px] font-semibold text-ink-3">
+                  <span>网络结果{onlineState === "done" && onlineVisible.length > 0 ? `（前 ${onlineVisible.length} 条）` : ""}</span>
+                  {onlineState === "loading" && <Loader2 size={12} className="animate-spin text-accent-deep" />}
+                </div>
+
+                {(onlineState === "loading" || onlineState === "idle") && (
+                  <div className="flex items-center gap-2 rounded-[10px] bg-white/35 px-2.5 py-2.5 text-[10.5px] text-ink-3">
+                    <Loader2 size={13} className="animate-spin text-accent-deep" />
+                    正在搜索网络歌曲…
+                  </div>
+                )}
+                {onlineState === "error" && (
+                  <p className="rounded-[10px] bg-white/35 px-2.5 py-2 text-[10.5px] text-ink-3">
+                    网络搜索暂不可用{searchScope === "all" ? "（上方本地结果不受影响）" : "，请稍后重试"}
+                  </p>
+                )}
+                {onlineState === "done" && onlineVisible.length === 0 && (
+                  <p className="rounded-[10px] bg-white/35 px-2.5 py-2 text-[10.5px] text-ink-3">
+                    网上没有找到相关歌曲{failedOnlineSources.length > 0 ? "（部分平台未响应）" : ""}
+                  </p>
+                )}
+                {onlineVisible.length > 0 && (
+                  <div className="flex flex-col gap-0.5">
+                    {onlineVisible.map((r) => (
+                      <OnlineResultRow
+                        key={`${r.sourceId}:${r.trackId}`}
+                        item={r}
+                        inLibrary={isAlreadyInLibrary(libraryKeySet, r.title, r.artist)}
+                        busyKey={onlineBusyKey}
+                        onListen={() => void runOnlineListen(r)}
+                        onDownload={() => void runOnlineDownload(r)}
+                      />
+                    ))}
+                    {failedOnlineSources.length > 0 && (
+                      <p className="px-2 pt-1 text-[9.5px] text-ink-3">部分平台未响应，网络结果可能不全</p>
+                    )}
+                  </div>
+                )}
+
+                {onSearchOnlineMore && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      recordSearch(activeSearchText);
+                      onSearchOnlineMore(e.currentTarget, activeSearchText);
+                    }}
+                    className="mt-1.5 flex w-full items-center justify-center gap-1 rounded-[9px] bg-white/50 py-1.5 text-[10.5px] font-semibold text-accent-deep transition-colors hover:bg-white/80"
+                  >
+                    查看更多网络结果
+                    <ChevronRight size={12} />
+                  </button>
+                )}
+              </section>
+            )}
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
             <ListMusic size={22} className="text-ink-3/60" strokeWidth={1.6} />
             <p className="text-[12.5px] font-medium text-ink-2">
               {query ? "没有匹配的歌曲" : "这里还没有歌"}
             </p>
             {!query && (
-              // 只有虚拟「在线音乐」空态直达网络导入的搜索页；
-              // 其他歌单/全部音乐空态仍是原来的本地「导入音频」。
               currentId === ONLINE_ID ? (
                 <button
                   className="pill press mt-1 h-7"
@@ -844,37 +1210,7 @@ export function QueuePanel({
                 仅显示前 {MAX_ROWS} 首（当前筛选共 {filtered.length} 首）；拖拽排序请清空搜索/排序筛选后操作，或用上方搜索缩小范围。
               </div>
             )}
-            {filtered.slice(0, MAX_ROWS).map((song) => {
-              const isCurrent = currentSong?.id === song.id;
-              // 插入指示线：拖到这一行时，看落点在它上方还是下方
-              const overPos = dragOver?.id === song.id ? dragOver.pos : null;
-              return (
-                <SongRow
-                  key={song.id}
-                  song={song}
-                  // 序号 = 真实正序位置（songs 下标 + 1）：
-                  // 倒序显示时从上到下是 N…1，序号与正序严格一一对应，
-                  // 拖动落盘后直接对照序号即可确认顺序。
-                  num={(songIndexMap.get(song.id) ?? 0) + 1}
-                  active={isCurrent}
-                  playing={isCurrent && playing}
-                  onPlay={() => {
-                    if (isCurrent) toggle();
-                    else void playIndex(songIndexMap.get(song.id) ?? 0);
-                  }}
-                  onContext={(e) => rowMenu(e, song)}
-                  // ---- 拖拽（pointer 实现，见 dragFrom 的注释） ----
-                  wasDragged={() => dragMovedRef.current}
-                  canDrag={canDrag}
-                  dragging={dragFrom === song.id}
-                  dropIndicator={overPos}
-                  onHandleDown={() => setDragFrom(song.id)}
-                  // 拖拽中禁止悬停详情：否则鼠标扫过的每一行都会在
-                  // 220ms 后各弹一张卡片，叠成一堆（用户反馈截图）。
-                  hoverEnabled={!dragFrom}
-                />
-              );
-            })}
+            {filtered.slice(0, MAX_ROWS).map(renderSongRow)}
           </div>
         )}
       </div>
@@ -1010,15 +1346,15 @@ function SongRow({
     document.documentElement.dataset.sleepOpen === "1" ||
     document.documentElement.dataset.overlayOpen === "1";
 
-  const showDetail = (e: React.MouseEvent) => {
-    // 拖拽中不弹详情：鼠标从一行扫到另一行时，每行都会起一个 220ms 定时器，
-    // 又都不会触发 mouseleave → 定时器全到期 → 一堆卡片叠在屏幕上
-    // （用户实测截图）。hoverEnabled 为 false 时直接不排定时器。
+  const showDetail = (e: React.MouseEvent<HTMLButtonElement>) => {
+    // 仅「行首封面/序号块」悬停触发；保留 220ms 停留阈值防止扫过封面列时闪卡。
+    // 定时器到点时再查一次：220ms 内可能刚打开了浮层或进入拖拽。
     if (!hoverEnabled || overlayBlocking()) return;
-    const { clientX: x, clientY: y } = e;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = rect.left;
+    const y = rect.top;
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
-      // 定时器到点时再查一次：220ms 内可能刚打开了浮层
       if (overlayBlocking()) return;
       setHover({ x, y });
     }, 220);
@@ -1069,9 +1405,6 @@ function SongRow({
         onPlay();
       }}
       onContextMenu={onContext}
-      onMouseEnter={showDetail}
-      onMouseMove={showDetail}
-      onMouseLeave={hideDetail}
       // data-song-row：pointermove 时据此定位「鼠标在哪一行」
       // （见 QueuePanel 的 hitRow；不要用 draggable，Tauri 会拦 HTML5 DnD）
       data-song-row={song.id}
@@ -1091,13 +1424,16 @@ function SongRow({
       {/* 封面 / 序号二选一，宽度固定 —— 切换时整行不跳动。
           没有内嵌封面时**不显示首字母色块**：色相是按标题哈希出来的，
           跟歌本身无关，一排彩色方块比没有更难认。 */}
+      {/* 详情卡只在行首封面/序号上触发：找歌扫列表经过歌名/时长不弹窗，不挡视线 */}
       <button
         className="group/cover relative flex h-7 w-7 shrink-0 items-center justify-center"
+        onMouseEnter={showDetail}
+        onMouseLeave={hideDetail}
         onClick={(e) => {
           e.stopPropagation();
+          hideDetail();
           onPlay();
         }}
-        title={song.title}
       >
         {hasCover ? (
           <>
@@ -1253,10 +1589,9 @@ function SongHoverCard({
             transition={{ duration: 0.14 }}
             style={{
               position: "fixed",
-              // 优先展开到鼠标左侧：列表在最右边，
-              // 往右展开会被窗口边缘挤回来盖住歌名。
-              left: Math.max(8, pos.x - 244),
-              top: Math.max(8, Math.min(pos.y + 14, window.innerHeight - 132)),
+              // 锚定封面位置（不随鼠标抖动）：展开到封面左侧，往右展开会盖住歌名。
+              left: Math.max(8, pos.x - 232),
+              top: Math.max(8, Math.min(pos.y - 4, window.innerHeight - 132)),
             }}
           className="queue-tip pointer-events-none z-[140] w-[224px] rounded-[12px] border border-white/70 bg-[rgba(255,255,255,0.96)] p-2.5 shadow-[0_20px_40px_-20px_rgba(30,32,80,0.55)] backdrop-blur-xl"
         >
@@ -1282,6 +1617,96 @@ function DetailRow({ label, value }: { label: string; value: string }) {
     <div className="flex items-baseline gap-2">
       <dt className="w-[34px] shrink-0 text-ink-3">{label}</dt>
       <dd className="min-w-0 flex-1 truncate font-medium text-ink-2">{value}</dd>
+    </div>
+  );
+}
+
+
+/**
+ * 网络搜索结果紧凑行（右侧栏宽度约 300px）：
+ * 左封面 32px + 歌名/歌手与来源 + 「库中已有」徽标，右侧「在线听」与「下载」图标按钮。
+ * 单击主区域 = 在线听（不下载）；「库中已有」只打标不隐藏（方便重下更高音质版本）。
+ */
+function OnlineResultRow({
+  item,
+  inLibrary,
+  busyKey,
+  onListen,
+  onDownload,
+}: {
+  item: SearchResult;
+  inLibrary: boolean;
+  busyKey: string | null;
+  onListen(): void;
+  onDownload(): void;
+}) {
+  const cover = useRemoteCover(item.coverUrl || undefined, "https://music.163.com/");
+  const noAudio = item.effectiveQuality === null;
+  const rowKeyL = `l:${item.sourceId}:${item.trackId}`;
+  const rowKeyD = `d:${item.sourceId}:${item.trackId}`;
+  const busy = busyKey !== null;
+
+  return (
+    <div
+      data-online-row={`${item.sourceId}:${item.trackId}`}
+      className={cn(
+        "flex items-center gap-2 rounded-[10px] px-2 py-1.5 transition-colors hover:bg-white/45",
+        noAudio && "opacity-55"
+      )}
+    >
+      <button
+        type="button"
+        className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
+        disabled={noAudio}
+        onClick={onListen}
+        title={noAudio ? "当前音源暂无可用音频" : "点击在线听（验证可播后才入列表）"}
+      >
+        <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-[8px] bg-[linear-gradient(150deg,var(--accent-soft),rgba(255,255,255,0.7))]">
+          {cover.url ? (
+            <img src={cover.url} alt="" className="h-full w-full object-cover" draggable={false} />
+          ) : (
+            <Music4 size={14} className="text-accent-deep/70" strokeWidth={1.8} />
+          )}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1">
+            <span className="truncate text-[11.5px] font-semibold text-ink">{item.title}</span>
+            {inLibrary && (
+              <span className="shrink-0 rounded bg-white/75 px-1 py-px text-[9px] font-medium text-ink-3 ring-1 ring-white/80">
+                库中已有
+              </span>
+            )}
+          </span>
+          <span className="mt-0.5 block truncate text-[9.5px] text-ink-3">
+            {noAudio ? (
+              <span className="text-[#B71F35]">无可用音源</span>
+            ) : (
+              `${item.artist || "未知歌手"} · ${item.sourceName} · ${item.durationSecs > 0 ? formatTime(item.durationSecs * 1000) : "--:--"}`
+            )}
+          </span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        data-online-action="listen"
+        disabled={noAudio || busy}
+        onClick={onListen}
+        title="在线听"
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent-deep transition hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        {busyKey === rowKeyL ? <Loader2 size={12} className="animate-spin" /> : <Headphones size={12} />}
+      </button>
+      <button
+        type="button"
+        data-online-action="download"
+        disabled={noAudio || busy}
+        onClick={onDownload}
+        title="下载到本地（加入下载队列）"
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/60 text-ink-2 transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        {busyKey === rowKeyD ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+      </button>
     </div>
   );
 }

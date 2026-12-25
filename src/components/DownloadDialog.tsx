@@ -23,7 +23,6 @@ import { ArrowDownToLine,
   ShieldAlert,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { usePlayer } from "@/store/player";
 import { api } from "@/lib/api";
 import { useRemoteCover } from "@/lib/cover";
 import { formatSize, formatTime } from "@/lib/format";
@@ -42,6 +41,7 @@ import { cn } from "@/lib/utils";
 import { useApp } from "@/store/app";
 import { toast } from "@/store/toast";
 import { SearchPanel } from "./SearchPanel";
+import { enqueueOnlineResult, listenToOnlineResult } from "@/lib/onlineActions";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import { Progress } from "./ui/Progress";
@@ -57,6 +57,8 @@ interface Props {
   anchor?: HTMLElement | null;
   /** 这次打开要落在哪个页签。每次从关闭→打开时生效，不打断弹窗内切页。 */
   initialTab?: DownloadTab;
+  /** 「查看更多网络结果」带过来的搜索请求（nonce 变化才触发一次，防重开旧词自动重搜） */
+  initialSearch?: { query: string; nonce: number } | null;
 }
 
 const STATIC_PLATFORMS: PlatformCapability[] = [
@@ -100,7 +102,7 @@ const STATE_LABEL: Record<TaskState, string> = {
   skipped: "已存在",
 };
 
-export function DownloadDialog({ open, onClose, anchor, initialTab = "search" }: Props) {
+export function DownloadDialog({ open, onClose, anchor, initialTab = "search", initialSearch = null }: Props) {
   const [tab, setTab] = useState<DownloadTab>(initialTab);
   const [link, setLink] = useState("");
   const [parsing, setParsing] = useState(false);
@@ -111,13 +113,16 @@ export function DownloadDialog({ open, onClose, anchor, initialTab = "search" }:
   const [stats, setStats] = useState<QueueStats | null>(null);
   const [settings, setSettings] = useState<DownloadSettings | null>(null);
   const [platforms, setPlatforms] = useState<PlatformCapability[]>(STATIC_PLATFORMS);
-  const applySnapshot = useApp((s) => s.applySnapshot);
 
   // 「在线音乐」空态按钮会带 initialTab="search" 直达搜索页。
   // 只在打开（或入口明确换页签）时落位，弹窗内手动切页不会被拽回去。
   useEffect(() => {
     if (open) setTab(initialTab);
   }, [open, initialTab]);
+
+  useEffect(() => {
+    if (open && initialSearch) setTab("search");
+  }, [open, initialSearch]);
 
   // ---------------------------------------------------------- 队列订阅
   const refreshList = useCallback(async () => {
@@ -226,91 +231,18 @@ export function DownloadDialog({ open, onClose, anchor, initialTab = "search" }:
    * 不新开下载方法，也不在搜索里直接下 —— 搜索只管列候选。
    */
   const downloadFromSearch = async (r: SearchResult, fromChart: boolean) => {
-    try {
-      const song = await api.resolveTrack(r.sourceId, r.trackId, r.requestedQuality, {
-        name: r.title,
-        artist: r.artist,
-        album: r.album,
-        durationSecs: r.durationSecs,
-        coverUrl: r.coverUrl,
-      });
-      await api.downloadEnqueue(song);
-      const actual = song.availableQuality;
-      toast.info(
-        actual && actual !== r.requestedQuality
-          ? `已加入队列：${song.name}（${QUALITY_LABEL[r.requestedQuality]}不可用，将下载${QUALITY_LABEL[actual]}）`
-          : `已加入队列：${song.name}`
-      );
-      // 榜单来源要保持结果页，方便连续对照榜单点下一首；
-      // 手动搜索维持原行为：入队后跳到队列页。
-      if (!fromChart) setTab("queue");
-      void refreshList();
-    } catch (e) {
-      toast.error(`加入队列失败：${e}`);
-    }
+    const ok = await enqueueOnlineResult(r);
+    if (!ok) return;
+    // 手动搜索入队后跳到队列页；榜单来源保持结果页方便连续添加
+    if (!fromChart) setTab("queue");
+    void refreshList();
   };
 
   /**
-   * 搜索结果 → 在线收听。
-   * 后端先预检（Range 拉前 64KB 看是不是音频）+ 缓存到本地，通过才入库；
-   * 失败时 toast 原因、不入列（不让"不能听的空壳"进列表）。
+   * 搜索结果 → 在线收听（预检 + 缓存本地 + 起播），与队列栏混合搜索共用 onlineActions。
    */
-  const listenSeqRef = useRef(0);
-
   const listenFromSearch = async (r: SearchResult) => {
-    // 代次保护：连点两首不同的「在线收听」时，先到慢的请求完成后不能覆盖后点的歌
-    const seq = ++listenSeqRef.current;
-    try {
-      const res = await api.onlineAdd({
-        sourceId: r.sourceId,
-        trackId: r.trackId,
-        title: r.title,
-        artist: r.artist,
-        album: r.album,
-        coverUrl: r.coverUrl,
-        durationSecs: r.durationSecs,
-      });
-      if (seq !== listenSeqRef.current) return;
-      // 搜索页操作结果统一走屏幕中央提示（用户正在操作，底部 toast 容易被漏掉）
-      if (res.kind === "failed") {
-        toast.center.error(res.message || "该音源暂时不可用，未加入列表");
-        return;
-      }
-      const snap = await api.snapshot();
-      if (seq !== listenSeqRef.current) return;
-      applySnapshot(snap);
-      if (!res.song) {
-        toast.center.info(res.message || "已处理");
-        return;
-      }
-
-      // 真正起播：不在队列就追加到播放队列尾部并播放，在队列则跳到下标播放。
-      try {
-        await usePlayer.getState().playSong(res.song);
-      } catch (e) {
-        toast.center.error(`已加入歌曲列表，但起播失败：${e}`);
-        return;
-      }
-      if (seq !== listenSeqRef.current) return;
-      const ps = usePlayer.getState();
-      const title = res.song.title || r.title;
-      const playingThis = ps.playing && (ps.playingSong?.id === res.song.id || ps.playingId === res.song.id);
-      if (playingThis) {
-        if (res.kind === "exists_local") {
-          toast.center.success(`正在播放本地版：${title}`);
-        } else if (res.kind === "already") {
-          toast.center.success(`正在播放缓存歌曲：${title}`);
-        } else {
-          toast.center.success(`已开始播放：${title}`);
-        }
-      } else {
-        toast.center.info(`已加入歌曲列表，但暂未起播：${title}${ps.audioError ? `（${ps.audioError}）` : "（请点播放键重试）"}`);
-      }
-    } catch (e) {
-      if (seq === listenSeqRef.current) {
-        toast.center.error(`在线收听失败：${e}`);
-      }
-    }
+    await listenToOnlineResult(r);
   };
 
   const settingsRef = useRef(settings);
@@ -451,6 +383,7 @@ export function DownloadDialog({ open, onClose, anchor, initialTab = "search" }:
               active={open && tab === "search"}
               onDownload={downloadFromSearch}
               onListen={listenFromSearch}
+              initialSearch={initialSearch}
             />
           </motion.div>
         ) : tab === "import" ? (

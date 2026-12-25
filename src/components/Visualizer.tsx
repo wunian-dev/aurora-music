@@ -342,9 +342,13 @@ export function VisualizerCard({
     ) => {
       const gap = Math.max(2, w / BARS / 3.2);
       const barW = Math.max(2, (w - gap * (BARS - 1)) / BARS);
-      const midY = h / 2;
-      // 单侧最大高度（留出上下边距）
-      const halfH = (midY - 10) * breathScale;
+      // 中线略微下移（57% 处，原 50%）：上半柱是主体，下半镜像只有 0.6 倍高且向下渐隐，
+      // 中线居中会让下半大片空白、头重脚轻（用户实测反馈 2026-12-25）。
+      const midY = h * 0.57;
+      // 单侧最大高度：同时受顶部剩余空间和「下半 0.6 倍镜像不超出底边」约束，留出呼吸余量
+      const maxHalfByTop = midY - 12;
+      const maxHalfByBottom = (h - midY - 14) / 0.6;
+      const halfH = Math.max(8, Math.min(maxHalfByTop, maxHalfByBottom)) * breathScale;
 
       // 中线（细亮线）
       ctx.fillStyle = "rgba(120,126,180,0.18)";

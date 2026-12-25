@@ -91,9 +91,11 @@ interface Props {
   onDownload(result: SearchResult, fromChart: boolean): Promise<void> | void;
   /** 在线收听：预检真能播后加入歌曲列表（缓存到本地） */
   onListen(result: SearchResult): Promise<void> | void;
+  /** 外部（队列栏「查看更多网络结果」）请求带词自动搜索一次 */
+  initialSearch?: { query: string; nonce: number } | null;
 }
 
-export function SearchPanel({ preferred, active = true, onDownload, onListen }: Props) {
+export function SearchPanel({ preferred, active = true, onDownload, onListen, initialSearch = null }: Props) {
   const [query, setQuery] = useState("");
   const [phase, setPhase] = useState<Phase>("idle");
   const [resp, setResp] = useState<SearchResponse | null>(null);
@@ -189,6 +191,18 @@ export function SearchPanel({ preferred, active = true, onDownload, onListen }: 
     },
     [preferred]
   );
+
+  // 带词自动搜索：按 nonce 去重（StrictMode 双执行也只跑一次；普通重开弹窗不重放旧词）
+  const lastInitialNonceRef = useRef(0);
+  useEffect(() => {
+    if (!active || !initialSearch) return;
+    if (initialSearch.nonce <= lastInitialNonceRef.current) return;
+    const text = initialSearch.query.trim();
+    if (!text) return;
+    lastInitialNonceRef.current = initialSearch.nonce;
+    setQuery(text);
+    void run(text, false);
+  }, [active, initialSearch, run]);
 
   // 偏好音质变了：已有结果要按新链重算「实得音质」。
   // 不重新搜索（浪费请求），本地用同一套语义重算。
