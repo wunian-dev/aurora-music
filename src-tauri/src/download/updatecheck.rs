@@ -24,7 +24,11 @@
 //!
 //! 请求 GitHub 的公开 API 会带上 User-Agent 和你的 IP。**不发送任何
 //! 用户标识、不发送安装 ID、不发送使用数据**。GitHub 未认证 API
-//! 每小时 60 次/IP，本项目每天最多查一次，远低于限制。
+//! 每小时 60 次/IP。本项目的额度策略（2026-12-26 用户定案）：冷启动每次查一次
+//! （带 `If-None-Match` 条件请求，未变化时 304 响应体为 0 字节），常驻运行每 24h 复查一次，
+//! 手动检查强制取最新；一旦撞 403 限流（`x-ratelimit-remaining: 0`）自动退避到 `x-ratelimit-reset`。
+//! 注：GitHub 官方仅对「带 Authorization 的条件请求 304」豁免限流计数，匿名 304 仍计 1 次额度
+//! （已实测验证 `x-ratelimit-used` 递增），因此必须配合限流退避与 20s 冷启动防连点。
 
 use serde_json::Value;
 
@@ -391,29 +395,136 @@ pub fn bundled_notes_for(expected_version: &str) -> Option<String> {
     }
 }
 
-/// 联网检查一次（唯一拉取远端 Release JSON 的底层入口）。**失败返回 `Failed`，不 panic。**
-/// 上层统一由 `updatecache::run_update_check` 调起（带节流、互斥去重与说明落盘），不直接调它。
-pub fn check_once() -> CheckResult {
+/// 校验并清洗 ETag：只接受非空、长度 ≤200 的可打印 ASCII（防损坏缓存注入 CRLF 请求头）。
+pub(crate) fn sanitize_etag(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 200 {
+        return None;
+    }
+    if !s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// 一次条件请求的结果。
+#[derive(Debug)]
+pub struct ConditionalCheck {
+    /// `None` 表示 304 Not Modified（响应体为空），调用方应沿用本地缓存结论；
+    /// `Some(r)` 表示拿到了完整响应并完成了版本比较（含 `Failed`）。
+    pub result: Option<CheckResult>,
+    /// 本次响应携带的最新 ETag（200 与 304 都可能带）。
+    pub etag: Option<String>,
+    /// 响应头 `x-ratelimit-remaining`。
+    pub rate_remaining: Option<u64>,
+    /// 响应头 `x-ratelimit-reset`（Unix 秒）。
+    pub rate_reset_unix: Option<i64>,
+}
+
+fn header_u64(resp: &reqwest::blocking::Response, name: &str) -> Option<u64> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// 联网检查一次，支持可选 `If-None-Match` 条件请求。失败返回 `CheckResult::Failed`，绝不 panic。
+/// 上层统一由 `updatecache` 调起（带 20s 防连点、24h 后台复查、限流退避与互斥去重），不直接调用。
+pub fn check_once_conditional(if_none_match: Option<&str>) -> ConditionalCheck {
     let Ok(client) = crate::download::http::client() else {
-        return CheckResult::Failed("网络客户端初始化失败".into());
+        return ConditionalCheck {
+            result: Some(CheckResult::Failed("网络客户端初始化失败".into())),
+            etag: None,
+            rate_remaining: None,
+            rate_reset_unix: None,
+        };
+    };
+    check_url_conditional(LATEST_URL, CURRENT_VERSION, if_none_match, &client)
+}
+
+fn check_url_conditional(
+    url: &str,
+    current_version: &str,
+    if_none_match: Option<&str>,
+    client: &reqwest::blocking::Client,
+) -> ConditionalCheck {
+    let mut out = ConditionalCheck {
+        result: None,
+        etag: None,
+        rate_remaining: None,
+        rate_reset_unix: None,
     };
 
-    let body = match crate::download::http::fetch_bytes(&client, LATEST_URL, "", 512 * 1024) {
-        Ok(b) => b,
-        Err(e) => return CheckResult::Failed(e.message()),
+    let mut req = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(tag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(clean) = sanitize_etag(tag) {
+            req = req.header(reqwest::header::IF_NONE_MATCH, clean);
+        }
+    }
+
+    let resp = match req.send() {
+        Ok(r) => r,
+        Err(e) => {
+            out.result = Some(CheckResult::Failed(format!("网络请求失败: {e}")));
+            return out;
+        }
+    };
+
+    out.etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_etag);
+    out.rate_remaining = header_u64(&resp, "x-ratelimit-remaining");
+    out.rate_reset_unix = header_u64(&resp, "x-ratelimit-reset").map(|v| v as i64);
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return out;
+    }
+
+    let body = match resp.bytes() {
+        Ok(b) => {
+            if b.len() > 512 * 1024 {
+                out.result = Some(CheckResult::Failed("返回内容超过大小上限".into()));
+                return out;
+            }
+            b
+        }
+        Err(e) => {
+            out.result = Some(CheckResult::Failed(format!("读取响应失败: {e}")));
+            return out;
+        }
     };
 
     let v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(e) => return CheckResult::Failed(format!("返回内容不是 JSON: {e}")),
+        Err(e) => {
+            out.result = Some(CheckResult::Failed(format!("返回内容不是 JSON ({status}): {e}")));
+            return out;
+        }
     };
 
-    // GitHub 限流时返回 403 + message 字段
-    if let Some(msg) = v.get("message").and_then(|x| x.as_str()) {
-        return CheckResult::Failed(format!("GitHub 接口拒绝: {msg}"));
+    // GitHub 限流或拒绝时返回 403/429 + message 字段
+    if !status.is_success() {
+        let msg = v
+            .get("message")
+            .and_then(|x| x.as_str())
+            .unwrap_or("请求被拒绝");
+        out.result = Some(CheckResult::Failed(format!("GitHub 接口返回 {status}: {msg}")));
+        return out;
     }
 
-    compare_release(&v, CURRENT_VERSION)
+    if let Some(msg) = v.get("message").and_then(|x| x.as_str()) {
+        out.result = Some(CheckResult::Failed(format!("GitHub 接口拒绝: {msg}")));
+        return out;
+    }
+
+    out.result = Some(compare_release(&v, current_version));
+    out
 }
 
 // ---------------------------------------------------------------- 单测
@@ -623,6 +734,86 @@ mod tests {
         let r = release("v2.6.0", json!({ "body": huge }));
         assert_eq!(full_notes_of(&r).chars().count(), MAX_NOTE_CHARS, "超长正文必须按字符数截断");
         assert_eq!(short_notes_of("a\nb\nc\nd\ne\nf\ng\nh\ni\nj").lines().count(), 8);
+    }
+
+    #[test]
+    fn conditional_request_wire_etag_304_and_rate_limit_headers() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release_json = json!({
+            "tag_name": "v99.0.0",
+            "html_url": "https://github.com/wunian-dev/aurora-music/releases/tag/v99.0.0",
+            "body": "### 新增\n- 条件请求测试",
+            "published_at": "2026-12-26T00:00:00Z",
+            "draft": false,
+            "prerelease": false,
+            "assets": []
+        }).to_string();
+
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let r1_body = release_json.clone();
+        let handle = std::thread::spawn(move || {
+            // 脚本化三次响应：200(带 ETag) → 304 → 403(限流)
+            let scripts: Vec<(&str, String)> = vec![
+                ("200 OK", format!("Content-Type: application/json\r\nETag: W/\"etag-v1\"\r\nX-RateLimit-Remaining: 58\r\nX-RateLimit-Reset: 2000000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", r1_body.len(), r1_body)),
+                ("304 Not Modified", "ETag: W/\"etag-v1\"\r\nX-RateLimit-Remaining: 57\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()),
+                ("403 Forbidden", format!("Content-Type: application/json\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 2000000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{{\"message\":\"rate limit\"}}", "{\"message\":\"rate limit\"}".len())),
+            ];
+            for (status_line, raw_head_and_body) in scripts {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let mut reader = BufReader::new(&stream);
+                let mut raw_req = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+                    raw_req.push_str(&line);
+                }
+                tx.send(raw_req).unwrap();
+                let resp = format!("HTTP/1.1 {status_line}\r\n{raw_head_and_body}");
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let base = format!("http://{addr}/latest");
+
+        // ① 首次不带 If-None-Match → 200 + ETag 被提取，比较出 Update
+        let r1 = check_url_conditional(&base, "9.9.8", None, &client);
+        let req1 = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap().to_lowercase();
+        assert!(!req1.contains("if-none-match:"), "首次无 ETag 不应发 If-None-Match: {req1}");
+        assert_eq!(r1.etag.as_deref(), Some("W/\"etag-v1\""));
+        assert_eq!(r1.rate_remaining, Some(58));
+        assert!(matches!(r1.result, Some(CheckResult::Update { ref latest, .. }) if latest == "99.0.0"));
+
+        // ② 带 ETag → 实际请求头送达服务端，304 时 result=None 且保留 ETag
+        let r2 = check_url_conditional(&base, "9.9.8", r1.etag.as_deref(), &client);
+        let req2 = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap().to_lowercase();
+        assert!(req2.contains("if-none-match: w/\"etag-v1\""), "第二次必须带 If-None-Match 头: {req2}");
+        assert!(r2.result.is_none(), "304 不应产生新比较结果");
+        assert_eq!(r2.etag.as_deref(), Some("W/\"etag-v1\""));
+        assert_eq!(r2.rate_remaining, Some(57));
+
+        // ③ 403 限流 → result=Failed 且 rate_remaining=0 / reset 时间被读出供退避
+        let r3 = check_url_conditional(&base, "9.9.8", None, &client);
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(r3.rate_remaining, Some(0));
+        assert_eq!(r3.rate_reset_unix, Some(2_000_000_000));
+        match r3.result {
+            Some(CheckResult::Failed(msg)) => assert!(msg.contains("403") && msg.contains("rate limit"), "应透传 403 限流详情，实际: {msg}"),
+            other => panic!("限流请求应返回 Failed，实际: {other:?}"),
+        }
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn etag_sanitizer_rejects_crlf_and_overlong_values() {
+        assert_eq!(sanitize_etag("  W/\"abc123\" "), Some("W/\"abc123\"".to_string()));
+        assert_eq!(sanitize_etag(""), None);
+        assert_eq!(sanitize_etag("abc\r\nX-Inject: 1"), None);
+        assert_eq!(sanitize_etag(&"a".repeat(201)), None);
     }
 
     #[test]

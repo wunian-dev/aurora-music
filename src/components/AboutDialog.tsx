@@ -146,7 +146,7 @@ export function AboutDialog({ open, onClose, anchor }: Props) {
   // ---- 版本更新内容（纯本地缓存常驻，2026-12-25 定案）----
   // 打开弹窗**只读本地缓存**，绝不发起说明拉取或版本检测网络请求。
   // 数据唯一来源：`useUpdateCache`（后端 `update-notes-cache.json` + 本地内置快照补空桶），
-  // 后台节流检测或手动「检查更新」检测到新版本时先落盘再广播 `update-cache-changed` 自动推送进来。
+  // 后台冷启动/24h 周期检测或手动「检查更新」检测到新版本时先落盘再广播 `update-cache-changed` 自动推送进来。
   const currentVersion = useUpdateCache((s) => s.currentVersion);
   const currentNotes = useUpdateCache((s) => s.currentNotes);
   const currentPublished = useUpdateCache((s) => s.currentPublished);

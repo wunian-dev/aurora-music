@@ -4,8 +4,11 @@
 //!
 //! 1. **打开应用 / 打开 AU「关于」弹窗：只读本地缓存**，绝不发起说明拉取或版本检测网络请求；
 //! 2. **仅当后台定时/启动检测或用户手动点「检查更新」时，才做版本检测**：
-//!    - 后台启动检测：24 小时节流（延迟 6s 执行；20s 内防重复）；
-//!    - 手动「检查更新」：强制可突破 24h 节流，但 20 秒防连点；
+//!    - 冷启动后台检测：每次启动都联网查（延迟 6s，仅 20s 防连点合并重复触发），带 `If-None-Match`
+//!      条件请求（远端未变返回 304，零响应体直接复用本地缓存结论）；
+//!    - 常驻后台复查：软件一直开着时，距上次实际联网满 24h 自动复查一次（同样带 ETag）；
+//!    - 手动「检查更新」：强制不带 `If-None-Match` 取最新完整响应，仅受 20s 防连点与限流退避约束；
+//!    - 限流退避：收到 403/429 且 `x-ratelimit-remaining: 0` 时，退避至 `x-ratelimit-reset` 再联网；
 //! 3. **检测到新版本时直接复用 `releases/latest` 响应里自带的完整 `body` 落盘**：
 //!    不再为说明发第二次 `releases/tags/...` 请求（0 额外说明请求）。
 //!    先写缓存成功落盘，再由调用方 emit 事件，保证前端收到通知时缓存里已经有正文；
@@ -20,17 +23,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use tauri::Emitter;
 
 use super::updatecheck::{
-    bundled_notes_for, check_once, release_page_for_version, short_notes_of, CheckResult, Ver,
-    CURRENT_VERSION, MAX_NOTE_CHARS,
+    bundled_notes_for, check_once_conditional, release_page_for_version, sanitize_etag,
+    short_notes_of, CheckResult, Ver, CURRENT_VERSION, MAX_NOTE_CHARS,
 };
 
-/// 后台（自动）版本检测节流窗口：24 小时
-pub const AUTO_THROTTLE_MS: i64 = 24 * 60 * 60 * 1000;
+/// 常驻后台（软件一直开着）自动复查周期：24 小时（距上次实际联网计时）。
+pub const BACKGROUND_RECHECK_MS: i64 = 24 * 60 * 60 * 1000;
 /// 手动触发（含启动后立刻点检查）防连点窗口：20 秒
 pub const MANUAL_COOLDOWN_MS: i64 = 20 * 1000;
 /// 最多保留的版本说明桶数（当前版本与待升级版本桶受保护，不会被裁掉）
@@ -76,6 +79,9 @@ pub struct UpdateCacheData {
     pub last_check_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_known_latest: Option<KnownLatest>,
+    /// GitHub `releases/latest` 的 ETag，用于 `If-None-Match` 条件请求（304 时直接复用本地结论）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub etag: String,
     #[serde(default)]
     pub notes_by_version: BTreeMap<String, NoteEntry>,
 }
@@ -83,29 +89,52 @@ pub struct UpdateCacheData {
 pub struct CheckOutcome {
     pub result: CheckResult,
     pub throttled: bool,
+    pub rate_limited: bool,
     pub snapshot: Value,
 }
 
 // ---------------------------------------------------------------- 纯函数：节流判定
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckDecision {
-    RunNetwork,
-    SkipBackgroundThrottled,
-    SkipManualCooldown,
+pub enum CheckMode {
+    /// 冷启动首次检测：每次启动都联网（仅受 20s 防连点与限流退避约束），带 ETag。
+    Startup,
+    /// 常驻后台 24h 周期复查：距上次联网不足 24h 跳过，带 ETag。
+    Background,
+    /// 用户手动点「检查更新」：强制不带 If-None-Match 取最新，仅受 20s 防连点与限流退避约束。
+    Manual,
 }
 
-/// 节流决策（纯函数）。时钟回拨时 `elapsed` 取 0（按「刚查过」处理，宁可少查不可轰炸）。
-pub fn decide_check(now_ms: i64, last_check_at: i64, force_manual: bool) -> CheckDecision {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckDecision {
+    RunNetwork,
+    /// 20 秒防连点 / 重复触发合并
+    SkipCooldown,
+    /// 后台常驻复查距上次联网不足 24h
+    SkipBackgroundInterval,
+    /// GitHub 匿名限流退避窗口内
+    SkipRateLimited,
+}
+
+/// 节流/退避决策（纯函数）。时钟回拨时 `elapsed` 取 0（按「刚查过」处理，宁可少查不可轰炸）。
+pub fn decide_check(
+    now_ms: i64,
+    last_check_at: i64,
+    rate_limited_until_ms: i64,
+    mode: CheckMode,
+) -> CheckDecision {
+    if rate_limited_until_ms > now_ms {
+        return CheckDecision::SkipRateLimited;
+    }
     if last_check_at <= 0 {
         return CheckDecision::RunNetwork;
     }
     let elapsed = (now_ms - last_check_at).max(0);
     if elapsed < MANUAL_COOLDOWN_MS {
-        return CheckDecision::SkipManualCooldown;
+        return CheckDecision::SkipCooldown;
     }
-    if !force_manual && elapsed < AUTO_THROTTLE_MS {
-        return CheckDecision::SkipBackgroundThrottled;
+    if mode == CheckMode::Background && elapsed < BACKGROUND_RECHECK_MS {
+        return CheckDecision::SkipBackgroundInterval;
     }
     CheckDecision::RunNetwork
 }
@@ -141,8 +170,14 @@ pub fn parse_cache_value(v: &Value, current_version: &str) -> UpdateCacheData {
         .map(|x| x as i64)
         .unwrap_or(0)
         .max(0);
+    let etag = v
+        .get("etag")
+        .and_then(|x| x.as_str())
+        .and_then(sanitize_etag)
+        .unwrap_or_default();
     let mut data = UpdateCacheData {
         last_check_at,
+        etag,
         ..Default::default()
     };
 
@@ -518,44 +553,70 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// 统一版本检测入口。`force_manual=false` 走 24h 节流（后台启动用）；`force_manual=true` 供手动「检查更新」（20s 防连点）。
-/// 调用方必须在阻塞线程或 `spawn_blocking` 中执行（内部含阻塞 HTTP 与文件 fsync）。
-pub fn run_update_check(force_manual: bool) -> CheckOutcome {
+/// 静态限流退避截止时刻（Unix 毫秒，0 = 未限流）。进程内有效即可：重启有 20s 防连点兜底，
+/// 若重启后仍限流，GitHub 会再次返回 403 + remaining=0，这里会重新计算退避窗口。
+static RATE_LIMIT_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+fn rate_limit_until_now() -> i64 {
+    RATE_LIMIT_UNTIL.load(Ordering::Acquire)
+}
+
+/// 统一版本检测入口（同步阻塞，调用方须在后台线程或 `spawn_blocking` 中执行）。
+fn run_update_check(mode: CheckMode) -> CheckOutcome {
     let Some(rt) = RUNTIME.get() else {
         return CheckOutcome {
             result: CheckResult::Failed("更新缓存未初始化".into()),
             throttled: false,
+            rate_limited: false,
             snapshot: local_snapshot(),
         };
     };
 
-    // 锁内重新读取时间戳：排队等在飞请求完成后再判断节流，自动合并重复请求
+    // 锁内重新读取时间戳与限流状态：排队等在飞请求完成后再判断，自动合并并发重复请求
     let _serial = rt.check_lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
-    let last_at = {
+    let (last_at, saved_etag) = {
         let d = rt.data.read().unwrap_or_else(|e| e.into_inner());
-        d.last_check_at
+        (d.last_check_at, d.etag.clone())
     };
-    let decision = decide_check(now, last_at, force_manual);
+    let decision = decide_check(now, last_at, rate_limit_until_now(), mode);
 
     if decision != CheckDecision::RunNetwork {
-        let reason = if decision == CheckDecision::SkipManualCooldown {
-            format!("距上次检测不足 {} 秒（防连点）", MANUAL_COOLDOWN_MS / 1000)
-        } else {
-            format!("距上次检测不足 {} 小时（24h 节流）", AUTO_THROTTLE_MS / 3600000)
+        let (reason, is_rate) = match decision {
+            CheckDecision::SkipCooldown => (
+                format!("距上次检测不足 {} 秒（防连点）", MANUAL_COOLDOWN_MS / 1000),
+                false,
+            ),
+            CheckDecision::SkipBackgroundInterval => (
+                "后台复查距上次联网不足 24 小时".to_string(),
+                false,
+            ),
+            CheckDecision::SkipRateLimited => {
+                let remain_min = ((rate_limit_until_now() - now).max(60_000) + 59_999) / 60_000;
+                (
+                    format!("GitHub 匿名接口限流中，约 {remain_min} 分钟后自动恢复（每小时限额 60 次/IP）"),
+                    true,
+                )
+            }
+            CheckDecision::RunNetwork => unreachable!(),
         };
-        crate::logger::log(&format!("[版本检查] 跳过联网：{reason}，直接使用本地缓存"));
+        crate::logger::log(&format!("[版本检查] 跳过联网：{reason}"));
         let d = rt.data.read().unwrap_or_else(|e| e.into_inner());
-        let result = cached_update_result(&d, CURRENT_VERSION);
+        let result = if is_rate {
+            CheckResult::Failed(reason)
+        } else {
+            cached_update_result(&d, CURRENT_VERSION)
+        };
         let snapshot = build_snapshot_for(&d, CURRENT_VERSION, IN_FLIGHT.load(Ordering::Acquire));
         return CheckOutcome {
             result,
             throttled: true,
+            rate_limited: is_rate,
             snapshot,
         };
     }
 
-    // 发起前先记 `last_check_at` 并落盘：成功/失败都计节流，防止断网/限流时每次重启反复轰炸
+    // 发起前先记 `last_check_at` 并落盘：防 20s 内重复打接口；断网/限流失败由退避与后台 24h 周期兜底
     {
         let mut d = rt.data.write().unwrap_or_else(|e| e.into_inner());
         d.last_check_at = now;
@@ -564,22 +625,81 @@ pub fn run_update_check(force_manual: bool) -> CheckOutcome {
 
     IN_FLIGHT.store(true, Ordering::Release);
     let _flag = InFlightGuard;
-    let result = check_once();
-    drop(_flag);
-    crate::logger::log(&format!("[版本检查] {}", result.describe()));
+
+    // 手动检查强制不带 If-None-Match，确保拿到最新 200 完整响应；自动检查带 ETag 吃 304 零响应体。
+    let inm = if mode == CheckMode::Manual {
+        None
+    } else {
+        Some(saved_etag.as_str()).filter(|s| !s.is_empty())
+    };
+    let cond = check_once_conditional(inm);
 
     let mut d = rt.data.write().unwrap_or_else(|e| e.into_inner());
+
+    // 限流退避：匿名额度耗尽（remaining=0）时，退避到 reset 时刻（异常值夹逼在 1 分钟 ~ 2 小时之间）
+    let rate_limited = cond.rate_remaining == Some(0)
+        && matches!(&cond.result, Some(CheckResult::Failed(_)));
+    if rate_limited {
+        let fallback_reset = now + 10 * 60 * 1000;
+        let reset_ms = cond
+            .rate_reset_unix
+            .map(|s| s.saturating_mul(1000))
+            .filter(|ms| *ms > now + 60_000 && *ms <= now + 2 * 60 * 60 * 1000)
+            .unwrap_or(fallback_reset);
+        RATE_LIMIT_UNTIL.store(reset_ms, Ordering::Release);
+        let wait_min = ((reset_ms - now) / 60_000).max(1);
+        crate::logger::log(&format!(
+            "[版本检查] 触发 GitHub 匿名限流（x-ratelimit-remaining: 0），自动退避约 {wait_min} 分钟"
+        ));
+    } else if rate_limit_until_now() != 0 {
+        // 请求已成功或拿到非限流响应：清除退避标记
+        RATE_LIMIT_UNTIL.store(0, Ordering::Release);
+    }
+
+    let result = match cond.result {
+        Some(r) => {
+            if !matches!(r, CheckResult::Failed(_)) {
+                // 只有拿到有效 200 业务结果才更新 ETag；ETag 缺失时清掉旧值，避免下次误送陈旧 ETag
+                d.etag = cond.etag.unwrap_or_default();
+            }
+            if rate_limited {
+                if let CheckResult::Failed(msg) = r {
+                    CheckResult::Failed(format!("{msg}（已触发匿名限流退避，稍后自动恢复）"))
+                } else {
+                    r
+                }
+            } else {
+                r
+            }
+        }
+        None => {
+            // 304 Not Modified：远端 Release 未变化，沿用本地已知结论与 ETag
+            if let Some(e) = cond.etag {
+                d.etag = e;
+            }
+            let cached = cached_update_result(&d, CURRENT_VERSION);
+            crate::logger::log(&format!(
+                "[版本检查] 远端 304 未变化，沿用本地缓存结论（{}）",
+                cached.describe()
+            ));
+            cached
+        }
+    };
+
+    drop(_flag);
+    crate::logger::log(&format!("[版本检查] {}", result.describe()));
     apply_network_result(&mut d, &result);
     persist(rt, &d);
     let snapshot = build_snapshot_for(&d, CURRENT_VERSION, false);
     CheckOutcome {
         result,
         throttled: false,
+        rate_limited: false,
         snapshot,
     }
 }
 
-/// 统一向前端广播缓存快照；若当前存在待升级版本（含节流时从本地缓存恢复的），发 `update-available`。
+/// 统一向前端广播缓存快照；若当前存在待升级版本（含 304 / 本地缓存恢复的），发 `update-available`。
 pub fn emit_outcome(app: &tauri::AppHandle, outcome: &CheckOutcome) {
     let _ = app.emit("update-cache-changed", outcome.snapshot.clone());
     if matches!(outcome.result, CheckResult::Update { .. }) {
@@ -595,21 +715,44 @@ pub fn manual_result_json(outcome: &CheckOutcome) -> Value {
     let mut j = crate::commands::update_result_json(outcome.result.clone());
     if outcome.throttled {
         j["throttled"] = json!(true);
-        if j.get("check").and_then(|x| x.as_str()) == Some("up-to-date") {
-            j["message"] = json!("20 秒内已检查过，请稍候再试（防连点保护，当前已是最新或展示本地缓存）");
+        if outcome.rate_limited {
+            // `message` 已由 update_result_json 填好干净的失败原因，这里不覆盖，避免与前端前缀重复
+        } else if j.get("check").and_then(|x| x.as_str()) == Some("up-to-date") {
+            j["message"] = json!("20 秒内已检查过，请稍候再试（防连点保护）");
         }
     }
     j
 }
 
-/// 启动后台检测（独立线程，延迟 6s 让规则热更新先跑；内部带 24h 节流，命中节流则零网络直接恢复本地提示）。
+/// 供手动「检查更新」命令调用：强制取最新（20s 防连点 + 限流退避）。
+pub fn run_manual_check() -> CheckOutcome {
+    run_update_check(CheckMode::Manual)
+}
+
+/// 启动后台检测与常驻 24h 周期复查（独立线程）：
+/// - 启动延迟 6s 先查一次（每次冷启动必联网，带 ETag，仅受 20s 防连点与限流退避约束）；
+/// - 之后每 60s 检查一次是否需要做后台 24h 周期复查（软件一直开着也能发现新版本）。
 pub fn spawn_startup_check(app: tauri::AppHandle) {
     let _ = std::thread::Builder::new()
         .name("update-check".into())
         .spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(6));
-            let outcome = run_update_check(false);
+            let outcome = run_update_check(CheckMode::Startup);
             emit_outcome(&app, &outcome);
+
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                let last_at = RUNTIME
+                    .get()
+                    .map(|rt| rt.data.read().unwrap_or_else(|e| e.into_inner()).last_check_at)
+                    .unwrap_or(0);
+                if decide_check(now_ms(), last_at, rate_limit_until_now(), CheckMode::Background)
+                    == CheckDecision::RunNetwork
+                {
+                    let o = run_update_check(CheckMode::Background);
+                    emit_outcome(&app, &o);
+                }
+            }
         });
 }
 
@@ -637,20 +780,50 @@ mod tests {
     }
 
     #[test]
-    fn throttle_rules_cover_24h_auto_20s_manual_and_clock_skew() {
+    fn throttle_rules_startup_always_network_24h_background_20s_cooldown_and_rate_backoff() {
         let base = 1_700_000_000_000i64;
-        assert_eq!(decide_check(base, 0, false), CheckDecision::RunNetwork);
-        assert_eq!(decide_check(base, 0, true), CheckDecision::RunNetwork);
-        // 10 秒：手动/自动都跳过
-        assert_eq!(decide_check(base + 10_000, base, true), CheckDecision::SkipManualCooldown);
-        assert_eq!(decide_check(base + 10_000, base, false), CheckDecision::SkipManualCooldown);
-        // 1 小时：手动放行、自动仍被 24h 节流
-        assert_eq!(decide_check(base + 3_600_000, base, true), CheckDecision::RunNetwork);
-        assert_eq!(decide_check(base + 3_600_000, base, false), CheckDecision::SkipBackgroundThrottled);
-        // 25 小时：两者都放行
-        assert_eq!(decide_check(base + 25 * 3_600_000, base, false), CheckDecision::RunNetwork);
-        // 时钟回拨：按刚查过处理，不轰炸
-        assert_eq!(decide_check(base - 50_000, base, false), CheckDecision::SkipManualCooldown);
+        assert_eq!(decide_check(base, 0, 0, CheckMode::Startup), CheckDecision::RunNetwork);
+        assert_eq!(decide_check(base, 0, 0, CheckMode::Manual), CheckDecision::RunNetwork);
+        // 10 秒：冷启动、后台、手动三种模式都走 20s 防连点合并
+        for m in [CheckMode::Startup, CheckMode::Background, CheckMode::Manual] {
+            assert_eq!(decide_check(base + 10_000, base, 0, m), CheckDecision::SkipCooldown);
+            assert_eq!(decide_check(base - 50_000, base, 0, m), CheckDecision::SkipCooldown, "时钟回拨不轰炸");
+        }
+        // 1 小时：冷启动必查（不被 24h 节流挡住刚发的新版！）、手动必查，只有常驻后台复查等满 24h
+        assert_eq!(decide_check(base + 3_600_000, base, 0, CheckMode::Startup), CheckDecision::RunNetwork);
+        assert_eq!(decide_check(base + 3_600_000, base, 0, CheckMode::Manual), CheckDecision::RunNetwork);
+        assert_eq!(decide_check(base + 3_600_000, base, 0, CheckMode::Background), CheckDecision::SkipBackgroundInterval);
+        // 25 小时：三者都放行
+        for m in [CheckMode::Startup, CheckMode::Background, CheckMode::Manual] {
+            assert_eq!(decide_check(base + 25 * 3_600_000, base, 0, m), CheckDecision::RunNetwork);
+        }
+        // 限流退避优先于一切模式
+        assert_eq!(
+            decide_check(base + 25 * 3_600_000, base, base + 26 * 3_600_000, CheckMode::Manual),
+            CheckDecision::SkipRateLimited
+        );
+    }
+
+    #[test]
+    fn etag_persists_roundtrip_and_survives_dirty_cache() {
+        let raw = json!({
+            "lastCheckAt": 12345,
+            "etag": " W/\"release-etag-1\" "
+        });
+        let parsed = parse_cache_value(&raw, CURRENT_VERSION);
+        assert_eq!(parsed.etag, "W/\"release-etag-1\"");
+
+        let dir = std::env::temp_dir().join(format!("aurora-upd-etag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(CACHE_FILE_NAME);
+        save_to_path(&p, &parsed).unwrap();
+        let (loaded, _) = crate::state::read_with_backup(&p, |v| Some(parse_cache_value(v, CURRENT_VERSION)));
+        assert_eq!(loaded.unwrap().etag, "W/\"release-etag-1\"");
+
+        // CRLF 脏 etag 必须被清洗为空
+        let dirty = parse_cache_value(&json!({ "etag": "abc\r\nX-Evil: 1" }), CURRENT_VERSION);
+        assert_eq!(dirty.etag, "");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

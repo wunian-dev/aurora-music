@@ -2007,14 +2007,14 @@ pub async fn sniffer_rules_test(platform: String, probe: String) -> String {
 
 /// 检查是否有新版本（供设置页手动点「检查更新」或 AU 弹窗手动刷新按钮调用）。
 ///
-/// 统一走 `updatecache::run_update_check(force_manual=true)`：
-/// - 20 秒防连点 + 在飞请求串行合并（连点不会并发打 GitHub）；
+/// 统一走 `updatecache::run_manual_check()`（`CheckMode::Manual`）：
+/// - 强制不带 `If-None-Match` 取最新完整响应，20 秒防连点 + 在飞请求串行合并 + 限流退避；
 /// - 检测到新版本时直接复用响应里的完整说明写本地缓存（0 额外 tag 请求），再广播事件；
 /// - 失败返回 `check: "failed"`，本地缓存与已知待升级信息保持不变。
 #[tauri::command]
 pub async fn update_check(app: tauri::AppHandle) -> serde_json::Value {
     let o = tauri::async_runtime::spawn_blocking(|| {
-        crate::download::updatecache::run_update_check(true)
+        crate::download::updatecache::run_manual_check()
     })
     .await;
     match o {

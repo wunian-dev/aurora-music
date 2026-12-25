@@ -17,7 +17,7 @@ interface UpdateCacheState extends UpdateCacheSnapshot {
   applySnapshot(snap: UpdateCacheSnapshot): void;
   /** 纯本地读取缓存（零网络） */
   refreshLocal(): Promise<void>;
-  /** 手动联网检查新版本（带前端在飞守卫 + 后端节流/去重） */
+  /** 手动联网检查新版本（强制取最新，带前端在飞守卫 + 后端 20s 防连点/限流退避） */
   runManualCheck(): Promise<UpdateCheck | null>;
 }
 

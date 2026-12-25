@@ -74,7 +74,7 @@ pub fn run() {
                     })
                     .ok();
             }
-            // 更新说明缓存：纯本地加载/迁移/内置快照补空桶（零网络），随后启动节流检测。
+            // 更新说明缓存：纯本地加载/迁移/内置快照补空桶（零网络），随后启动冷启动检测（每次启动必查）。
             // 迁移成功后清掉旧 settings 键，防止以后旧键复活成僵尸缓存。
             download::updatecache::init(st.dir.clone(), &st.settings_value());
             st.remove_settings(&["lastUpdateNotes", "releaseNotesByVersion"]);
@@ -86,7 +86,8 @@ pub fn run() {
             // 🔴 公钥未配置时直接返回；任何失败都静默降级用本地规则，
             //    绝不影响播放与下载 —— 见 rulesync 模块头部的三道闸门说明。
             download::rulesync::spawn_background_sync(st.dir.clone());
-            // L2 版本检查：延迟 6 秒触发，但带 24h 节流（命中节流零网络直接用本地缓存恢复提示）。
+            // L2 版本检查：每次冷启动延迟 6s 必查（带 ETag 条件请求，304 复用本地结论；仅 20s 防连点），
+            // 软件常驻运行期间每 24h 再自动复查一次。
             // 🔴 只提示不安装；检测到新版本时说明正文直接复用检测结果落盘，0 额外说明请求。
             download::updatecache::spawn_startup_check(app.handle().clone());
             native_playback::init(app.handle());

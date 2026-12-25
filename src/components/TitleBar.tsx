@@ -2,10 +2,11 @@ import appIcon from "@/assets/app-icon.png";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { emit, listen } from "@tauri-apps/api/event";
 import { Minus, Square, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useApp } from "@/store/app";
 import { usePlayer } from "@/store/player";
 import { useSettings } from "@/store/settings";
+import { useUpdateCache } from "@/store/updateCache";
 import { api } from "@/lib/api";
 import type { UpdateCheck } from "@/lib/types";
 import { AnchorPopover } from "./ui/AnchorPopover";
@@ -28,7 +29,9 @@ export function TitleBar() {
   // 自定义音源 updateAlert 的提示（独立于软件版本更新）
   const [srcAlert, setSrcAlert] = useState<{ name: string; log: string; updateUrl: string } | null>(null);
   const [srcNoticeOpen, setSrcNoticeOpen] = useState(true);
-  const brandRef = useRef<HTMLButtonElement>(null);
+  // 用 state 存锚点 DOM（回调 ref）：update 首次非空时按钮才挂载，
+  // 若只传 ref.current 会在首帧拿到 null 且不再重渲染，导致弹窗定位不到品牌区。
+  const [brandAnchor, setBrandAnchor] = useState<HTMLButtonElement | null>(null);
 
   /** 新版本提示是否已读（点开过弹窗 → 停止呼吸光晕）。按版本号存，新版本会重新呼吸。 */
   const [updateSeen, setUpdateSeen] = useState(false);
@@ -43,35 +46,46 @@ export function TitleBar() {
     }
   }, [update]);
 
-  // 后端启动时查到了新版本会推这个事件（延迟 6 秒）
+  /** 有新版本时只更新左上角品牌区胶囊与缓存，不自动弹窗（2026-12-26 用户拍板：左上角提示够显眼）。 */
+  const applyIncomingUpdate = useCallback((p: UpdateCheck | null | undefined) => {
+    if (!p || p.check !== "update" || !p.latest) return;
+    // 双保险比较 latest > current，挡「exe 是旧版、源码是新版」的错位误报
+    if (p.current && compareSemver(p.latest, p.current) <= 0) return;
+    const latest = p.latest;
+    setUpdate((prev) =>
+      prev && prev.check === "update" && prev.latest === latest && prev.notesFull === p.notesFull
+        ? prev
+        : p
+    );
+    setCachedUpdate(p);
+  }, []);
+
+  // 后端冷启动/24h 后台复查/手动检查查到了新版本会推这个事件（左上角亮胶囊）
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<UpdateCheck>("update-available", (e) => {
       const p = e.payload;
       void api.nativeLog(
         `update-available 收到: check=${p?.check} latest=${(p as { latest?: string })?.latest} current=${(p as { current?: string })?.current}`
-      );
-      if (p?.check !== "update") return;
-
-      // 🔴 前端再校验一次「latest 是否真的大于 current」。
-      //
-      // 后端已经比过了，这里为什么还要比？因为**两边可能不同源**：
-      // 后端版本来自编译时的 CARGO_PKG_VERSION，前端 `aboutVersion`
-      // 从 IPC 读同一个值，但一旦出现「exe 是旧版本、源码是新版本」
-      // 这类错位（开发期常见），界面就会显示一个已过期的"有新版本"。
-      // 双保险的成本只有几行，但能挡住「明明同版本还提示」这类
-      // 看起来像 bug、实际很难解释的现象。
-      // 只在 current 也存在时才做比较（缺字段时不误杀，交给后端的判断）
-      if (p.current && compareSemver(p.latest, p.current) <= 0) return;
-
-      setUpdate(p);
-      setCachedUpdate(p);
-      // 不自动弹窗打扰 —— 只在标题栏显示一个小标记，用户点了才展开
+      ).catch(() => {});
+      applyIncomingUpdate(p);
     }).then((fn) => {
-      unlisten = fn;
+      // listen 是异步 Promise：若 cleanup 发生在 Promise resolve 前，需立即解绑避免监听器泄漏
+      if (disposed) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
-  }, []);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applyIncomingUpdate]);
+
+  // 本地缓存 / update-cache-changed 快照同步：断网或 304 时也能靠本地已知新版点亮左上角胶囊。
+  const storePending = useUpdateCache((s) => s.pendingUpdate);
+  useEffect(() => {
+    applyIncomingUpdate(storePending);
+  }, [storePending, applyIncomingUpdate]);
 
   useEffect(() => {
     const win = getCurrentWindow();
@@ -129,7 +143,7 @@ export function TitleBar() {
           {/* 品牌区：有新版本时可点击弹出提示；没有更新时是纯文字（不可点） */}
           {update ? (
             <button
-              ref={brandRef}
+              ref={setBrandAnchor}
               data-popover-anchor
               onClick={() => {
                 setNoticeOpen((v) => {
@@ -187,11 +201,11 @@ export function TitleBar() {
         </div>
       </div>
 
-      {/* 更新提示：锚点从品牌区展开（项目铁律：弹窗必须用锚点动效） */}
+      {/* 更新提示：左上角胶囊手动点击后，从品牌区锚点展开（不自动弹窗） */}
       <AnchorPopover
         open={noticeOpen && !!update}
         onClose={() => setNoticeOpen(false)}
-        anchor={brandRef.current}
+        anchor={brandAnchor}
         width={460}
         label="版本更新"
       >
@@ -202,7 +216,7 @@ export function TitleBar() {
       <AnchorPopover
         open={srcNoticeOpen && !!srcAlert}
         onClose={() => setSrcNoticeOpen(false)}
-        anchor={brandRef.current}
+        anchor={brandAnchor}
         width={360}
         label="音源更新提示"
       >
