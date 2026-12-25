@@ -454,8 +454,14 @@ export async function start(id: string): Promise<RuntimeStatus> {
   const diag = { pong: false, raw: false, rawErr: "", initErr: "", len: bridgeCode.length };
   const probe = '<scr' + 'ipt>try{parent.postMessage({__lx:' + JSON.stringify(myToken) + ',type:"raw"},"*")}catch(e){parent.postMessage({__lx:' + JSON.stringify(myToken) + ',type:"rawerr",payload:String(e)},"*")}</scr' + 'ipt>';
   // 🔴 用 srcdoc（内联脚本，Chromium + 当前 CSP 实测可执行）：
-  //    srcdoc 明确继承父文档 CSP，inline script 在 unsafe-inline 下可运行；
-  //    data: URL 在部分 WebView2 版本里行为不一致，已不作为首选。
+  //    srcdoc 明确继承父文档 CSP，inline script 在 unsafe-inline 下可运行。
+  // 🔴🔴 打包版必须禁用 Tauri 对 script-src 的 nonce/hash 注入（tauri.conf.json:
+  //    security.dangerousDisableAssetCspModification: ["script-src"]）。
+  //    CSP Level 3 规定：script-src 一旦出现 nonce/hash，'unsafe-inline' 就被忽略；
+  //    而 Tauri 打包版默认会往 CSP 里加 'nonce-xxx' 并只给静态 <script> 标签加 nonce，
+  //    导致 iframe srcdoc 里动态写的桥/探针/用户脚本全部被拦
+  //    （症状：raw=false pong=false、报「音源初始化超时（15s）」，dev 走 vite 无 CSP 头所以正常）。
+  //    data: URL 同样继承父 CSP 的非 inline 规则，同样会被拦，不能作为兜底。
   const html = '<!doctype html><html><head><meta charset="utf-8"></head><body>' + probe + '<scr' + 'ipt>' + bridgeCode + '</scr' + 'ipt></body></html>';
   try {
     iframeEl.srcdoc = html;
