@@ -8,10 +8,12 @@
  *    和旧的 Web Audio 路径接口一致，所以 `store/player.ts` 不用改结构。
  * 2. **接 `player:spectrum` 事件**：这是 Rust 侧 FFT 算完发出来的，
  *    带真 `delay_ms`。按 `delay_ms` 排队，到点才交给可视化。
- * 3. **音量/EQ 映射**：把界面上的 10 段预设折叠到 6 段。
+ * 3. **音量/EQ 透传**：界面与 Rust DSP 都是 6 段（`BAND_COUNT = 6`），直接透传；
+ *    仅在收到旧版 10 段数据时用 `foldGains10` 折叠（它自带 6 段幂等保护）。
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, type NativeStatus } from "@/lib/api";
+import { foldGains10 } from "@/lib/audio";
 
 type TickListener = (
   positionMs: number,
@@ -28,24 +30,6 @@ export interface SpectrumFrame {
 
 /** 6 段中心频率，和 Rust 侧 `BAND_FREQS` 一致 */
 export const NATIVE_BANDS_HZ = [60, 150, 400, 1000, 2400, 15000];
-
-/** 界面的 10 段（ISO_BANDS）→ 原生 6 段：按频率就近取，空档就取相邻平均 */
-export function foldTenToSix(gains10: number[]): number[] {
-  const iso = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-  return NATIVE_BANDS_HZ.map((target) => {
-    // 找到最近的 ISO 中心
-    let best = 0;
-    let bestDist = Infinity;
-    iso.forEach((f, i) => {
-      const d = Math.abs(Math.log2(f / target));
-      if (d < bestDist) {
-        bestDist = d;
-        best = i;
-      }
-    });
-    return gains10[best] ?? 0;
-  });
-}
 
 /**
  * 「引擎尚未就绪」的统一判断。
@@ -133,6 +117,8 @@ class NativeEngine {
   private lastUserSeekPos = 0;
   /** 独占是否生效（由 nativeStart / nativeSetExclusive 的返回记录） */
   private exclusiveEngaged = false;
+  private lastSyncedExclusive: boolean | null = null;
+  private lastExclusiveStatus: NativeStatus | null = null;
 
   async start(options: {
     device?: string | null;
@@ -177,22 +163,27 @@ class NativeEngine {
    * 设置里是 false，后端残留 true，界面和实际完全反着。
    */
   syncExclusiveFromSettings(on: boolean) {
-    return api
-      .nativeSetExclusive(on)
-      .then((st) => {
-        this.exclusiveEngaged = st.exclusive_engaged;
-        void api.nativeLog(
-          `同步独占开关=${on ? "on" : "off"} · 生效=${st.exclusive_engaged}`
-        );
-      })
-      .catch((e) => {
-        void api.nativeLog(`同步独占开关失败: ${e}`);
-      });
+    this.lastOptions.exclusive = on;
+    // 幂等去重：设置值未变时直接复用上次同步结果，避免重复 IPC / 重复日志
+    if (this.lastSyncedExclusive === on && this.lastExclusiveStatus) {
+      return Promise.resolve(this.lastExclusiveStatus);
+    }
+    return api.nativeSetExclusive(on).then((st) => {
+      this.exclusiveEngaged = st.exclusive_engaged;
+      this.engineReady = st.running;
+      this.lastSyncedExclusive = on;
+      this.lastExclusiveStatus = st;
+      void api.nativeLog(
+        `同步独占开关=${on ? "on" : "off"} · 生效=${st.exclusive_engaged}`
+      ).catch(() => {});
+      return st;
+    });
   }
 
-  /** 引擎是否已经起来（轮询建好且至少 start 过一次） */
+
+  /** 引擎当前是否处于可用运行状态（以最近一次 start/playFile/nativeStatus/nativePosition 结果为准） */
   isRunning() {
-    return this.started && this.engineReady;
+    return this.engineReady;
   }
 
   /** 建立轮询与频谱订阅（幂等） */
@@ -241,21 +232,36 @@ class NativeEngine {
     let stuckTicks = 0;
     // 独占恢复中标志，避免同一时刻发起多次重建
     let recoveringExclusive = false;
+    // 防重入：上一轮位置/播完查询未完成前不发起下一轮，避免 IPC 慢时请求堆积、
+    // 消费式的 `native_ended` 被乱序或重复消费。
+    let polling = false;
     this.pollTimer = window.setInterval(() => {
+      if (polling) return;
+      polling = true;
       void api
         .nativePosition()
         .then(async (res) => {
-          // 同一 tick 里顺带问一次"是否播完"：后端是权威判断
-          // （解码 EOF + ring 播空），不依赖位置阈值，避免了各种误判。
+          // 🔴 不能用 `res[2]`（playing）做 nativeEnded 的前置条件：
+          // 后端自然播完时是「playing=false、ended=true」同时成立（decoder EOF 分支先置
+          // playing=false 再置 ended=true），用 playing 过滤会把 100% 的自然播完事件漏掉，
+          // 导致所有循环模式都在结尾停住。后端只在自然 EOF 置 ended，手动暂停不会置它，
+          // 且消费式 swap 保证只消费一次，因此无锁直接查即可。
           const ended = res ? await api.nativeEnded().catch(() => false) : false;
-          if (!res) return;
+          if (!res) {
+            this.engineReady = false;
+            return;
+          }
+          this.engineReady = true;
           const [pos, dur, playing] = res;
           if (dur > 0) this.lastDuration = dur;
           this.lastKnownPosition = pos;
           this.lastKnownPlaying = playing;
           this.tickListeners.forEach((cb) => cb(pos, this.lastDuration, playing, ended));
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          polling = false;
+        });
     }, 100);
 
     // 看门狗：声称在播，但输出流一帧都没送出去 → 重建一次。
@@ -413,8 +419,17 @@ class NativeEngine {
       await api.nativeStop();
       // resume=false：位置恢复由本函数下面的 nativeSeek(pos) 统一负责，
       // 不让后端 restore_after_rebuild 再恢复一次旧曲位置（会双重 seek）。
-      const st = await api.nativeStart(opts.device, opts.matchSourceRate, opts.sourceRate, undefined, false);
-      // 到这里已经过去 2.5s 左右，此时才决定用哪个位置
+      // exclusive 显式带上当前目标独占值：旧版传 undefined 会把刚同步的独占开关丢掉。
+      const st = await api.nativeStart(
+        opts.device,
+        opts.matchSourceRate,
+        opts.sourceRate,
+        opts.exclusive ?? this.exclusiveEngaged,
+        false
+      );
+      this.exclusiveEngaged = st.exclusive_engaged;
+      this.engineReady = st.running;
+      // 到这里重建已完成，此时才决定用哪个位置
       const pos = pickPosition();
       void api.nativeLog(
         `重建完成：running=${st.running} device=${st.device} rate=${st.sample_rate} fmt=${st.sample_format}，恢复到 ${pos}ms`
@@ -422,7 +437,9 @@ class NativeEngine {
       // 重建后必须重新装载文件，否则解码线程没有内容可解
       if (this.lastPath) await api.nativeLoad(this.lastPath);
       if (pos > 0) await api.nativeSeek(pos);
+      // nativeLoad 后端语义会进入播放态：原本暂停时必须显式补 Pause
       if (wasPlaying) await api.nativePlay();
+      else await api.nativePause();
     } catch (e) {
       void api.nativeLog(`重建失败：${e}`);
     } finally {
@@ -510,6 +527,7 @@ class NativeEngine {
   /** 装载并立即起播（一次 IPC，按 LoadAndPlay） */
   playFile(path: string) {
     this.lastPath = path;
+    this.lastKnownPlaying = true;
     // 🔴 切歌 = 全新曲目，位置状态必须清零。
     // 这些字段是「当前曲目内」的语义：一旦残留上一首的末尾位置，
     // 任何一次重建（device-lost / 看门狗）都会把新歌 seek 到旧末尾，
@@ -521,7 +539,13 @@ class NativeEngine {
     // 新曲位置的 clamp / atTail 判断都会被它带偏。
     this.lastDuration = 0;
     void api.nativeLog(`playFile 切歌：位置/时长状态归零 → ${path.split(/[\\/]/).pop() ?? path}`);
-    return api.nativePlayFile(path).catch((e) => {
+    return api.nativePlayFile(path).then(
+      (r) => {
+        this.engineReady = true;
+        return r;
+      },
+      (e) => {
+      this.lastKnownPlaying = false;
       if (isEngineNotReady(e)) {
         // 🔴 这里不能只 return —— playIndex 会以为装载成功，
         //    store 里 playing 保持 true，界面显示"在播"但引擎是空的
@@ -530,10 +554,12 @@ class NativeEngine {
         throw new Error("引擎正在重建，请再点一次播放");
       }
       throw e;
-    });
+      }
+    );
   }
 
   play() {
+    this.lastKnownPlaying = true;
     return api.nativePlay().catch((e) => {
       if (isEngineNotReady(e)) return;
       void api.nativeLog(`play 失败: ${e}`);
@@ -542,6 +568,7 @@ class NativeEngine {
   }
 
   pause() {
+    this.lastKnownPlaying = false;
     return api.nativePause().catch((e) => {
       if (isEngineNotReady(e)) return;
       void api.nativeLog(`pause 失败: ${e}`);
@@ -571,12 +598,12 @@ class NativeEngine {
     return api.nativeSetVolume(Math.max(0, Math.min(100, percent)) / 100);
   }
 
-  /** 把 10 段界面增益折叠成 6 段，旁路由 enabled 控制 */
-  setEq(enabled: boolean, gains10: number[]) {
+  /** 下发 6 段 EQ 增益（已折叠的 6 段原样透传，旧 10 段才折叠），旁路由 enabled 控制 */
+  setEq(enabled: boolean, gains: number[]) {
     // 诊断：记录 IPC 往返耗时。用户反馈"切换音效延迟几秒才生效"，
     // 需要确认慢在 IPC 排队，还是慢在别处。
     const t0 = performance.now();
-    return api.nativeSetEq(enabled, foldTenToSix(gains10)).then((r) => {
+    return api.nativeSetEq(enabled, foldGains10(gains)).then((r) => {
       const ms = performance.now() - t0;
       if (ms > 120) {
         void api.nativeLog(`⚠ setEq 耗时 ${ms.toFixed(0)}ms (enabled=${enabled})`).catch(() => undefined);
@@ -598,7 +625,14 @@ class NativeEngine {
   }
 
   setExclusive(on: boolean) {
-    return api.nativeSetExclusive(on);
+    this.lastOptions.exclusive = on;
+    return api.nativeSetExclusive(on).then((st) => {
+      this.exclusiveEngaged = st.exclusive_engaged;
+      this.engineReady = st.running;
+      this.lastSyncedExclusive = on;
+      this.lastExclusiveStatus = st;
+      return st;
+    });
   }
 
   /**
@@ -636,17 +670,10 @@ class NativeEngine {
     });
   }
 
-  /** 主动刷新一次引擎状态（后台重建完成后调用） */
+  /** 主动刷新一次引擎状态（只读查询，不再借 `nativeStart` 顺带重建设备） */
   async refreshStatus(): Promise<NativeStatus | null> {
     try {
-      const st = await api.nativeStart(
-        this.lastOptions.device ?? null,
-        this.lastOptions.matchSourceRate ?? false,
-        this.lastOptions.sourceRate,
-        this.exclusiveEngaged,
-        // 只是读状态，不是恢复播放位置；不要触发后端 restore_after_rebuild
-        false
-      );
+      const st = await api.nativeStatus();
       this.exclusiveEngaged = st.exclusive_engaged;
       this.engineReady = st.running;
       return st;

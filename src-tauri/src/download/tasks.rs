@@ -103,10 +103,11 @@ impl TaskState {
         match (from, to) {
             // 任何非终态都可以被取消/暂停
             (a, Cancelled) => !a.is_terminal(),
-            (a, Paused) => matches!(a, Queued | Preprocess | Downloading),
-            // 恢复：Paused -> Queued，Failed -> Queued（手动重试）
+            (a, Paused) => matches!(a, Queued | Preprocess | Downloading | Postprocess | Retrying),
+            // 恢复：Paused -> Queued；手动重试：Failed / Cancelled -> Queued
             (Paused, Queued) => true,
             (Failed, Queued) => true,
+            (Cancelled, Queued) => true,
             (Queued, Preprocess) => true,
             (Preprocess, Downloading) => true,
             (Preprocess, Completed) => true, // 已有缓存 / 跳过
@@ -359,6 +360,10 @@ impl TaskTable {
         let Some(t) = self.tasks.get_mut(id) else {
             return false;
         };
+        if t.state == to {
+            // 幂等设置同状态不重复累加 attempt，也不打「非法迁移」噪音日志
+            return true;
+        }
         if !TaskState::can_transition(t.state, to) {
             crate::logger::log(&format!(
                 "[dl] 非法状态迁移 {} : {:?} -> {:?}",
@@ -470,7 +475,7 @@ pub fn file_stem(song: &RemoteSong) -> String {
     sanitize_filename(&base)
 }
 
-pub fn lrc_target(dir: &PathBuf, song: &RemoteSong) -> PathBuf {
+pub fn lrc_target(dir: &std::path::Path, song: &RemoteSong) -> PathBuf {
     dir.join(format!("{}.lrc", file_stem(song)))
 }
 
@@ -505,7 +510,7 @@ mod tests {
         assert!(TaskState::can_transition(Downloading, Retrying));
         assert!(TaskState::can_transition(Downloading, Preprocess));
         assert!(!TaskState::can_transition(Completed, Downloading));
-        assert!(!TaskState::can_transition(Cancelled, Queued));
+        assert!(TaskState::can_transition(Cancelled, Queued));
         assert!(TaskState::can_transition(Paused, Queued));
         assert!(TaskState::can_transition(Failed, Queued));
         assert!(TaskState::can_transition(Downloading, Cancelled));

@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "aurora-music"
-version = "2.5.2"
+version = "2.6.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1738,12 +1738,6 @@ dependencies = [
  "http-body",
  "pin-project-lite",
 ]
-
-[[package]]
-name = "http-range"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2149c4b4b83390c71fab669730347d578ec6bdf759f2160c581ad8b8819733b4"
 
 [[package]]
 name = "httparse"
@@ -4305,7 +4299,6 @@ dependencies = [
  "gtk",
  "heck",
  "http",
- "http-range",
  "jni",
  "libc",
  "log",

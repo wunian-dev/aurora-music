@@ -1,6 +1,6 @@
 import appIcon from "@/assets/app-icon.png";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { Minus, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useApp } from "@/store/app";
@@ -307,6 +307,11 @@ export function TitleBar() {
               //    这里提前处理是为了「标题栏 X」和 Alt+F4 一致。
               const closeAction = useSettings.getState().get<string>("closeAction", "tray");
               if (closeAction === "tray") {
+                // 直接调 hide 绕过后端 CloseRequested，不会自动发 app-hide-to-tray：
+                // 这里显式触发一次，让 App 的隐藏监听把播放记忆与成就进度一并落盘。
+                await emit("app-hide-to-tray").catch(() => undefined);
+                await new Promise((r) => setTimeout(r, 120));
+                await useSettings.getState().flush().catch(() => undefined);
                 await win().hide().catch(() => undefined);
                 return;
               }

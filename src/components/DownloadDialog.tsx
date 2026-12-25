@@ -22,7 +22,8 @@ import { ArrowDownToLine,
   FolderOpen,
   ShieldAlert,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { usePlayer } from "@/store/player";
 import { api } from "@/lib/api";
 import { useRemoteCover } from "@/lib/cover";
 import { formatSize, formatTime } from "@/lib/format";
@@ -254,7 +255,11 @@ export function DownloadDialog({ open, onClose, anchor, initialTab = "search" }:
    * 后端先预检（Range 拉前 64KB 看是不是音频）+ 缓存到本地，通过才入库；
    * 失败时 toast 原因、不入列（不让"不能听的空壳"进列表）。
    */
+  const listenSeqRef = useRef(0);
+
   const listenFromSearch = async (r: SearchResult) => {
+    // 代次保护：连点两首不同的「在线收听」时，先到慢的请求完成后不能覆盖后点的歌
+    const seq = ++listenSeqRef.current;
     try {
       const res = await api.onlineAdd({
         sourceId: r.sourceId,
@@ -265,35 +270,73 @@ export function DownloadDialog({ open, onClose, anchor, initialTab = "search" }:
         coverUrl: r.coverUrl,
         durationSecs: r.durationSecs,
       });
+      if (seq !== listenSeqRef.current) return;
       // 搜索页操作结果统一走屏幕中央提示（用户正在操作，底部 toast 容易被漏掉）
       if (res.kind === "failed") {
         toast.center.error(res.message || "该音源暂时不可用，未加入列表");
         return;
       }
       const snap = await api.snapshot();
+      if (seq !== listenSeqRef.current) return;
       applySnapshot(snap);
-      if (res.kind === "exists_local") {
-        toast.center.info(`已有本地歌曲「${res.song?.title ?? r.title}」，直接播放本地版`);
-      } else if (res.kind === "already") {
-        toast.center.info(`「${res.song?.title ?? r.title}」已在歌曲列表`);
+      if (!res.song) {
+        toast.center.info(res.message || "已处理");
+        return;
+      }
+
+      // 真正起播：不在队列就追加到播放队列尾部并播放，在队列则跳到下标播放。
+      try {
+        await usePlayer.getState().playSong(res.song);
+      } catch (e) {
+        toast.center.error(`已加入歌曲列表，但起播失败：${e}`);
+        return;
+      }
+      if (seq !== listenSeqRef.current) return;
+      const ps = usePlayer.getState();
+      const title = res.song.title || r.title;
+      const playingThis = ps.playing && (ps.playingSong?.id === res.song.id || ps.playingId === res.song.id);
+      if (playingThis) {
+        if (res.kind === "exists_local") {
+          toast.center.success(`正在播放本地版：${title}`);
+        } else if (res.kind === "already") {
+          toast.center.success(`正在播放缓存歌曲：${title}`);
+        } else {
+          toast.center.success(`已开始播放：${title}`);
+        }
       } else {
-        toast.center.success(`已加入歌曲列表：${res.song?.title ?? r.title}`);
+        toast.center.info(`已加入歌曲列表，但暂未起播：${title}${ps.audioError ? `（${ps.audioError}）` : "（请点播放键重试）"}`);
       }
     } catch (e) {
-      toast.center.error(`在线收听失败：${e}`);
+      if (seq === listenSeqRef.current) {
+        toast.center.error(`在线收听失败：${e}`);
+      }
     }
   };
 
-  const patchSettings = async (patch: Partial<DownloadSettings>) => {
-    if (!settings) return;
-    const next = { ...settings, ...patch };
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const patchChainRef = useRef<Promise<void>>(Promise.resolve());
+  const patchSettings = (patch: Partial<DownloadSettings>): Promise<void> => {
+    const cur = settingsRef.current;
+    if (!cur) return Promise.resolve();
+    const prev = cur;
+    const next = { ...cur, ...patch };
+    settingsRef.current = next;
     setSettings(next);
-    try {
-      const saved = await api.downloadSettingsSet(next);
-      setSettings(saved);
-    } catch (e) {
-      toast.error(`保存下载设置失败：${e}`);
-    }
+    // 串行提交并基于最新草稿合并：快速连改两项不会互相覆盖或乱序回写
+    patchChainRef.current = patchChainRef.current
+      .catch(() => undefined)
+      .then(() => api.downloadSettingsSet(settingsRef.current ?? next))
+      .then((saved) => {
+        settingsRef.current = saved;
+        setSettings(saved);
+      })
+      .catch((e) => {
+        settingsRef.current = prev;
+        setSettings(prev);
+        toast.error(`保存下载设置失败：${e}`);
+      });
+    return patchChainRef.current;
   };
 
   const activeCount = tasks.filter((t) =>
@@ -344,10 +387,10 @@ export function DownloadDialog({ open, onClose, anchor, initialTab = "search" }:
           )}
           {tab === "queue" && tasks.length > 0 && (
             <>
-              <Button variant="ghost" size="sm" onClick={() => void api.downloadPauseAll()}>
+              <Button variant="ghost" size="sm" onClick={() => void api.downloadPauseAll().then(refreshList).catch((e) => toast.error(`全部暂停失败：${e}`))}>
                 <Pause size={13} /> 全部暂停
               </Button>
-              <Button variant="soft" size="sm" onClick={() => void api.downloadClearFinished()}>
+              <Button variant="soft" size="sm" onClick={() => void api.downloadClearFinished().then(refreshList).catch((e) => toast.error(`清理失败：${e}`))}>
                 <Trash2 size={13} /> 清理已结束
               </Button>
             </>
@@ -579,6 +622,7 @@ function PlatformGrid({ platforms }: { platforms: PlatformCapability[] }) {
 // ---------------------------------------------------------------- 任务行
 
 function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise<void> }) {
+  const ingestState = useApp((s) => s.ingestStatus[task.id]);
   const tone = STATE_TONE[task.state];
   const busy = ["preprocess", "downloading", "postprocess", "retrying"].includes(task.state);
   const indeterminate = task.state === "downloading" && task.total === 0;
@@ -633,7 +677,7 @@ function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise
             <button
               className="icon-btn h-7 w-7"
               title="暂停"
-              onClick={() => void api.downloadPause(task.id).then(onChanged)}
+              onClick={() => void api.downloadPause(task.id).then(onChanged).catch((e) => toast.error(`操作失败：${e}`))}
             >
               <Pause size={13} />
             </button>
@@ -642,7 +686,7 @@ function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise
             <button
               className="icon-btn h-7 w-7"
               title="继续"
-              onClick={() => void api.downloadResume(task.id).then(onChanged)}
+              onClick={() => void api.downloadResume(task.id).then(onChanged).catch((e) => toast.error(`操作失败：${e}`))}
             >
               <Play size={13} />
             </button>
@@ -651,7 +695,7 @@ function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise
             <button
               className="icon-btn h-7 w-7"
               title="重试"
-              onClick={() => void api.downloadRetry(task.id).then(onChanged)}
+              onClick={() => void api.downloadRetry(task.id).then(onChanged).catch((e) => toast.error(`操作失败：${e}`))}
             >
               <RotateCcw size={13} />
             </button>
@@ -660,7 +704,7 @@ function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise
             <button
               className="icon-btn h-7 w-7"
               title="取消"
-              onClick={() => void api.downloadCancel(task.id).then(onChanged)}
+              onClick={() => void api.downloadCancel(task.id).then(onChanged).catch((e) => toast.error(`操作失败：${e}`))}
             >
               <X size={13} />
             </button>
@@ -668,7 +712,7 @@ function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise
             <button
               className="icon-btn h-7 w-7"
               title="移除"
-              onClick={() => void api.downloadRemove(task.id).then(onChanged)}
+              onClick={() => void api.downloadRemove(task.id).then(onChanged).catch((e) => toast.error(`操作失败：${e}`))}
             >
               <Trash2 size={13} />
             </button>
@@ -725,7 +769,13 @@ function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise
               后端有 path 去重，重复提示比"有时出现有时不出现"体验更差。 */}
           <div className="mt-1 flex items-center gap-1.5 text-[10px] text-[#0F7A5F]">
             <ArrowRight size={11} className="shrink-0" />
-            <span>下载完毕，已添加到歌曲列表，可直接播放</span>
+            <span>
+              {ingestState === "failed"
+                ? "文件已下载到本地，自动写入歌曲列表失败（重试任务可重新入库）"
+                : ingestState === "ok"
+                  ? "已下载并添加到歌曲列表，可直接播放"
+                  : "已下载到本地，正在写入歌曲列表…"}
+            </span>
           </div>
         </>
       )}
@@ -740,8 +790,7 @@ function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise
           <p className="mt-1.5 flex items-start gap-1.5 text-[9.5px] leading-relaxed text-ink-3">
             <ShieldAlert size={11} className="mt-0.5 shrink-0 text-ink-3" />
             <span>
-              以上失败可能来自<b>第三方音源脚本</b>（其接口失效、限流或返回地址过期），与本软件内置音源无关。
-              可在「设置 → 音源脚本」中更换或停用该脚本后重试。
+              网络波动或接口限流都可能导致失败；若启用了<b>自定义音源脚本</b>，也可能是其上游接口失效或链接过期。可稍后重试，或在「设置 → 音源脚本」中检查当前音源。
             </span>
           </p>
         </>
@@ -789,16 +838,25 @@ function DownloadOptions({
         <Row label="音质不可用时">
           <Select<Quality>
             width={132}
-            value={settings.fallbackChain.at(-1) === "standard" ? "standard" : "high"}
+            value={
+              settings.fallbackChain.includes("low")
+                ? "low"
+                : settings.fallbackChain.includes("standard")
+                  ? "standard"
+                  : "high"
+            }
             options={[
               { value: "high", label: "降到 320k 再试" },
               { value: "standard", label: "可降到 128k" },
+              { value: "low", label: "可降到低音质" },
             ]}
             onChange={(v) => {
               const chain: Quality[] =
-                v === "standard"
-                  ? ["lossless", "high", "standard"]
-                  : ["lossless", "high"];
+                v === "low"
+                  ? ["master", "lossless", "high", "standard", "low"]
+                  : v === "standard"
+                    ? ["master", "lossless", "high", "standard"]
+                    : ["master", "lossless", "high"];
               void patch({ fallbackChain: chain });
             }}
           />

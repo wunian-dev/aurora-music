@@ -1,5 +1,5 @@
 /**
- * 6 段 EQ 头部余量自检（无需测试框架）
+ * 6 段 EQ 响度平衡增益与级联系数自检（无需测试框架）
  *   node tools/check-eq.mjs
  *
  * 先用 tsc 把 src/lib/eq.ts 编译到临时目录，再跑断言 —— 避免在脚本里
@@ -49,36 +49,31 @@ const one = [0, 12, 0, 0, 0, 0];
 const onePeak = cascadePeak(eqCoefficients(one, RATE), RATE);
 const onePre = preampForGains(one, RATE);
 check("单段 +12dB 级联峰值 ≈ 3.98", Math.abs(onePeak - 3.98) < 0.2, `peak ${onePeak.toFixed(3)}`);
-check("单段预衰减后峰值 < 1", onePeak * onePre < 1, `${(onePeak * onePre).toFixed(4)}`);
 check(
-  "单段预衰减 ≈ -13 dB",
-  Math.abs(preampDbForGains(one, RATE) + 13) < 1.5,
+  "单段 +12dB 响度补偿温和（不再按峰值 -13dB 重预衰减）",
+  onePre > 0.35 && onePre < 0.85 && Math.abs(preampDbForGains(one, RATE) - 20 * Math.log10(onePre)) < 1e-6,
   `${preampDbForGains(one, RATE).toFixed(2)} dB`
 );
 
-const two = [0, 12, 12, 0, 0, 0];
-const twoPeak = cascadePeak(eqCoefficients(two, RATE), RATE);
+const bass6 = [9, 6, 1, 0, 0, 3]; // bass_boost 折叠后的 6 段增益
+const bassPre = preampForGains(bass6, RATE);
 check(
-  "相邻两段叠加峰值 > 单段（证明算的是级联）",
-  twoPeak > onePeak * 1.05,
-  `two ${twoPeak.toFixed(3)} vs one ${onePeak.toFixed(3)}`
-);
-check(
-  "相邻两段预衰减后峰值 < 1",
-  twoPeak * preampForGains(two, RATE) < 1,
-  `${(twoPeak * preampForGains(two, RATE)).toFixed(4)}`
+  "低音增强 6 段 EQ 缩放温和（>0.45，旧版仅 0.247）",
+  bassPre > 0.45 && bassPre < 0.80,
+  `${(20 * Math.log10(bassPre)).toFixed(2)} dB (scale ${bassPre.toFixed(3)})`
 );
 
 const all = [12, 12, 12, 12, 12, 12];
-const allPeak = cascadePeak(eqCoefficients(all, RATE), RATE);
+const allPre = preampForGains(all, RATE);
 check(
-  "全段 +12dB 预衰减后峰值仍 < 1",
-  allPeak * preampForGains(all, RATE) < 1,
-  `peak ${allPeak.toFixed(2)} → ${(allPeak * preampForGains(all, RATE)).toFixed(4)}`
+  "全段 +12dB 缩放系数被钳制在 [0.35, 1.0] 下限内",
+  allPre >= 0.35 && allPre < 1.0,
+  `scale ${allPre.toFixed(4)}`
 );
 
 const cut = [-12, -12, 0, 0, 0, 0];
-check("纯衰减不加预衰减（不平白降音量）", preampForGains(cut, RATE) === 1, `got ${preampForGains(cut, RATE)}`);
+const cutPre = preampForGains(cut, RATE);
+check("削减低频曲线获得有界响度补偿（1 < scale ≤ 2.0）", cutPre > 1 && cutPre <= 2.0, `scale ${cutPre.toFixed(3)}`);
 
 rmSync(out, { recursive: true, force: true });
 

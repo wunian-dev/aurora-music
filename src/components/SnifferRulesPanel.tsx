@@ -234,12 +234,17 @@ export function SnifferRulesPanel() {
         </div>
       )}
 
-      {msg && (
-        <p className="flex items-start gap-1.5 text-[10.5px] text-ink-2">
-          <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-[#11A67F]" />
-          {msg}
-        </p>
-      )}
+      {msg && (() => {
+        const isErr = /失败|错误|异常|不可用|拒绝|无效|不通过/.test(msg);
+        return (
+          <p className={`flex items-start gap-1.5 text-[10.5px] ${isErr ? "text-[#B71F35]" : "text-ink-2"}`}>
+            {isErr
+              ? <AlertTriangle size={12} className="mt-0.5 shrink-0 text-[#D43B48]" />
+              : <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-[#11A67F]" />}
+            {msg}
+          </p>
+        );
+      })()}
 
       {/* ---------- 底部区（mt-auto 触底；展开时内容在按钮上方） ---------- */}
       <div className="mt-auto space-y-2 pt-1">

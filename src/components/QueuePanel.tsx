@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, ChevronsUpDown, Disc3, Download, GripVertical, ListMusic, MoreHorizontal, Pause, PenLine, Play, Plus, Search, Trash2, FolderSearch, FileMusic, Sparkles, X, FileX2, Cloud } from "lucide-react";
+import { ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, ChevronsUpDown, Disc3, Download, GripVertical, ListMusic, MoreHorizontal, PenLine, Play, Plus, Search, Trash2, FolderSearch, FileMusic, Sparkles, X, FileX2, Cloud } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { createPortal } from "react-dom";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -27,6 +27,7 @@ interface SortState {
   /** true = 升序（A→Z / 短→长），false = 降序 */
   asc: boolean;
 }
+const DEFAULT_SORT: SortState = { key: null, asc: true };
 
 export function QueuePanel({
   onOpenDownload,
@@ -62,31 +63,19 @@ export function QueuePanel({
   const attachLyric = useApp((s) => s.attachLyric);
   const addToPlaylist = useApp((s) => s.addToPlaylist);
   const busy = useApp((s) => s.busy);
-  const settings = useSettings();
 
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   // 排序状态：null = 保持导入顺序。持久化到设置，下次打开还是上次的排法。
   // 直接订阅 settings 的 values（而不是 useState 惰性初始化）——
   // 组件可能先于快照 hydrate 挂载，那样会把默认值固化下来。
-  const storedSort = settings.get<SortState>("listSort", { key: null, asc: true });
-  const [sort, setSort] = useState<SortState>(storedSort);
+  const sort = useSettings((st): SortState => {
+    const v = st.values.listSort as SortState | undefined;
+    return v && typeof v.asc === "boolean" ? v : DEFAULT_SORT;
+  });
   const setSortAndPersist = (next: SortState) => {
-    setSort(next);
-    settings.set("listSort", next);
+    useSettings.getState().set("listSort", next);
   };
-  // hydrate 之后把落盘的排序补上。用一个"是否已对齐过"的 ref，
-  // 避免用户手动改排序后又被这里覆盖回去。
-  const sortSynced = useRef(false);
-  useEffect(() => {
-    if (sortSynced.current) return;
-    const s = settings.get<SortState>("listSort", { key: null, asc: true });
-    if (s.key !== null) {
-      sortSynced.current = true;
-      setSort(s);
-    }
-  }, [settings]);
-  /** 点表头三态循环：升序 → 降序 → 回到导入顺序。 */
   const toggleSort = (key: SortKey) => {
     const prev = sort;
     let next: SortState;
@@ -97,21 +86,10 @@ export function QueuePanel({
   };
   // 列表正序 / 倒序（独立持久化，与表头排序互不干扰；仅默认顺序生效）。
   // 倒序只反转显示：序号与拖拽落盘都仍以真实正序 songs 为准。
-  const [listDesc, setListDesc] = useState(false);
-  const descSynced = useRef(false);
-  useEffect(() => {
-    if (descSynced.current) return;
-    const d = settings.get<boolean>("listDesc", false);
-    if (d) {
-      descSynced.current = true;
-      setListDesc(d);
-    }
-  }, [settings]);
+  const listDesc = useSettings((st) => Boolean(st.values.listDesc));
   const toggleDesc = () => {
     const next = !listDesc;
-    setListDesc(next);
-    settings.set("listDesc", next);
-    // 切到倒序时新歌在最顶上，滚回顶部才看得到
+    useSettings.getState().set("listDesc", next);
     if (listRef.current) listRef.current.scrollTop = 0;
   };
 
@@ -306,12 +284,16 @@ export function QueuePanel({
 
   const submitName = async () => {
     const name = newName.trim();
-    if (renaming) {
-      if (name) await renamePlaylist(renaming.id, name);
-    } else {
-      await createPlaylist(name || "新歌单");
+    try {
+      if (renaming) {
+        if (name) await renamePlaylist(renaming.id, name);
+      } else {
+        await createPlaylist(name || "新歌单");
+      }
+      closeNameDialog();
+    } catch (e) {
+      toast.error(`保存歌单名称失败：${e instanceof Error ? e.message : String(e)}`);
     }
-    closeNameDialog();
   };
 
   const filtered = useMemo(() => {
@@ -350,6 +332,11 @@ export function QueuePanel({
 
   const totalMs = useMemo(() => songs.reduce((acc, s) => acc + (s.duration || 0), 0), [songs]);
 
+  const songIndexMap = useMemo(() => new Map(songs.map((s, i) => [s.id, i])), [songs]);
+  const dragOverRef = useRef(dragOver);
+  dragOverRef.current = dragOver;
+  const dragMovedRef = useRef(false);
+
   // ---- 拖拽落盘 ----
   //
   // 🔴 始终以**完整正序**（songs = 真实队列顺序）落盘，正序/倒序共用同一套逻辑：
@@ -386,8 +373,12 @@ export function QueuePanel({
   //
   // 自动滚动：指针进入列表上/下边界的热区后，rAF 循环按距离加速滚动。
   // 否则 hitRow 只能命中视野内的行 → 只能同屏内调整排序，拖不到列表外。
+  const dropAtRef = useRef(dropAt);
+  dropAtRef.current = dropAt;
+
   useEffect(() => {
     if (!dragFrom) return;
+    dragMovedRef.current = false;
     const EDGE = 44; // 热区高度（px）：进入距边界 44px 内开始滚动
     const MAX_SPEED = 18; // 每帧最大滚动量（px @60fps ≈ 1080px/s）
     let rafId = 0;
@@ -428,6 +419,7 @@ export function QueuePanel({
 
     const onMove = (e: PointerEvent) => {
       pointerYRef.current = e.clientY;
+      dragMovedRef.current = true;
       const hit = hitRowClamped(e.clientY);
       setDragOver((prev) => {
         if (!hit) return null; // 移出所有行 → 清掉插入线
@@ -440,7 +432,8 @@ export function QueuePanel({
     };
     const onUp = () => {
       finish();
-      if (dragOver) dropAt(dragOver.id, dragOver.pos);
+      const over = dragOverRef.current;
+      if (over) dropAtRef.current(over.id, over.pos);
       else {
         setDragFrom(null);
         setDragOver(null);
@@ -467,7 +460,7 @@ export function QueuePanel({
     // dropAt 依赖 songs/listDesc/sort/currentId/reorderSongs，每次渲染重建没关系 ——
     // 拖拽期间列表不会变，用到的都是当次渲染的闭包值。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dragFrom, dragOver, filtered, currentId, reorderSongs, songs, listDesc, sort]);
+  }, [dragFrom]);
 
   const doImportFiles = async () => {
     const picked = await openDialog({
@@ -846,6 +839,11 @@ export function QueuePanel({
           </div>
         ) : (
           <div className="flex flex-col gap-0.5 pb-2">
+            {filtered.length > MAX_ROWS && (
+              <div className="mb-1 rounded-[8px] bg-white/45 px-2.5 py-1.5 text-[10.5px] text-ink-3">
+                仅显示前 {MAX_ROWS} 首（当前筛选共 {filtered.length} 首）；拖拽排序请清空搜索/排序筛选后操作，或用上方搜索缩小范围。
+              </div>
+            )}
             {filtered.slice(0, MAX_ROWS).map((song) => {
               const isCurrent = currentSong?.id === song.id;
               // 插入指示线：拖到这一行时，看落点在它上方还是下方
@@ -857,15 +855,16 @@ export function QueuePanel({
                   // 序号 = 真实正序位置（songs 下标 + 1）：
                   // 倒序显示时从上到下是 N…1，序号与正序严格一一对应，
                   // 拖动落盘后直接对照序号即可确认顺序。
-                  num={songs.findIndex((s) => s.id === song.id) + 1}
+                  num={(songIndexMap.get(song.id) ?? 0) + 1}
                   active={isCurrent}
                   playing={isCurrent && playing}
                   onPlay={() => {
                     if (isCurrent) toggle();
-                    else void playIndex(songs.findIndex((s) => s.id === song.id));
+                    else void playIndex(songIndexMap.get(song.id) ?? 0);
                   }}
                   onContext={(e) => rowMenu(e, song)}
                   // ---- 拖拽（pointer 实现，见 dragFrom 的注释） ----
+                  wasDragged={() => dragMovedRef.current}
                   canDrag={canDrag}
                   dragging={dragFrom === song.id}
                   dropIndicator={overPos}
@@ -971,6 +970,7 @@ function SongRow({
   active,
   playing,
   onPlay,
+  wasDragged,
   onContext,
   canDrag,
   dragging,
@@ -983,6 +983,7 @@ function SongRow({
   active: boolean;
   playing: boolean;
   onPlay(): void;
+  wasDragged?(): boolean;
   onContext(e: React.MouseEvent): void;
   /** 只有「默认顺序」时才能拖（搜索/表头排序时禁） */
   canDrag: boolean;
@@ -1062,7 +1063,11 @@ function SongRow({
 
   return (
     <div
-      onDoubleClick={onPlay}
+      onClick={(e) => {
+        if (e.detail !== 1) return;
+        if (wasDragged?.()) return;
+        onPlay();
+      }}
       onContextMenu={onContext}
       onMouseEnter={showDetail}
       onMouseMove={showDetail}
@@ -1088,7 +1093,10 @@ function SongRow({
           跟歌本身无关，一排彩色方块比没有更难认。 */}
       <button
         className="group/cover relative flex h-7 w-7 shrink-0 items-center justify-center"
-        onClick={onPlay}
+        onClick={(e) => {
+          e.stopPropagation();
+          onPlay();
+        }}
         title={song.title}
       >
         {hasCover ? (
@@ -1113,7 +1121,7 @@ function SongRow({
                     ))}
                   </span>
                 ) : (
-                  <Pause size={13} className="text-white" strokeWidth={2.4} fill="currentColor" />
+                  <Play size={13} className="text-white" strokeWidth={2.4} fill="currentColor" />
                 )}
               </span>
             )}
@@ -1131,7 +1139,7 @@ function SongRow({
                 />
               ))
             ) : (
-              <Pause size={13} className="text-accent-deep" strokeWidth={2.4} fill="currentColor" />
+              <Play size={13} className="text-accent-deep" strokeWidth={2.4} fill="currentColor" />
             )}
           </span>
         ) : (

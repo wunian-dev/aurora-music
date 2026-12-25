@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
+import { useEscLayer } from "@/lib/escStack";
 
 /**
  * 锚点弹出面板 —— "液体感"从触发按钮里长出来 / 缩回去。
@@ -144,12 +145,14 @@ export function AnchorPopover({
   }, [mounted]);
 
   useLayoutEffect(() => {
-    if (!mounted) return;
+    if (!mounted || !open) return;
     // 两帧各测一次：第一帧拿到自然高度，应用 max-height 后第二帧修正位置
     let inner = 0;
     const outer = requestAnimationFrame(() => {
+      if (!openRef.current) return;
       place();
       inner = requestAnimationFrame(() => {
+        if (!openRef.current) return;
         place();
         setPhase("in");
       });
@@ -158,7 +161,14 @@ export function AnchorPopover({
       cancelAnimationFrame(outer);
       if (inner) cancelAnimationFrame(inner);
     };
-  }, [mounted, place]);
+  }, [mounted, open, place]);
+
+  // anchor 后变为非 null（或换了一个触发按钮）时立即重定位，并清空位置缓存
+  useEffect(() => {
+    if (!mounted || !open) return;
+    lastKey.current = "";
+    place();
+  }, [anchor, mounted, open, place]);
 
   // 视口变化时重算（面板尺寸变了 origin 也要重算）
   useEffect(() => {
@@ -168,7 +178,9 @@ export function AnchorPopover({
     return () => window.removeEventListener("resize", onResize);
   }, [mounted, place]);
 
-  // 点外部 / Esc 关闭；点触发按钮本身交回给按钮自己的 toggle，否则会「关掉又开」
+  useEscLayer(open, onClose);
+
+  // 点外部关闭；点触发按钮本身交回给按钮自己的 toggle，否则会「关掉又开」
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
@@ -179,14 +191,9 @@ export function AnchorPopover({
       if (t instanceof HTMLElement && t.closest("[data-popover-anchor]")) return;
       onClose();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
     document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
     };
   }, [open, onClose]);
 

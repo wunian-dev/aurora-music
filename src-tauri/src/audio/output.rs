@@ -8,7 +8,6 @@
 //! 里的线程。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -20,13 +19,8 @@ pub struct OutputHandle {
     pub sample_rate: u32,
     pub channels: u16,
     pub sample_format: cpal::SampleFormat,
-    /// 回调累计真正送出去的帧数。用来诊断「流开着但没数据流动」。
-    pub frames_served: Arc<AtomicU64>,
     /// cpal 报告的错误回调次数
     pub error_count: Arc<AtomicU64>,
-    /// 输出回调欠载（ring 取空补静音）次数。Win11 共享模式下系统调度抖动
-    /// 会让小缓冲偶发欠载；cpal 不报错，必须自己留痕。
-    pub underrun_count: Arc<AtomicU64>,
     /// cpal::Stream 不是 Send，只能在创建它的线程上用。
     /// 因此整个 Engine 的所有权和调用都在同一个线程（Tauri 命令线程池里
     /// 由 Mutex 串行化），不跨线程移动。
@@ -50,21 +44,6 @@ impl Drop for OutputHandle {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// 枚举所有输出设备名
-pub fn list_output_devices() -> Vec<String> {
-    let host = cpal::default_host();
-    host.output_devices()
-        .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
-        .unwrap_or_default()
-}
-
-/// 默认输出设备名
-pub fn default_output_name() -> Option<String> {
-    cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.name().ok())
 }
 
 /// 为一首歌决定这次该用什么采样率。
@@ -163,13 +142,14 @@ pub fn spawn_output(
     let mut cfg = default_cfg.config();
     if rate != device_rate {
         if let Ok(ranges) = device.supported_output_configs() {
-            for r in ranges.filter(|r| {
+            // 等价于 filter(...).next()：只取首个满足声道与采样率范围的配置
+            let first_match = ranges.into_iter().find(|r| {
                 r.channels() == device_channels
                     && r.min_sample_rate().0 <= rate
                     && r.max_sample_rate().0 >= rate
-            }) {
+            });
+            if let Some(r) = first_match {
                 cfg = r.with_sample_rate(cpal::SampleRate(rate)).config();
-                break;
             }
         }
     }
@@ -178,11 +158,11 @@ pub fn spawn_output(
     //    共享模式显式给 1920 帧（≈40ms @48k）提升抗抖动余量；建流失败则回退默认。
     cfg.buffer_size = cpal::BufferSize::Fixed(1920);
 
-    let channels = cfg.channels as usize;
+    let _channels = cfg.channels as usize;
     let frames_served = Arc::new(AtomicU64::new(0));
     let error_count = Arc::new(AtomicU64::new(0));
     let underrun_count = Arc::new(AtomicU64::new(0));
-    let sample_rate = cfg.sample_rate.0;
+    let _sample_rate = cfg.sample_rate.0;
     let alive = Arc::new(AtomicBool::new(true));
 
     let cb_channels = cfg.channels as usize;
@@ -325,6 +305,7 @@ pub fn spawn_output(
         let errors_log = error_count.clone();
         let underruns_log = underrun_count.clone();
         let flags_log = flags.clone();
+        let alive_log = alive.clone();
         std::thread::Builder::new()
             .name("aurora-out-monitor".into())
             .spawn(move || {
@@ -332,6 +313,12 @@ pub fn spawn_output(
                 let mut quiet = 0;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
+                    // 每条输出流有独立的 alive Arc，且只会被写成 false（stop/Drop/设备错误），
+                    // 永不回写 true。流关闭后 1 秒内退出本监控线程，不再拿旧流的冻结帧计数
+                    // 每秒刷「输出欠载」假告警、争用全局日志锁。
+                    if !alive_log.load(Ordering::Acquire) {
+                        break;
+                    }
                     let now = served_log.load(Ordering::Relaxed);
                     let errs = errors_log.load(Ordering::Relaxed);
                     let unders = underruns_log.load(Ordering::Relaxed);
@@ -369,9 +356,7 @@ pub fn spawn_output(
         channels: cfg.channels,
         sample_format,
         stream: Some(stream),
-        frames_served,
         error_count,
-        underrun_count,
         alive,
         _marker: std::marker::PhantomData,
     })
@@ -613,5 +598,3 @@ mod tests {
     }
 }
 
-/// 保持 `Receiver` 类型可见（供上层显式持有，避免误把 sender 提前 drop）
-pub type ShutdownReceiver = Receiver<()>;

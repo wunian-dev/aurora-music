@@ -349,21 +349,6 @@ export interface TrackMeta {
   cover: CoverArt | null;
 }
 
-export interface LyricBroadcast {
-  active: boolean;
-  playing: boolean;
-  lines: { timeMs: number; text: string }[];
-  index: number;
-  position: number;
-  title: string;
-  artist: string;
-  accent: string;
-  scheme: "aurora" | "gold" | "ice";
-  fontSize: number;
-  opacity: number;
-  align: "center" | "left";
-}
-
 export const LIBRARY_ID = "__library__";
 /** 虚拟「在线音乐」歌单：按 song.online 实时过滤，不落盘为真实歌单 */
 export const ONLINE_ID = "__online__";
@@ -526,6 +511,8 @@ export interface HealthDimension {
   label: string;
   count: number;
   items: HealthIssue[];
+  /** 全部问题条目 id（概览也返回，供红点按差集判断新增；旧替身可缺省） */
+  ids?: string[];
 }
 
 export interface HealthOverview {
@@ -553,6 +540,8 @@ export interface RenameOutcome {
   renamed: number;
   skipped: number;
   failed: [string, string][];
+  /** 实际在磁盘上改名成功的条目：[原路径, 新路径] */
+  moved?: [string, string][];
 }
 
 /** 改名返回：结果 + 改名后的完整快照（前端靠它刷新列表） */
@@ -654,6 +643,26 @@ export type UpdateCheck =
       portableUrl?: string;
       /** 安装版 SHA-256（GitHub asset digest，hex 小写） */
       setupSha256?: string;
+      /** 便携版 SHA-256（GitHub asset digest，hex 小写） */
+      portableSha256?: string;
     }
-  | { check: "up-to-date"; current: string }
+  | {
+      check: "up-to-date";
+      current: string;
+      /** 本次未发网络（20 秒防连点 / 节流跳过），message 为提示文案 */
+      throttled?: boolean;
+      message?: string;
+    }
   | { check: "failed"; message: string };
+
+/** 「关于」页与更新缓存共用的纯本地快照（后端 `get_update_notes_cache` 返回，绝不联网） */
+export interface UpdateCacheSnapshot {
+  currentVersion: string;
+  currentNotes: string;
+  currentPublished: string;
+  currentUrl: string;
+  /** 本地缓存中的待升级版本（已含完整说明 notesFull），无则为 null */
+  pendingUpdate: UpdateCheck | null;
+  lastCheckAt: number;
+  isChecking: boolean;
+}

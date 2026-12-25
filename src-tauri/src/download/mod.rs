@@ -32,6 +32,7 @@ pub mod search;
 pub mod tagging;
 pub mod tasks;
 pub mod types;
+pub mod updatecache;
 pub mod updatecheck;
 
 pub use manager::DownloadManager;
@@ -96,15 +97,6 @@ pub struct TrackHint {
     pub album: Option<String>,
     pub duration_secs: Option<u64>,
     pub cover_url: Option<String>,
-}
-
-pub fn resolve_track_with(
-    source_id: &str,
-    track_id: &str,
-    preferred: Quality,
-    creds: &[crate::download::credential::PlatformCredential],
-) -> Result<RemoteSong, String> {
-    resolve_track_with_hint(source_id, track_id, preferred, creds, &TrackHint::default())
 }
 
 /// 带提示的版本：`hint` 里的名字优先（结果来自搜索，准确且不用再请求一次详情）。

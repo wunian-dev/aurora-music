@@ -40,7 +40,7 @@ import {
   type SourceStatus,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { toast } from "@/store/toast";
+import { useEscLayer } from "@/lib/escStack";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
 import { Command, CommandItem } from "./ui/Command";
@@ -115,6 +115,7 @@ export function SearchPanel({ preferred, active = true, onDownload, onListen }: 
   const chartListRef = useRef<HTMLDivElement>(null);
   /** 本次搜索是否由榜单触发：决定下载后是否留在结果页。 */
   const fromChartRef = useRef(false);
+  const runSeq = useRef(0);
 
   const loadCharts = useCallback(async (force: boolean) => {
     setChartsBusy(true);
@@ -140,19 +141,19 @@ export function SearchPanel({ preferred, active = true, onDownload, onListen }: 
     const onDown = (e: MouseEvent) => {
       if (!wrapRef.current?.contains(e.target as Node)) setHistoryOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setHistoryOpen(false);
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
     };
   }, [historyOpen]);
+
+  useEscLayer(historyOpen, () => setHistoryOpen(false));
 
   const run = useCallback(
     async (q: string, fromChart = false) => {
       const text = q.trim();
       if (!text) return;
+      const seq = ++runSeq.current;
       fromChartRef.current = fromChart;
       // 榜单 DOM 即将卸载；先记下滚动位置，返回时才能「原样」恢复。
       // 卸载瞬间浏览器会把 scrollTop 清成 0，所以锁定写入，别让 0 覆盖记录。
@@ -172,12 +173,14 @@ export function SearchPanel({ preferred, active = true, onDownload, onListen }: 
       });
       try {
         const r = await api.musicSearch(text, preferred);
+        if (seq !== runSeq.current) return;
         setResp(r);
         setPhase("done");
         // 默认高亮第一条有音频的
         const i = r.results.findIndex((x) => x.effectiveQuality !== null);
         setSelected(i);
       } catch (e) {
+        if (seq !== runSeq.current) return;
         // 聚合层理论上不抛错（单源失败走 sources），走到这里说明是 IPC 层问题
         setError(String(e));
         setPhase("done");
@@ -232,6 +235,7 @@ export function SearchPanel({ preferred, active = true, onDownload, onListen }: 
    * 这样用户可以从同一位置继续点下一首，反复对照添加在线或下载。
    */
   const backToCharts = useCallback(() => {
+    runSeq.current++;
     setQuery("");
     setPhase("idle");
     setResp(null);
@@ -267,17 +271,32 @@ export function SearchPanel({ preferred, active = true, onDownload, onListen }: 
         <Search size={14} className="shrink-0 text-ink-3" />
         <input
           ref={inputRef}
+          data-command-input
           value={query}
           onChange={(e) => {
-            setQuery(e.target.value);
+            const v = e.target.value;
+            setQuery(v);
             setHistoryOpen(true);
+            // 清空输入框时回到榜单态，避免残留旧结果/空白分支
+            if (!v.trim() && phase !== "idle") {
+              runSeq.current++;
+              setPhase("idle");
+              setResp(null);
+              setError("");
+              setSelected(-1);
+            }
           }}
           onFocus={() => setHistoryOpen(true)}
           // 不用 onBlur 关下拉：点历史项时 blur 会先触发，
           // 下拉消失导致点击落空。改成点外部关闭（见 wrapRef 的监听）。
           onKeyDown={(e) => {
-            if (e.key === "Enter" && selected < 0) void run(query);
-            if (e.key === "Escape") setHistoryOpen(false);
+            if (e.key === "Enter") {
+              // 输入框回车永远搜索当前关键词，绝不触发旧结果高亮行下载
+              e.preventDefault();
+              e.stopPropagation();
+              setHistoryOpen(false);
+              void run(query);
+            }
           }}
           placeholder="搜索歌名、歌手，例如「晴天」或「周杰伦」"
           className="w-full bg-transparent text-[12.5px] font-medium text-ink outline-none placeholder:text-ink-3"
@@ -387,7 +406,7 @@ export function SearchPanel({ preferred, active = true, onDownload, onListen }: 
         <AnimatePresence mode="wait" initial={false}>
           {/* 还没搜过：展示各平台热歌榜。只做「发现 → 填入搜索框」，
               不接下载队列，也不碰在线播放列表。 */}
-          {phase === "idle" && !query.trim() && (
+          {phase === "idle" && !resp && (
             <motion.div
               key="idle"
               initial={{ opacity: 0 }}
@@ -796,6 +815,7 @@ function ResultRow({
       {/* 在线收听：预检能播才入列表（缓存到本地），失败不入列 */}
       <button
         type="button"
+        data-row-action
         title="在线收听（先验证能播，再加入歌曲列表）"
         disabled={noAudio || listenBusy || listening}
         onMouseDown={(e) => {

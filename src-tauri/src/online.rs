@@ -140,8 +140,8 @@ pub fn add_result_json(kind: &str, song: &Song, message: &str) -> serde_json::Va
 /// - `already`：这首歌已在在线歌里且缓存完好（直接返回它）
 /// - `exists_local`：已有本地下载版（返回本地歌，不新建）
 /// - `failed`：取链/预检/下载失败（不入列），message 说明原因
+#[allow(clippy::too_many_arguments)] // Tauri IPC 参数列表对应前端字段
 pub fn online_add_via_dir(
-    data_dir: &Path,
     source_id: &str,
     track_id: &str,
     title: &str,
@@ -151,10 +151,10 @@ pub fn online_add_via_dir(
     duration_secs: u64,
     state: &AppState,
 ) -> serde_json::Value {
-    let _ = data_dir;
     online_add_impl(state, source_id, track_id, title, artist, album, cover_url, duration_secs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn online_add_impl(
     state: &AppState,
     source_id: &str,
@@ -176,7 +176,7 @@ fn online_add_impl(
             .cloned()
     }) {
         if !hit.filepath.is_empty() && Path::new(&hit.filepath).is_file() {
-            return add_result_json("already", &hit, "已存在，正在播放缓存歌曲");
+            return add_result_json("already", &hit, "已在歌曲列表中");
         }
         // 缓存文件丢了：删掉旧记录，走下面重建
         state.write(|d| d.songs.retain(|s| s.id != hit.id));
@@ -198,29 +198,32 @@ fn online_add_impl(
             })
             .cloned()
     }) {
-        return add_result_json("exists_local", &local, "已有本地下载版，已直接播放");
+        return add_result_json("exists_local", &local, "已有本地下载版");
     }
 
     // 3) 取链（自定义音源优先，内置兜底；320k 优先）
-    if crate::sources::active_id().is_none() {
-        return add_result_json(
-            "failed",
-            &Song::default(),
-            "未启用自定义音源，无法在线收听（设置 → 音源脚本）",
-        );
+    //    未启用自定义音源、或自定义音源未声明该平台/取链失败时，都尝试内置 adapter 兜底。
+    let mut streams_opt: Option<Vec<crate::download::types::AudioStream>> = None;
+    let mut custom_err: Option<String> = None;
+    match crate::sources::try_resolve(source_id, track_id, title, artist, album, Quality::High) {
+        Some(Ok(v)) if !v.is_empty() => streams_opt = Some(v),
+        Some(Err(e)) => custom_err = Some(e),
+        _ => {}
     }
-    let streams = match crate::sources::try_resolve(source_id, track_id, title, artist, album, Quality::High) {
-        Some(Ok(v)) if !v.is_empty() => v,
-        Some(Err(e)) => {
-            // 降级内置 adapter 取链
-            match builtin_resolve(source_id, track_id, title, artist, album) {
-                Some(v) => v,
-                None => {
-                    return add_result_json("failed", &Song::default(), &format!("该音源暂时不可用：{e}"))
-                }
-            }
+    if streams_opt.is_none() {
+        if let Some(v) = builtin_resolve(source_id, track_id, title, artist, album) {
+            streams_opt = Some(v);
         }
-        _ => return add_result_json("failed", &Song::default(), "当前音源未声明该平台，无法在线收听"),
+    }
+    let Some(streams) = streams_opt else {
+        let msg = if let Some(e) = custom_err {
+            format!("自定义音源与内置取链均未取得播放地址：{e}")
+        } else if crate::sources::active_id().is_none() {
+            "内置通道未取得可用播放地址（可在设置中启用自定义音源提高成功率）".to_string()
+        } else {
+            "当前音源未返回该平台可用链接，内置兜底也未成功".to_string()
+        };
+        return add_result_json("failed", &Song::default(), &msg);
     };
 
     // 4) 按「320k 优先」挑选能听的候选：预检第一个可用
@@ -361,7 +364,28 @@ fn builtin_resolve(
     }
 }
 
-/// LRU 淘汰：缓存总量 > 1GB 时，按 cached_at 最旧删除（同时删除库里的在线歌记录）
+/// 判断某个缓存文件是否受「正在播放」保护（纯函数，便于单测）：
+/// 只有当它就是引擎当前装载路径、且引擎正在出声时才保护。
+fn cache_file_protected(path: &str, loaded: Option<&str>, playing: bool) -> bool {
+    playing
+        && loaded
+            .map(|lp| !lp.is_empty() && lp.eq_ignore_ascii_case(path))
+            .unwrap_or(false)
+}
+
+fn is_active_play_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    cache_file_protected(
+        path,
+        crate::native_playback::loaded_path().as_deref(),
+        crate::native_playback::is_playing(),
+    )
+}
+
+/// LRU 淘汰：缓存总量 > 1GB 时，按 cached_at 最旧删除（同时删除库里的在线歌记录）。
+/// 正在播放的缓存文件绝不淘汰，否则播放到一半文件消失。
 pub fn enforce_cache_limit(state: &AppState) {
     let dir = stream_dir(&state.dir);
     let Ok(rd) = std::fs::read_dir(&dir) else { return };
@@ -388,6 +412,9 @@ pub fn enforce_cache_limit(state: &AppState) {
         if total <= CACHE_LIMIT_BYTES {
             break;
         }
+        if is_active_play_path(&p.to_string_lossy()) {
+            continue;
+        }
         if std::fs::remove_file(&p).is_ok() {
             total = total.saturating_sub(len);
             removed_paths.push(p.to_string_lossy().to_string());
@@ -405,23 +432,41 @@ pub fn enforce_cache_limit(state: &AppState) {
     }
 }
 
-/// 清理所有在线缓存（设置里「清理在线缓存」按钮）
+/// 清理所有在线缓存（设置里「清理在线缓存」按钮）。
+/// - 正在播放的缓存文件跳过不删，对应歌曲记录也保留（不中断当前听歌）；
+/// - 只有文件确实已删除（或本就不存在）时才移除对应库记录，避免「库里没了、文件还在」。
 pub fn clear_cache(state: &AppState) -> serde_json::Value {
     let dir = stream_dir(&state.dir);
+    let norm_key = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
     let mut removed = 0usize;
+    let mut cleared_keys: Vec<String> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+            if !p.is_file() {
+                continue;
+            }
+            if is_active_play_path(&p.to_string_lossy()) {
+                continue;
+            }
+            if std::fs::remove_file(&p).is_ok() || !p.exists() {
                 removed += 1;
+                cleared_keys.push(norm_key(&p.to_string_lossy()));
             }
         }
     }
     let before = state.read(|d| d.songs.len());
-    state.write(|d| d.songs.retain(|s| s.online.is_none()));
+    state.write(|d| {
+        d.songs.retain(|s| {
+            !(s.online.is_some() && cleared_keys.iter().any(|k| k == &norm_key(&s.filepath)))
+        });
+    });
     state.save_library();
     let after = state.read(|d| d.songs.len());
-    crate::logger::log(&format!("[在线收听] 已清理缓存 {removed} 个文件，移除在线歌 {} 首", before - after));
+    crate::logger::log(&format!(
+        "[在线收听] 已清理缓存 {removed} 个文件，移除在线歌 {} 首（在播/删除失败记录已保留）",
+        before - after
+    ));
     json!({ "removed": removed, "removedSongs": before - after })
 }
 
@@ -607,6 +652,20 @@ fn map_playlist_ids(song_ids: &mut Vec<String>, old_ids: &[String], new_id: &str
         }
     }
     *song_ids = next;
+}
+
+#[cfg(test)]
+mod cache_protect_tests {
+    use super::cache_file_protected;
+
+    #[test]
+    fn protects_only_loaded_playing_file() {
+        assert!(cache_file_protected("C:/stream/a.mp3", Some("c:/stream/A.mp3"), true));
+        assert!(!cache_file_protected("C:/stream/a.mp3", Some("C:/stream/a.mp3"), false));
+        assert!(!cache_file_protected("C:/stream/a.mp3", Some("C:/stream/b.mp3"), true));
+        assert!(!cache_file_protected("C:/stream/a.mp3", None, true));
+        assert!(!cache_file_protected("", Some(""), true));
+    }
 }
 
 #[cfg(test)]

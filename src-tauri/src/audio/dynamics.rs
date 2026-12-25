@@ -164,13 +164,20 @@ struct Snapshot {
 
 /// 一阶高通（次声滤波）。20Hz 以下没有音乐内容，只有唱盘隆隆声和
 /// 直流偏移；低频提升之后这些会被放大到让整条链过载。
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct OnePoleHigh {
-    prev_in: [f32; 2],
-    prev_out: [f32; 2],
+    prev_in: Vec<f32>,
+    prev_out: Vec<f32>,
 }
 
 impl OnePoleHigh {
+    fn ensure_channels(&mut self, channels: usize) {
+        if self.prev_in.len() < channels {
+            self.prev_in.resize(channels, 0.0);
+            self.prev_out.resize(channels, 0.0);
+        }
+    }
+
     /// `r` 越接近 1，截止频率越低
     #[inline]
     fn process(&mut self, ch: usize, x: f32, r: f32) -> f32 {
@@ -181,8 +188,8 @@ impl OnePoleHigh {
     }
 
     fn reset(&mut self) {
-        self.prev_in = [0.0; 2];
-        self.prev_out = [0.0; 2];
+        self.prev_in.fill(0.0);
+        self.prev_out.fill(0.0);
     }
 }
 
@@ -292,6 +299,9 @@ impl Exciter {
 ///
 /// 用软拐点（soft knee）+ 立体声联动（两声道用同一个增益），
 /// 否则大音量时声像会向响的那边偏。
+/// 附带**自动补偿增益（auto makeup）**：旧实现只往下压不补电平（amount=0.55 时阈值 -12.6dB、
+/// 压缩比 3.1:1，叠加 EQ 预衰减让整体响度掉近 10dB）。按 `amount × 6.5 dB` 补偿后，
+/// 压缩主要收敛动态峰值、不再把整首歌平均音量拉低。
 #[derive(Clone, Copy)]
 struct Compressor {
     /// 包络跟随器（线性幅度）
@@ -312,7 +322,7 @@ impl Compressor {
         }
         // 阈值：amount 越大压得越低（-6dB → -18dB）
         let threshold_db = -6.0 - amount * 12.0;
-        let threshold = 10f32.powf(threshold_db / 20.0);
+        let makeup = 10f32.powf((amount * 6.5) / 20.0);
         // 比率：2:1 → 4:1
         let ratio = 2.0 + amount * 2.0;
         // 拐点宽度**必须用 dB**（上面的 over 就是 dB）。
@@ -347,11 +357,10 @@ impl Compressor {
                 let t = over + knee_db;
                 slope * t * t / (4.0 * knee_db)
             };
-            let gain = 10f32.powf(gain_db / 20.0);
+            let gain = 10f32.powf(gain_db / 20.0) * makeup;
             for ch in 0..channels {
                 buf[base + ch] *= gain;
             }
-            let _ = threshold;
         }
     }
 
@@ -645,10 +654,11 @@ impl DynamicsProcessor {
 
         if snap.subsonic {
             let r = self.subsonic_r;
+            self.high.ensure_channels(channels);
             let frames = buf.len() / channels;
             for f in 0..frames {
                 let base = f * channels;
-                for ch in 0..channels.min(2) {
+                for ch in 0..channels {
                     let x = buf[base + ch];
                     buf[base + ch] = self.high.process(ch, x, r);
                 }
@@ -724,6 +734,24 @@ mod tests {
         let peak = late.iter().fold(0.0f32, |a, b| a.max(b.abs()));
         assert!(peak < 0.9, "没压下来: {peak}");
         assert!(peak > 0.2, "压太狠了: {peak}");
+    }
+
+    #[test]
+    fn compressor_makeup_keeps_sine_loudness_close_to_input() {
+        let mut c = Compressor::default();
+        let n = 48_000;
+        let mut buf: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let s = (2.0 * PI * 1000.0 * i as f32 / 48_000.0).sin() * 0.45;
+                [s, s]
+            })
+            .collect();
+        let raw_rms = (buf.iter().map(|x| x * x).sum::<f32>() / buf.len() as f32).sqrt();
+        c.process(&mut buf, 2, 0.55, 48_000.0);
+        let late = &buf[48_000..];
+        let out_rms = (late.iter().map(|x| x * x).sum::<f32>() / late.len() as f32).sqrt();
+        let ratio_db = 20.0 * (out_rms / raw_rms).log10();
+        assert!(ratio_db.abs() < 2.5, "压缩补偿后平均响度不应明显掉/冲，实际 {ratio_db:.2} dB");
     }
 
     #[test]

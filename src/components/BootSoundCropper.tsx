@@ -70,13 +70,21 @@ export function BootSoundCropper({ open, path, duration, onClose, onDone }: Boot
       try {
         const url = await mediaUrl(path);
         const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`读取音频失败（HTTP ${resp.status}）`);
+        const lenHeader = Number(resp.headers.get("content-length") || 0);
+        if (lenHeader > 64 * 1024 * 1024) throw new Error("音频文件过大（>64MB），请先用剪辑工具剪短后再导入");
         const arr = await resp.arrayBuffer();
+        if (arr.byteLength > 64 * 1024 * 1024) throw new Error("音频文件过大（>64MB），请先用剪辑工具剪短后再导入");
         const Ctx =
           window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (!Ctx) throw new Error("当前环境不支持 AudioContext");
         const ctx = new Ctx();
-        const buf = await ctx.decodeAudioData(arr);
-        await ctx.close().catch(() => {});
+        let buf: AudioBuffer;
+        try {
+          buf = await ctx.decodeAudioData(arr);
+        } finally {
+          await ctx.close().catch(() => {});
+        }
         if (!alive) return;
         bufferRef.current = buf;
         setLoading(false);
@@ -91,6 +99,17 @@ export function BootSoundCropper({ open, path, duration, onClose, onDone }: Boot
       alive = false;
     };
   }, [open, path]);
+
+  const [waveTick, setWaveTick] = useState(0);
+  const [startDraft, setStartDraft] = useState<string | null>(null);
+  const [endDraft, setEndDraft] = useState<string | null>(null);
+  useEffect(() => {
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    const ro = new ResizeObserver(() => setWaveTick((n) => n + 1));
+    ro.observe(wrap);
+    return () => ro.disconnect();
+  }, [open, loading]);
 
   // ---- 画波形（选区外的部分淡一些） ----
   useEffect(() => {
@@ -142,12 +161,14 @@ export function BootSoundCropper({ open, path, duration, onClose, onDone }: Boot
     ctx.fillStyle = deep + "cc";
     ctx.fillRect(selX0, 0, 1.5, h);
     ctx.fillRect(selX1 - 1.5, 0, 1.5, h);
-  }, [start, end, loading, loadErr]);
+  }, [start, end, loading, loadErr, waveTick]);
 
   // ---- 拖动把手 / 整体拖动选区 ----
   /**
    * @param which "start" / "end" = 拖某一端；"move" = 整段平移（长度不变）
    */
+  const activeDragCleanup = useRef<(() => void) | null>(null);
+  useEffect(() => () => activeDragCleanup.current?.(), []);
   const onDrag = (which: "start" | "end" | "move") => (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const wrap = wrapRef.current;
@@ -171,12 +192,20 @@ export function BootSoundCropper({ open, path, duration, onClose, onDone }: Boot
         setEnd(leftT + lenNow);
       }
     };
+    let cleanupFn = () => {};
     const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      cleanupFn();
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    const cleanupDrag = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      if (activeDragCleanup.current === cleanupDrag) activeDragCleanup.current = null;
+    };
+    cleanupFn = cleanupDrag;
+    activeDragCleanup.current?.();
+    activeDragCleanup.current = cleanupDrag;
   };
 
   /** 一键生成 20 秒的选区（长度取 MAX_SECONDS，当前位置放不下时贴到末尾） */
@@ -329,12 +358,17 @@ export function BootSoundCropper({ open, path, duration, onClose, onDone }: Boot
           <label className="flex items-center gap-1.5 text-[11px] font-medium text-ink-2">
             开始
             <input
-              type="number"
+              type="text"
               step={0.1}
-              min={0}
-              max={duration}
-              value={Number(start.toFixed(2))}
-              onChange={(e) => applyStart(Number(e.target.value))}
+              inputMode="decimal"
+              value={startDraft ?? start.toFixed(2)}
+              onChange={(e) => {
+                setStartDraft(e.target.value);
+                const n = Number(e.target.value);
+                if (e.target.value.trim() !== "" && Number.isFinite(n)) applyStart(n);
+              }}
+              onBlur={() => setStartDraft(null)}
+              onKeyDown={(e) => { if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur(); }}
               className="w-[72px] rounded-[8px] border border-white/60 bg-white/60 px-2 py-1 text-[11.5px] tabular-nums text-ink outline-none"
             />
             秒
@@ -342,12 +376,17 @@ export function BootSoundCropper({ open, path, duration, onClose, onDone }: Boot
           <label className="flex items-center gap-1.5 text-[11px] font-medium text-ink-2">
             结束
             <input
-              type="number"
+              type="text"
               step={0.1}
-              min={0}
-              max={duration}
-              value={Number(end.toFixed(2))}
-              onChange={(e) => applyEnd(Number(e.target.value))}
+              inputMode="decimal"
+              value={endDraft ?? end.toFixed(2)}
+              onChange={(e) => {
+                setEndDraft(e.target.value);
+                const n = Number(e.target.value);
+                if (e.target.value.trim() !== "" && Number.isFinite(n)) applyEnd(n);
+              }}
+              onBlur={() => setEndDraft(null)}
+              onKeyDown={(e) => { if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur(); }}
               className="w-[72px] rounded-[8px] border border-white/60 bg-white/60 px-2 py-1 text-[11.5px] tabular-nums text-ink outline-none"
             />
             秒

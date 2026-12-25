@@ -32,7 +32,7 @@ pub struct ImportOutcome {
     pub snapshot: Snapshot,
 }
 
-fn make_song(state: &AppState, filepath: &str) -> Option<Song> {
+fn make_song(_state: &AppState, filepath: &str) -> Option<Song> {
     if !is_audio_file(filepath) {
         return None;
     }
@@ -44,15 +44,30 @@ fn make_song(state: &AppState, filepath: &str) -> Option<Song> {
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "未命名".into());
-    let (artist, title) = audio_meta::split_artist_title(&stem);
-    let duration = audio_meta::read_duration_ms(filepath);
+    // 内嵌标签优先（title / artist / album 逐字段取标签），标签缺项按文件名解析兜底
+    let tag_meta = crate::download::tagging::read_track_meta(filepath);
+    let (artist, title) = audio_meta::resolve_names_with_tags(
+        &stem,
+        tag_meta.as_ref().and_then(|m| m.title.as_deref()),
+        tag_meta.as_ref().and_then(|m| m.artist.as_deref()),
+    );
+    let album = tag_meta
+        .as_ref()
+        .and_then(|m| m.album.clone())
+        .unwrap_or_default();
+    let mut duration = audio_meta::read_duration_ms(filepath);
+    if duration == 0 {
+        if let Some(dm) = tag_meta.as_ref().and_then(|m| m.duration_ms) {
+            duration = dm;
+        }
+    }
     let lrc_path = audio_meta::find_matching_lrc(filepath).unwrap_or_default();
     Some(Song {
         id: new_id(),
         filepath: filepath.to_string(),
-        title: if title.is_empty() { stem } else { title },
+        title,
         artist,
-        album: String::new(),
+        album,
         duration,
         lrc_path,
         added_at: now_ts(),
@@ -116,8 +131,13 @@ pub fn get_settings(state: State<'_, AppState>) -> Value {
 }
 
 #[tauri::command]
-pub fn set_setting(state: State<'_, AppState>, key: String, value: Value) {
-    state.set_setting(&key, value);
+pub async fn set_setting(app: AppHandle, key: String, value: Value) -> Result<(), String> {
+    // settings.json 写入带 fsync，放到阻塞池执行，不占 WebView 主线程
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().set_setting_checked(&key, value)
+    })
+    .await
+    .map_err(|e| format!("设置写盘任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -179,7 +199,8 @@ pub async fn import_folder(app: AppHandle, folder: String) -> ImportOutcome {
                     .collect()
             })
             .unwrap_or_default();
-        if !folders.contains(&folder) {
+        // 只有真实目录才记进 importedFolders（拖入单个非音频文件时 WalkDir 无音频但路径是文件，绝不能污染扫描目录）
+        if std::path::Path::new(&folder).is_dir() && !folders.contains(&folder) {
             folders.push(folder);
             state.set_setting("importedFolders", Value::from(folders));
         }
@@ -377,9 +398,13 @@ pub fn attach_lyric(state: State<'_, AppState>, song_id: String, path: String) -
 /// - `clear_cover`：true = 清除封面。
 /// - `lyric_path`：`Some(path)` 更换关联歌词文件（空串不算 -> 不清）。
 ///
-/// 写标签失败时**不阻断索引更新**（某些容器写标签失败），但会在返回值里带出错误信息，
-/// 前端据此提示。歌词文件关联只改 `lrc_path`（文件由前端 `attach_lyric` 或直接传路径）。
+/// 严格写标签语义（2026-12-25 用户拍板）：
+/// - 修改 `title` / `artist` / `album` / 封面时必须先把内嵌标签写进文件，**成功后才更新索引**；
+///   写标签失败或文件不存在时返回 `Err(String)`，索引保持不变，前端弹错误提示且不假报「已保存」。
+/// - 只换关联歌词文件（`lyric_path`）不涉及内嵌标签（歌词是外部 `.lrc` 文件关联），
+///   跳过标签重写，只更新 `lrc_path`。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri IPC 参数列表对应前端字段
 pub fn update_song_meta(
     state: State<'_, AppState>,
     song_id: String,
@@ -389,40 +414,42 @@ pub fn update_song_meta(
     cover_base64: Option<String>,
     clear_cover: Option<bool>,
     lyric_path: Option<String>,
-) -> Snapshot {
-    let (filepath, current_lrc) = state.read(|d| {
-        d.songs
-            .iter()
-            .find(|s| s.id == song_id)
-            .map(|s| (s.filepath.clone(), s.lrc_path.clone()))
-            .unwrap_or_default()
-    });
+) -> Result<Snapshot, String> {
+    let (filepath, _) = state
+        .read(|d| {
+            d.songs
+                .iter()
+                .find(|s| s.id == song_id)
+                .map(|s| (s.filepath.clone(), s.lrc_path.clone()))
+                .unwrap_or_default()
+        });
 
-    // 写回文件标签（阻塞 IO），在锁外做
-    let mut file_ok = true;
-    let mut file_err: Option<String> = None;
-    if !filepath.is_empty() && Path::new(&filepath).is_file() {
-        let cover_arg = if clear_cover.unwrap_or(false) {
-            Some(None) // 清封面
-        } else if let Some(b64) = &cover_base64 {
-            Some(Some(b64.clone()))
-        } else {
-            None
-        };
-        let r = crate::download::enrich::write_meta_to_file(
+    let cover_arg: Option<Option<String>> = if clear_cover.unwrap_or(false) {
+        Some(None)
+    } else {
+        cover_base64.as_ref().map(|b64| Some(b64.clone()))
+    };
+    let need_tag_write = title.is_some() || artist.is_some() || album.is_some() || cover_arg.is_some();
+
+    if need_tag_write {
+        if filepath.is_empty() || !Path::new(&filepath).is_file() {
+            crate::logger::log(&format!("[edit] 拒绝保存：文件不存在或已移动 {song_id} {filepath}"));
+            return Err("音频文件不存在或已被移动，内嵌标签未写入，本次修改未保存".into());
+        }
+        let res = crate::download::enrich::write_meta_to_file(
             &filepath,
             title.as_deref(),
             artist.as_deref(),
             album.as_deref(),
             cover_arg,
         );
-        if let Err(e) = r {
-            file_ok = false;
-            file_err = Some(e);
+        if let Err(e) = res {
+            crate::logger::log(&format!("[edit] 写标签失败（索引未改动）{song_id}: {e}"));
+            return Err(format!("写入歌曲内嵌标签失败，本次修改未保存（请检查文件是否被占用或格式不支持）：{e}"));
         }
     }
 
-    // 索引同步（只改传了的字段）
+    // 标签已确认写入成功（或本次只改歌词关联）→ 同步索引
     state.write(|d| {
         if let Some(song) = d.songs.iter_mut().find(|s| s.id == song_id) {
             if let Some(t) = &title {
@@ -441,15 +468,8 @@ pub fn update_song_meta(
             }
         }
     });
-    let _ = current_lrc;
     state.save_library();
-    if !file_ok {
-        crate::logger::log(&format!(
-            "[edit] 写标签失败（索引已更新）{song_id}: {}",
-            file_err.unwrap_or_default()
-        ));
-    }
-    state.snapshot()
+    Ok(state.snapshot())
 }
 
 // ---------------------------------------------------------------- 歌单
@@ -1556,6 +1576,7 @@ pub async fn music_charts(
 ///
 /// 这是「搜索 → 下载」唯一的衔接点，不新开下载入口。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri IPC 参数列表对应前端字段
 pub async fn resolve_track(
     state: State<'_, AppState>,
     source_id: String,
@@ -1588,20 +1609,38 @@ pub async fn resolve_track(
 /// 必须走后端起进程，交给系统默认浏览器。
 #[tauri::command]
 pub fn open_external(url: String) -> Result<(), String> {
-    // 只放行 http(s)，避免被拼成 file:// 或命令注入
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    // 先解析成真正的 URL，拒绝控制字符（换行/回车可被用来拼接参数或日志注入）
+    if url.len() > 8192 || url.chars().any(|c| c.is_control()) {
+        return Err("链接包含非法控制字符或过长".into());
+    }
+    let parsed = reqwest::Url::parse(&url).map_err(|e| format!("链接格式非法: {e}"))?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return Err("只支持 http/https 链接".into());
     }
-    crate::logger::log(&format!("[open] {url}"));
+    crate::logger::log(&format!("[open] {}", &url[..url.len().min(200)]));
 
     #[cfg(target_os = "windows")]
     {
-        // start 是 cmd 内建命令；第三个参数给空字符串，
-        // 否则第一个带引号的路径会被当成窗口标题吞掉
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn()
-            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        // 不走 cmd.exe /C start：cmd 会把 URL 里未加引号的 `&` 当命令分隔符执行。
+        // ShellExecuteW 直接把 URL 交给系统默认浏览器，不经过任何 shell 解析。
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let r = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (r.0 as usize) <= 32 {
+            return Err(format!("打开浏览器失败（ShellExecute 返回 {}）", r.0 as usize));
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -1959,16 +1998,33 @@ pub async fn sniffer_rules_test(platform: String, probe: String) -> String {
 
 // ---------------------------------------------------------------- 版本检查（L2）
 
-/// 检查是否有新版本（手动触发，前端「关于」页也可点）。
+/// 检查是否有新版本（供设置页手动点「检查更新」或 AU 弹窗手动刷新按钮调用）。
 ///
-/// 🔴 只返回信息，**不下载、不安装、不重启** —— 见 `updatecheck` 模块头部。
-/// 失败返回 `check: "failed"`，不抛错，前端据此静默处理。
+/// 统一走 `updatecache::run_update_check(force_manual=true)`：
+/// - 20 秒防连点 + 在飞请求串行合并（连点不会并发打 GitHub）；
+/// - 检测到新版本时直接复用响应里的完整说明写本地缓存（0 额外 tag 请求），再广播事件；
+/// - 失败返回 `check: "failed"`，本地缓存与已知待升级信息保持不变。
 #[tauri::command]
-pub async fn update_check() -> serde_json::Value {
-    let r = tauri::async_runtime::spawn_blocking(crate::download::updatecheck::check_once)
-        .await
-        .unwrap_or_else(|e| crate::download::updatecheck::CheckResult::Failed(format!("任务异常: {e}")));
-    update_result_json(r)
+pub async fn update_check(app: tauri::AppHandle) -> serde_json::Value {
+    let o = tauri::async_runtime::spawn_blocking(|| {
+        crate::download::updatecache::run_update_check(true)
+    })
+    .await;
+    match o {
+        Ok(o) => {
+            crate::download::updatecache::emit_outcome(&app, &o);
+            crate::download::updatecache::manual_result_json(&o)
+        }
+        Err(e) => update_result_json(crate::download::updatecheck::CheckResult::Failed(format!(
+            "版本检查任务异常退出: {e}"
+        ))),
+    }
+}
+
+/// 读取更新说明本地缓存快照（纯内存/本地数据，**绝不发起网络请求**，供打开 AU 弹窗与初始化用）。
+#[tauri::command]
+pub fn get_update_notes_cache() -> serde_json::Value {
+    crate::download::updatecache::local_snapshot()
 }
 
 /// 当前版本号（前端展示用）
@@ -1983,6 +2039,13 @@ pub fn app_version() -> String {
 /// - 落盘到 `<数据目录>/updates/`，文件名取 URL 最后一段（只保留安全字符）；
 /// - 支持断点续传（复用 `download_to_file_with_ua`）；
 /// - 返回最终文件路径（前端显示"已下载，点击打开所在文件夹"）。
+static UPDATE_DL_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+pub fn update_cancel_download() {
+    UPDATE_DL_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[tauri::command]
 pub async fn update_download(
     app: tauri::AppHandle,
@@ -1991,27 +2054,31 @@ pub async fn update_download(
     file_name: Option<String>,
     sha256: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    if !url.starts_with("https://") {
-        return Err("只允许 https 链接".into());
+    use crate::download::updatecheck as uc;
+    // 精确解析 scheme / host / path，杜绝 `evil.example/?x=github.com/...` 子串绕过
+    if !uc::is_official_release_url(&url) {
+        return Err("只允许下载本仓库（github.com/wunian-dev/aurora-music）的 Release 资产".into());
     }
-    // 仅允许本仓库 release 资产（防止被拼成任意下载）
-    if !url.contains("github.com/wunian-dev/aurora-music/releases/") {
-        return Err("只允许下载本项目的 Release 资产".into());
+    let expect_sha_in = sha256.unwrap_or_default().trim().trim_start_matches("sha256:").to_ascii_lowercase();
+    if !expect_sha_in.is_empty() && !uc::is_valid_sha256(&expect_sha_in) {
+        return Err("SHA-256 格式非法（应为 64 位十六进制）".into());
     }
-    let data_dir = state.dir.clone();
-    let safe_name: String = file_name
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    let name = if safe_name.is_empty() {
-        url.rsplit('/').next().unwrap_or("update.exe").to_string()
-    } else {
-        safe_name
+    let name = {
+        let explicit = file_name
+            .as_deref()
+            .map(uc::sanitize_asset_file_name)
+            .unwrap_or_default();
+        let from_url = uc::url_asset_file_name(&url);
+        let candidate = if explicit.is_empty() { from_url } else { explicit };
+        if candidate.is_empty() || candidate == ".exe" || candidate.contains("..") {
+            return Err("无法从链接或参数中确定安全的安装包文件名".into());
+        }
+        candidate
     };
-    let name = if name.to_ascii_lowercase().ends_with(".exe") { name } else { format!("{name}.exe") };
+    UPDATE_DL_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
 
-    // 下载候选地址：GitHub 直链 + 国内镜像（gh-proxy 系列），逐个尝试直到下载成功且校验通过。
+    let data_dir = state.dir.clone();
+    // 下载候选地址：GitHub 直链 + 国内镜像（gh-proxy 系列）。镜像仅在具备 64 位 SHA-256 时启用。
     // 背景：国内直连 github.com/releases/download 常见超时/502（沙箱实测也是 502）。
     let mut candidates: Vec<String> = vec![url.clone()];
     for mirror in [
@@ -2021,19 +2088,31 @@ pub async fn update_download(
     ] {
         candidates.push(format!("{mirror}{url}"));
     }
-    let expect_sha = sha256.unwrap_or_default().trim().to_ascii_lowercase();
-
     let app_for_emit = app.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let dir = data_dir.join("updates");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
         let path = dir.join(&name);
         let client = crate::download::http::client().map_err(|e| e.message())?;
+        let mut expect_sha = expect_sha_in;
+        if expect_sha.is_empty() {
+            if let Some(found) = uc::fetch_asset_sha256(&client, &url) {
+                crate::logger::log("[更新] 通过 GitHub API 补查到安装包 SHA-256");
+                expect_sha = found;
+            }
+        }
         // 进度事件节流：最多每 150ms 发一次 `update-download-progress`
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_millis(200);
         let mut last_err = String::new();
         for (idx, cand) in candidates.iter().enumerate() {
             let is_mirror = idx > 0;
+            if is_mirror && !uc::is_valid_sha256(&expect_sha) {
+                crate::logger::log("[更新] 无可靠 SHA-256，跳过第三方镜像，只使用 GitHub 官方直链");
+                break;
+            }
+            if UPDATE_DL_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("已取消下载".into());
+            }
             crate::logger::log(&format!(
                 "[更新] 尝试下载源 {}: {}",
                 if is_mirror { "镜像" } else { "直链" },
@@ -2043,6 +2122,9 @@ pub async fn update_download(
             let mut same_source_attempt = 0;
             let mut skip_this = false;
             while same_source_attempt < 3 && !skip_this {
+                if UPDATE_DL_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("已取消下载".into());
+                }
                 same_source_attempt += 1;
                 if same_source_attempt == 1 && idx > 0 {
                     let _ = std::fs::remove_file(&path);
@@ -2063,7 +2145,7 @@ pub async fn update_download(
                             );
                         }
                     },
-                    || false,
+                    || UPDATE_DL_CANCEL.load(std::sync::atomic::Ordering::SeqCst),
                 ) {
                     Ok(_) => {
                         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -2109,6 +2191,9 @@ pub async fn update_download(
                         }));
                     }
                     Err(e) => {
+                        if UPDATE_DL_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err("已取消下载".into());
+                        }
                         last_err = e.message();
                         crate::logger::log(&format!(
                             "[更新] 源{} 第 {same_source_attempt} 次失败: {last_err}",
@@ -2127,7 +2212,15 @@ pub async fn update_download(
 /// 启动已下载的更新安装程序（等价于用户去资源管理器双击它）。
 /// 只允许启动 `<数据目录>/updates/` 下的 exe；不静默参数、不自动退出程序、不等待返回。
 #[tauri::command]
-pub fn update_install(state: State<'_, AppState>, path: String) -> Result<(), String> {
+pub async fn update_install(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || update_install_blocking(&app, &path))
+        .await
+        .map_err(|e| format!("安装任务异常退出: {e}"))?
+}
+
+fn update_install_blocking(app: &tauri::AppHandle, path: &str) -> Result<(), String> {
+    use tauri::Manager;
+    let state = app.state::<AppState>();
     let p = std::path::Path::new(&path);
     if !p.is_file() {
         return Err("安装包文件不存在，请重新下载".into());
@@ -2148,12 +2241,13 @@ pub fn update_install(state: State<'_, AppState>, path: String) -> Result<(), St
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        // shell 的 start 等价于双击；空标题参数避免路径被当成窗口标题
-        std::process::Command::new("cmd")
-            .raw_arg(format!("/C start \"\" \"{win_path}\""))
+        // 直接启动已 canonicalize 且限定在 updates 目录内的 exe，不经 cmd.exe（无引号/& 解析问题）
+        std::process::Command::new(&win_path)
             .spawn()
-            .map(|_| ())
+            .map(|_| {
+                // 安装器需要覆盖当前正在运行的 exe：启动安装器后立即走前端 flush 再退出流程
+                crate::shutdown::request_flush_then_quit(app, "update-install");
+            })
             .map_err(|e| format!("启动安装程序失败: {e}"))
     }
     #[cfg(not(target_os = "windows"))]
@@ -2197,6 +2291,7 @@ fn looks_like_exe(path: &std::path::Path) -> bool {
 /// 在线收听：预检（真能播）→ 缓存到本地 → 入库。
 /// 失败不入列；已有在线歌/本地下载版直接返回对应歌。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri IPC 参数列表对应前端字段
 pub async fn online_add(
     app: tauri::AppHandle,
     source_id: String,
@@ -2212,7 +2307,7 @@ pub async fn online_add(
     let res = tauri::async_runtime::spawn_blocking(move || {
         use tauri::Manager;
         let state = app.state::<AppState>();
-        crate::online::online_add_via_dir(&state.dir, &source_id, &track_id, &title, &artist, &album, &cover, dur, &state)
+        crate::online::online_add_via_dir(&source_id, &track_id, &title, &artist, &album, &cover, dur, &state)
     })
     .await;
     match res {
@@ -2223,8 +2318,13 @@ pub async fn online_add(
 
 /// 清理所有在线缓存（删除缓存文件 + 在线歌记录）
 #[tauri::command]
-pub fn online_clear_cache(state: State<'_, AppState>) -> serde_json::Value {
-    crate::online::clear_cache(&state)
+pub async fn online_clear_cache(app: AppHandle) -> serde_json::Value {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        crate::online::clear_cache(&state)
+    })
+    .await
+    .unwrap_or_else(|e| serde_json::json!({ "removed": 0, "removedSongs": 0, "error": format!("{e}") }))
 }
 
 /// 在线缓存占用
@@ -2250,23 +2350,35 @@ pub async fn online_repair(
 
 /// 删除单首在线歌（移除记录 + 删缓存文件）
 #[tauri::command]
-pub fn online_remove(state: State<'_, AppState>, song_id: String) -> Result<Snapshot, String> {
-    let mut path: Option<String> = None;
-    state.write(|d| {
-        if let Some(s) = d.songs.iter().find(|s| s.id == song_id) {
-            if s.online.is_some() {
-                path = Some(s.filepath.clone());
+pub async fn online_remove(app: AppHandle, song_id: String) -> Result<Snapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut path: Option<String> = None;
+        state.write(|d| {
+            if let Some(s) = d.songs.iter().find(|s| s.id == song_id) {
+                if s.online.is_some() {
+                    path = Some(s.filepath.clone());
+                }
+            }
+            d.songs.retain(|s| !(s.id == song_id && s.online.is_some()));
+        });
+        if let Some(p) = path {
+            if !p.is_empty() {
+                let loaded = crate::native_playback::loaded_path()
+                    .map(|lp| lp.eq_ignore_ascii_case(&p))
+                    .unwrap_or(false);
+                if loaded {
+                    // 与本地删除一致：先立即暂停当前装载，避免边播边删缓存句柄
+                    let _ = crate::native_playback::pause_nowait();
+                }
+                crate::online::remove_cache_files(&p);
             }
         }
-        d.songs.retain(|s| !(s.id == song_id && s.online.is_some()));
-    });
-    if let Some(p) = path {
-        if !p.is_empty() {
-            crate::online::remove_cache_files(&p);
-        }
-    }
-    state.save_library();
-    Ok(state.snapshot())
+        state.save_library();
+        Ok(state.snapshot())
+    })
+    .await
+    .map_err(|e| format!("删除在线歌任务异常: {e}"))?
 }
 
 /// 把检查结果转成前端 JSON。
@@ -2283,6 +2395,7 @@ pub fn update_result_json(r: crate::download::updatecheck::CheckResult) -> serde
             setup_url,
             portable_url,
             setup_sha256,
+            portable_sha256,
         } => serde_json::json!({
             "check": "update",
             "latest": latest,
@@ -2294,6 +2407,7 @@ pub fn update_result_json(r: crate::download::updatecheck::CheckResult) -> serde
             "setupUrl": setup_url,
             "portableUrl": portable_url,
             "setupSha256": setup_sha256,
+            "portableSha256": portable_sha256,
         }),
         CheckResult::UpToDate => serde_json::json!({
             "check": "up-to-date",
@@ -2408,7 +2522,7 @@ pub async fn delete_local_files(app: AppHandle, ids: Vec<String>) -> crate::loca
             let is_playing_file = !playing_path.is_empty()
                 && t.path.eq_ignore_ascii_case(&playing_path);
             if is_playing_file {
-                let _ = crate::native_playback::native_pause();
+                let _ = crate::native_playback::pause_nowait();
                 crate::logger::log(&format!("[delete] 在播文件，先暂停再删: {}", t.path));
             }
 
@@ -2537,7 +2651,7 @@ pub async fn delete_local_files(app: AppHandle, ids: Vec<String>) -> crate::loca
 
 /// 体检概览：各维度计数（重复维度会把明细一并带回来，因为算它最贵）。
 #[tauri::command]
-pub async fn health_scan(app: AppHandle) -> crate::library_health::HealthOverview {
+pub async fn health_scan(app: AppHandle) -> Result<crate::library_health::HealthOverview, String> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
@@ -2545,12 +2659,9 @@ pub async fn health_scan(app: AppHandle) -> crate::library_health::HealthOvervie
         crate::library_health::scan_overview(&songs)
     })
     .await
-    .unwrap_or_else(|e| {
+    .map_err(|e| {
         crate::logger::log(&format!("[health] 扫描失败: {e}"));
-        crate::library_health::HealthOverview {
-            total: 0,
-            dims: Vec::new(),
-        }
+        format!("体检扫描失败: {e}")
     })
 }
 
@@ -2572,14 +2683,11 @@ pub async fn health_detail(app: AppHandle, dim: String) -> crate::library_health
             label: fallback_dim,
             count: 0,
             items: Vec::new(),
+            ids: Vec::new(),
         }
     })
 }
 
-/// 把文本写到指定路径（导出 CSV 用）。
-///
-/// 只做写入，不做"选路径"——路径由前端 `save()` 对话框拿到。
-/// 父目录不存在时直接报错，不偷偷创建（用户选的路径写错了应该看到提示）。
 // ---------------------------------------------------------------- 听歌成就
 
 /// 成就数据文件路径（独立于 settings.json / library.json —— 不污染设置选项）。
@@ -2619,18 +2727,17 @@ pub fn achievements_get(state: State<'_, AppState>) -> serde_json::Value {
 
 /// 写成就数据（整对象覆盖，原子写盘；写前把旧文件备份到 `.bak`）。
 #[tauri::command]
-pub fn achievements_set(
-    state: State<'_, AppState>,
-    data: serde_json::Value,
-) -> Result<(), String> {
-    let path = achievements_path(&state);
-    // 写前备份旧文件（只在旧文件存在且可读时）—— 下次写盘前覆盖它，保留最近一份
-    if path.is_file() {
-        let _ = std::fs::copy(&path, achievements_bak_path(&state));
-    }
-    let text = serde_json::to_string_pretty(&data).map_err(|e| format!("序列化失败：{e}"))?;
-    crate::state::write_atomic(&path, text.as_bytes());
-    Ok(())
+pub async fn achievements_set(app: AppHandle, data: serde_json::Value) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let path = achievements_path(&state);
+        let text = serde_json::to_string_pretty(&data).map_err(|e| format!("序列化失败：{e}"))?;
+        // 只把**合法 JSON** 的旧主文件备份到 .bak；写主文件失败必须如实返回 Err
+        crate::state::write_json_with_backup(&path, text.as_bytes())
+            .map_err(|e| format!("成就写入失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("成就写盘任务异常：{e}"))?
 }
 
 /// 清空成就数据（删除文件，下次读取回到全新状态）。删前先备份。
@@ -2646,50 +2753,79 @@ pub fn achievements_reset(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// 把文本原子写到指定路径（导出预设 JSON / 体检 CSV 用）。
+/// 只允许 .json / .csv / .txt 扩展名，父目录必须已存在（路径由前端 save 对话框选择）。
 #[tauri::command]
-pub fn write_text_file(path: String, content: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
-    if let Some(dir) = p.parent() {
-        if !dir.is_dir() {
-            return Err(format!("目录不存在：{}", dir.display()));
+pub async fn write_text_file(path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if content.len() > 20 * 1024 * 1024 {
+            return Err("导出内容过大（超过 20MB）".into());
         }
-    }
-    std::fs::write(p, content).map_err(|e| format!("写入失败：{e}"))
+        let p = std::path::Path::new(&path);
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "json" | "csv" | "txt") {
+            return Err("只允许导出 .json / .csv / .txt 文本文件".into());
+        }
+        if let Some(dir) = p.parent() {
+            if !dir.is_dir() {
+                return Err(format!("目录不存在：{}", dir.display()));
+            }
+        }
+        if p.is_dir() {
+            return Err("目标路径是一个文件夹".into());
+        }
+        // 原子写：先写同目录唯一 tmp 再 rename，失败不会把用户已有预设/CSV 截断成半截
+        crate::state::write_atomic(p, content.as_bytes()).map_err(|e| format!("写入失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("写文件任务异常退出: {e}"))?
 }
 
 /// 读取文本文件（自带 1MB 上限，防误选大文件卡死界面）。
 #[tauri::command]
-pub fn read_text_file(path: String) -> Result<String, String> {
-    let p = std::path::Path::new(&path);
-    let meta = std::fs::metadata(p).map_err(|e| format!("读取失败：{e}"))?;
-    if meta.len() > 1024 * 1024 {
-        return Err("文件过大（超过 1MB）".into());
-    }
-    std::fs::read_to_string(p).map_err(|e| format!("读取失败：{e}"))
+pub async fn read_text_file(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = std::path::Path::new(&path);
+        let meta = std::fs::metadata(p).map_err(|e| format!("读取失败：{e}"))?;
+        if meta.len() > 1024 * 1024 {
+            return Err("文件过大（超过 1MB）".into());
+        }
+        std::fs::read_to_string(p).map_err(|e| format!("读取失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("读文件任务异常退出: {e}"))?
 }
 
 /// 读取本地图片为 `data:` URL（封面编辑用：选本地图片 → 裁切器显示）。
-/// 10MB 上限；按文件头嗅探 mime，不信任扩展名。
+/// 10MB 上限；真正按文件头魔数嗅探 mime（并拒绝非图片文件）。
 #[tauri::command]
-pub fn read_image_data_url(path: String) -> Result<String, String> {
-    use base64::Engine;
-    let p = std::path::Path::new(&path);
-    let meta = std::fs::metadata(p).map_err(|e| format!("读取失败：{e}"))?;
-    if meta.len() > 10 * 1024 * 1024 {
-        return Err("图片过大（超过 10MB）".into());
-    }
-    let bytes = std::fs::read(p).map_err(|e| format!("读取失败：{e}"))?;
-    if bytes.is_empty() {
-        return Err("图片为空".into());
-    }
-    let mime = crate::download::http::sniff_image_mime("", &path);
-    let mime = if mime.starts_with("image/") {
-        mime
-    } else {
-        "image/jpeg".to_string()
-    };
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(format!("data:{mime};base64,{b64}"))
+pub async fn read_image_data_url(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        let p = std::path::Path::new(&path);
+        let meta = std::fs::metadata(p).map_err(|e| format!("读取失败：{e}"))?;
+        if meta.len() > 10 * 1024 * 1024 {
+            return Err("图片过大（超过 10MB）".into());
+        }
+        let bytes = std::fs::read(p).map_err(|e| format!("读取失败：{e}"))?;
+        let mime = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            "image/jpeg"
+        } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            "image/gif"
+        } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "image/webp"
+        } else if bytes.starts_with(b"BM") {
+            "image/bmp"
+        } else {
+            return Err("文件内容不是可识别的图片（仅支持 JPG / PNG / GIF / WebP / BMP）".into());
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(format!("data:{mime};base64,{b64}"))
+    })
+    .await
+    .map_err(|e| format!("读图任务异常退出: {e}"))?
 }
 
 // ---------------------------------------------------------------- 批量改名
@@ -2746,35 +2882,47 @@ pub async fn rename_apply(
         let (outcome, undo) = crate::rename::apply_rename(&items);
 
         // 撤销记录：只留**最近一次**批量改名（用户要求"撤销上一次"）。
-        // 多条历史意义不大，反而让"撤销"变得不可预测。
         if let Some(u) = undo {
             if let Ok(json) = serde_json::to_value(&u) {
-                let _ = state.set_setting("renameUndo", json);
+                state.set_setting("renameUndo", json);
             }
         }
 
-        // 同步标签 + 刷新索引里的路径，保证列表立刻显示新名字
-        crate::rename::sync_tags_after_rename(&songs, &items);
-
-        // 把索引里的 filepath 换掉。不做整库重扫 —— 那会卡几秒，
-        // 而且用户的排序/当前播放都会被重置。
-        // 🔴 索引要同时更新 **路径 + 歌名**。
-        //
-        //    原来只改了 `filepath`，`title` 还是旧值 —— 而歌曲列表显示的
-        //    正是 `title`。于是用户改完名，文件名变了、列表却纹丝不动，
-        //    看起来像"根本没改"。
-        //
-        //    歌名从**新文件名**反解（`歌手 - 歌名` 取后半段），
-        //    这与用户最终看到的文件名同源，不会再出现两边不一致。
-        let moved: Vec<(String, String, String)> = items
+        // 🔴 只取磁盘上**实际**改名成功的条目（outcome.moved），
+        // 并把它们的真实目标路径回写进条目副本，供标签与数据库使用。
+        let succeeded_items: Vec<crate::rename::RenamePlanItem> = items
             .iter()
-            .filter(|i| i.status == "ok")
+            .filter_map(|i| {
+                let (_, real_new) = outcome
+                    .moved
+                    .iter()
+                    .find(|(old, _)| old == &i.old_path)?;
+                let real_name = std::path::Path::new(real_new)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())?;
+                let mut copy = i.clone();
+                copy.new_path = real_new.clone();
+                copy.new_name = real_name;
+                Some(copy)
+            })
+            .collect();
+
+        // 只对真实存在的新文件写标签 —— 失败项绝不会被碰到
+        crate::rename::sync_tags_after_rename(&songs, &succeeded_items);
+
+        let moved: Vec<(String, String, String)> = succeeded_items
+            .iter()
             .map(|i| {
                 let stem = std::path::Path::new(&i.new_name)
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| i.new_name.clone());
-                let (_, title) = crate::audio_meta::split_artist_title(&stem);
+                let tag_meta = crate::download::tagging::read_track_meta(&i.new_path);
+                let (_, title) = crate::audio_meta::resolve_names_with_tags(
+                    &stem,
+                    tag_meta.as_ref().and_then(|m| m.title.as_deref()),
+                    tag_meta.as_ref().and_then(|m| m.artist.as_deref()),
+                );
                 let title = if title.trim().is_empty() { stem } else { title };
                 (i.old_path.clone(), i.new_path.clone(), title)
             })
@@ -2828,6 +2976,7 @@ pub async fn rename_apply(
             renamed: 0,
             skipped: 0,
             failed: vec![("".into(), "改名任务异常退出".into())],
+            moved: Vec::new(),
         },
         snapshot: app.state::<AppState>().snapshot(),
     })
@@ -2858,7 +3007,7 @@ pub async fn rename_undo(app: AppHandle) -> Result<String, String> {
         });
 
         // 撤销只能做一次：立刻清掉记录，防止连点造成状态错乱
-        let _ = state.set_setting("renameUndo", serde_json::Value::Null);
+        state.set_setting("renameUndo", serde_json::Value::Null);
 
         if errors.is_empty() {
             Ok(format!("已撤销 {ok} 个改名"))
@@ -3279,9 +3428,18 @@ pub async fn sources_http(url: String, opts: Option<serde_json::Value>) -> Resul
 
 /// 脚本 `lx.utils.*` 的 Rust 端执行（md5/aes/rsa/random/inflate/deflate）。
 #[tauri::command]
-pub fn sources_crypto(op: String, args: Vec<serde_json::Value>) -> Result<serde_json::Value, String> {
-    let arr = serde_json::Value::Array(args);
-    crate::sources::bridge::crypto_call(&op, &arr)
+pub async fn sources_crypto(
+    op: String,
+    args: Vec<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    // RSA modpow / zlib inflate 都是 CPU/内存密集操作，放 spawn_blocking，
+    // 绝不占 WebView 主线程；桥内实现本身已做长度/畸形输入防 panic。
+    tauri::async_runtime::spawn_blocking(move || {
+        let arr = serde_json::Value::Array(args);
+        crate::sources::bridge::crypto_call(&op, &arr)
+    })
+    .await
+    .map_err(|e| format!("音源工具任务异常: {e}"))?
 }
 
 /// 沙箱 `inited` 后把声明（已白名单求交）推给后端；取链前据此判断能否处理。
@@ -3325,9 +3483,7 @@ pub async fn sources_local_lyric(
     path: String,
 ) -> Result<Option<crate::lrc::ParsedLyrics>, String> {
     let handle = tauri::async_runtime::spawn_blocking(move || {
-        let Some(res) = crate::sources::try_lyric(&name, &artist, &album, &path) else {
-            return None;
-        };
+        let res = crate::sources::try_lyric(&name, &artist, &album, &path)?;
         match res {
             Ok(v) => {
                 let lyric = v.get("lyric").and_then(|x| x.as_str()).unwrap_or("");
@@ -3355,9 +3511,7 @@ pub async fn sources_local_pic(
     path: String,
 ) -> Result<Option<CoverArt>, String> {
     let handle = tauri::async_runtime::spawn_blocking(move || {
-        let Some(res) = crate::sources::try_pic(&name, &artist, &album, &path) else {
-            return None;
-        };
+        let res = crate::sources::try_pic(&name, &artist, &album, &path)?;
         match res {
             Ok(url) => match crate::download::tagging::fetch_remote_cover(&url, "") {
                 Ok(c) => Some(c),
@@ -3391,4 +3545,167 @@ pub fn sources_alert_take() -> Option<serde_json::Value> {
 #[tauri::command]
 pub fn sources_set_allow_update_alert(id: String, allow: bool) -> bool {
     crate::sources::set_allow_update_alert(&id, allow)
+}
+
+/// 启动同步：对库内所有本地歌曲按「内嵌标签优先，标签缺项按文件名解析」刷新
+/// `title` / `artist`（tag album 非空时同步刷新 album；tag album 空时保留库内原值）。
+///
+/// 只读文件头标签、**不改音频文件本身**；IO 不持任何锁。幂等：第二次运行改动数为 0、
+/// 不写盘、不发事件。返回本次实际修正的歌曲数。
+pub fn sync_library_from_tags(state: &AppState) -> usize {
+    struct Candidate {
+        filepath: String,
+        stem: String,
+        title: String,
+        artist: String,
+        album: String,
+    }
+    let candidates: Vec<Candidate> = state.read(|d| {
+        d.songs
+            .iter()
+            .filter(|s| s.online.is_none() && !s.filepath.is_empty())
+            .map(|s| Candidate {
+                filepath: s.filepath.clone(),
+                stem: std::path::Path::new(&s.filepath)
+                    .file_stem()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_else(|| s.title.clone()),
+                title: s.title.clone(),
+                artist: s.artist.clone(),
+                album: s.album.clone(),
+            })
+            .collect()
+    });
+
+    let mut planned: Vec<(String, String, String, String)> = Vec::new();
+    for c in candidates {
+        let p = std::path::Path::new(&c.filepath);
+        if !p.is_file() {
+            continue;
+        }
+        let Some(meta) = crate::download::tagging::read_track_meta(&c.filepath) else {
+            continue;
+        };
+        let (artist, title) = audio_meta::resolve_names_with_tags(
+            &c.stem,
+            meta.title.as_deref(),
+            meta.artist.as_deref(),
+        );
+        let album = match meta.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(a) => a.to_string(),
+            None => c.album.clone(),
+        };
+        if title != c.title || artist != c.artist || album != c.album {
+            planned.push((c.filepath, title, artist, album));
+        }
+    }
+    if planned.is_empty() {
+        return 0;
+    }
+
+    let changed = state.write(|d| {
+        let mut n = 0usize;
+        for (fp, title, artist, album) in &planned {
+            let key = path_key(fp);
+            for s in d.songs.iter_mut() {
+                if s.online.is_none()
+                    && path_key(&s.filepath) == key
+                    && (s.title != *title || s.artist != *artist || s.album != *album)
+                {
+                    if n < 10 {
+                        let fname = std::path::Path::new(&s.filepath)
+                            .file_name()
+                            .map(|x| x.to_string_lossy().to_string())
+                            .unwrap_or_else(|| s.filepath.clone());
+                        crate::logger::log(&format!(
+                            "[标签优先同步] {fname}: 「{} / {}」→「{title} / {artist}」",
+                            s.title, s.artist
+                        ));
+                    }
+                    s.title = title.clone();
+                    s.artist = artist.clone();
+                    s.album = album.clone();
+                    n += 1;
+                    break;
+                }
+            }
+        }
+        n
+    });
+    if changed > 0 {
+        state.save_library();
+        crate::logger::log(&format!("[标签优先同步] 共按内嵌标签修正 {changed} 首本地歌曲"));
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tag_first_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("aurora_tag_first_{tag}_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_test_wav(path: &std::path::Path) {
+        let data_size: u32 = 1764;
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_size).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&44_100u32.to_le_bytes());
+        buf.extend_from_slice(&176_400u32.to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        buf.extend(std::iter::repeat(0u8).take(data_size as usize));
+        std::fs::File::create(path).unwrap().write_all(&buf).unwrap();
+    }
+
+    #[test]
+    fn make_song_and_startup_sync_prefer_tags_over_swapped_filename() {
+        let dir = temp_dir("sync");
+        let audio = dir.join("七剑战歌 - 川井憲次.wav");
+        write_test_wav(&audio);
+        let fp = audio.to_string_lossy().to_string();
+        crate::download::tagging::write_edit_to_file(&fp, Some("七剑战歌"), Some("川井憲次"), Some("武侠音乐"), None)
+            .expect("写测试标签成功");
+
+        let st = AppState::load(dir.clone());
+        // 模拟新入库：标签优先（即使文件名长度规则会判反）
+        let song = make_song(&st, &fp).expect("make_song");
+        assert_eq!(song.title, "七剑战歌");
+        assert_eq!(song.artist, "川井憲次");
+        assert_eq!(song.album, "武侠音乐");
+
+        // 模拟历史存量错误（title/artist 对调）→ 启动同步修正，第二次幂等返回 0
+        st.write(|d| {
+            let mut wrong = song.clone();
+            wrong.title = "川井憲次".into();
+            wrong.artist = "七剑战歌".into();
+            d.songs.push(wrong);
+        });
+        assert_eq!(sync_library_from_tags(&st), 1);
+        let (t, a, al) = st.read(|d| {
+            let s = &d.songs[0];
+            (s.title.clone(), s.artist.clone(), s.album.clone())
+        });
+        assert_eq!((t.as_str(), a.as_str(), al.as_str()), ("七剑战歌", "川井憲次", "武侠音乐"));
+        assert_eq!(sync_library_from_tags(&st), 0, "第二次运行必须幂等无改动");
+        AppState::flush_pending_saves();
+
+        let reloaded = AppState::load(dir.clone());
+        assert_eq!(reloaded.read(|d| d.songs[0].title.clone()), "七剑战歌");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

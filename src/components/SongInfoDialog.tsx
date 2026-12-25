@@ -1,9 +1,10 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { Disc3, FileMusic, ImagePlus, Music2, Trash2, User } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type { Song } from "@/lib/types";
 import { useApp } from "@/store/app";
+import { usePlayer } from "@/store/player";
 import { invalidateLocalCover, useLocalCover } from "@/lib/cover";
 import { readImageAsDataUrl } from "@/lib/localImage";
 import { toast } from "@/store/toast";
@@ -68,13 +69,13 @@ export function SongInfoDialog({ open, queue, onClose, onDone }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [song?.id, index]);
 
-  // 重新打开（或换了一批歌）时回到第 0 首
+  // 只在弹窗打开动作时回到第 0 首（保存后 queue 引用变化绝不能把进度拽回第 1 首）
   useEffect(() => {
     if (open) {
       setIndex(0);
       setSavedCount(0);
     }
-  }, [open, queue]);
+  }, [open]);
 
   const dirty =
     title !== initial.current.title ||
@@ -141,8 +142,13 @@ export function SongInfoDialog({ open, queue, onClose, onDone }: Props) {
     setSaving(true);
     try {
       const snap = await api.updateSongMeta(song.id, edits);
-      useApp.getState().applySnapshot(snap);
       if (newCover !== null || clearCover) invalidateLocalCover(song.filepath);
+      useApp.getState().applySnapshot(snap);
+      if (edits.lyricPath) {
+        const ps = usePlayer.getState();
+        const curId = ps.playingSong?.id || ps.current()?.id;
+        if (curId === song.id) await ps.reloadLyricsFor(song.id, edits.lyricPath);
+      }
       setSavedCount((n) => n + 1);
       return true;
     } catch (e) {
@@ -217,7 +223,7 @@ export function SongInfoDialog({ open, queue, onClose, onDone }: Props) {
           <Button
             variant="accent"
             size="sm"
-            disabled={saving || !song}
+            disabled={saving || !song || !dirty}
             onClick={() => void saveAndNext()}
           >
             {saving ? "正在保存…" : total > 1 && index + 1 < total ? "保存并下一首" : "保存"}

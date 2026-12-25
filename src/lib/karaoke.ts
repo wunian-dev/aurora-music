@@ -96,7 +96,8 @@ export function splitCharSpansFromTimes(
   let acc = 0;
   for (const seg of segments) {
     charIndexAt.push(acc);
-    acc += seg.length;
+    // Rust lrc.rs 的 wordTimes 按 Unicode char（码点）计下标；seg.length 是 UTF-16 码元数（emoji 为 2），必须按码点累加
+    acc += [...seg].length;
   }
   const totalChars = acc;
   if (totalChars === 0 || wordTimes.length < totalChars) {
@@ -205,26 +206,23 @@ export function advanceAnchor(
 }
 
 /**
- * 长音判定（判定规则）：
+ * 长音判定（判定规则，与下方 `isHeldNote` 实现一致）：
  *
- * - 至少 1000 ms；
- * - 每个字至少 220 ms（七个字唱一秒是正常速度，不是长音）；
- * - 不超过 8 个字（更长的词做波浪看起来只是噪声）。
- *
- * 本项目没有 `fillEndMs`（那是区分「估算词」的标记），所以只保留
- * 时长与字数两条。
+ * - 非元信息行（文本含 `:` / `：` 的「作词：xxx / 作曲：xxx」跳过）；
+ * - 整行时长至少 1000 ms；
+ * - 会唱的字（不含标点）平均每个字至少 `HELD_MS_PER_LETTER`（默认 700ms），**无字数上限**。
  */
 const HELD_MIN_MS = 1000;
 /**
- * 每个字至少要占这么久，才算"拖长音"。
+ * 每个字平均至少要占这么久，才算"拖长音"。
  *
  * 这个阈值是唯一判据，**没有字数上限**（曾照搬过一个字数上限
  * `HELD_MAX_LETTERS = 8`，把整句歌词全挡在门外 —— 那套规则建立在
  * 逐字时间戳、一个字一行之上；我们的 LRC 是整句一行，一句 10 个字很常见，
  * 于是长音永远触发不了）。
  *
- * 250ms/字 的来由：正常语速念一句 10 个字大约 3 秒（300ms/字），
- * 唱得更慢。真正的拖长音是一两个字占 1-2 秒，平均远超 600ms/字。
+ * 默认 700ms/字 的来由：正常语速念一句 10 个字大约 3 秒（300ms/字），
+ * 真正的拖长音是一两个字占 1-2 秒、或 2~3 个字唱 1.5~2 秒以上（平均 ≥700ms/字）。
  */
 export const HELD_MS_PER_LETTER = 700;
 
@@ -244,14 +242,16 @@ export const HELD_THRESHOLD_MIN = 350;
 export const HELD_THRESHOLD_MAX = 1400;
 export const HELD_THRESHOLD_DEFAULT = HELD_MS_PER_LETTER;
 
-export function isHeldNote(text: string, durationMs: number): boolean {
+export function isHeldNote(text: string, durationMs: number, heldThresholdMs?: number): boolean {
   // 元信息行（作曲：xxx / 作词：xxx）不该有涟漪：它们不被"唱"，
   // 而且时长往往被算得很长，会误触发。
   if (/[:：]/.test(text)) return false;
+  const perLetter =
+    heldThresholdMs && heldThresholdMs > 0 ? heldThresholdMs : HELD_MS_PER_LETTER;
   const letters = (text.match(LETTER) ?? []).filter((s) => SUNG.test(s)).length;
   if (letters === 0) return false;
   if (!(durationMs >= HELD_MIN_MS)) return false;
-  return durationMs >= letters * HELD_MS_PER_LETTER;
+  return durationMs >= letters * perLetter;
 }
 
 /** 长音涟漪的强度 0..1：刚好够长音才有一点，3 秒以上拉满 */
@@ -509,18 +509,19 @@ export function heldAnimationFromSpans(
 
 export function heldAnimation(
   text: string,
-  durationMs: number
+  durationMs: number,
+  heldThresholdMs?: number
 ): HeldLetterAnim[] | null {
-  if (!isHeldNote(text, durationMs)) return null;
+  if (!isHeldNote(text, durationMs, heldThresholdMs)) return null;
   const strength = heldStrength(durationMs);
   const anims: HeldLetterAnim[] = [];
   let sungIndex = 0;
-  // 先数一共几个"唱出来的字"
-  const total = (text.match(LETTER) ?? []).filter((s) => SUNG.test(s)).length;
-  for (let ci = 0; ci < text.length; ci++) {
-    const ch = text[ci];
-    if (!SUNG.test(ch)) continue;
-    anims.push({ index: sungIndex, total, strength, charIndex: ci });
+  const segments = text.match(LETTER) ?? [];
+  // charIndex 与渲染层 splitChars 的片段下标严格对齐（不能用 UTF-16 码元下标）
+  const total = segments.filter((s) => SUNG.test(s)).length;
+  for (let i = 0; i < segments.length; i++) {
+    if (!SUNG.test(segments[i])) continue;
+    anims.push({ index: sungIndex, total, strength, charIndex: i });
     sungIndex++;
   }
   return anims.length ? anims : null;

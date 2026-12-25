@@ -1,16 +1,10 @@
 /**
- * 6 段均衡器的头部余量计算
+ * 6 段均衡器的响度平衡增益系数计算（与 Rust `audio/eq.rs` 保持一致）
  *
- * 提升增益会让响度较高的母带越过满刻度：+12 dB 低频在现代母带上听起来就是
- * 硬削波。所以整条链前面先放一个预衰减，值等于**级联后的响应峰值**。
- *
- * 关键是「级联」：相邻频段的响应会重叠、彼此叠加，所以峰值不是滑块里最大的
- * 那个数。这里按 RBJ cookbook 的峰值滤波器系数，在对数扫频加上各频段中心
- * 频率上逐点求级联幅度，取最大值。
- *
- * 滤波器数学与 `src/lib/audio.ts` 里 Web Audio 的 `peaking` 节点一致
- * （浏览器用的就是同一套 RBJ 公式、同样的 Q），所以这里算出的峰值就是
- * 实际链路的峰值。计算在滑块变化时跑一次，不在播放路径上。
+ * 旧版按级联响应的「最大单音增益峰值」做预衰减（低音增强 -12.1dB、人声 -10.2dB），
+ * 把未提升的频段一并压低，切音效后音量明显变小。
+ * 现改为按粉红噪声谱（每倍频程等能量）下整条 EQ 的 RMS 增益做响度补偿，
+ * 钳制在 `[0.35, 2.0]`（-9.1dB ~ +6dB）；偶发瞬态尖峰由链路末端软限幅器兜底。
  */
 
 /** 各频段中心频率：常见的 6 段消费级布局 */
@@ -115,26 +109,51 @@ export function cascadePeak(
  * 用严格上界（冲激响应之和）会让每个提升设置多花 2–4 dB，而音乐里没有那种波形，
  * 所以这里按实测最坏情况留余量，链路末尾的 clamp 作为兜底。
  */
-const TRANSIENT_MARGIN = 0.891_250_9;
-
-/**
- * 让级联峰值不超过 1 的预衰减：提升时返回 `1 / peak × 瞬态余量`，
- * 只做衰减或全平时**精确返回 1.0**（此时信号一个比特都不动）。
- */
-export function headroomPreamp(coeffs: readonly BiquadCoeffs[], sampleRate: number): number {
-  const peak = cascadePeak(coeffs, sampleRate);
-  // 平坦链在浮点下会算出比 1.0 高一点点；0.01 dB 以内都当作没有提升
-  if (peak > 1.001) return TRANSIENT_MARGIN / peak;
-  return 1;
+/** 粉红噪声（每倍频程等能量）下整条级联的 RMS 增益：`sqrt(mean(|H(f)|²))` */
+export function pinkRmsGain(coeffs: readonly BiquadCoeffs[], sampleRate: number): number {
+  const rate = sampleRate;
+  if (!Number.isFinite(rate) || rate <= 0) return 1;
+  const top = Math.min(20_000, rate * 0.49);
+  const low = Math.min(20, top);
+  const POINTS = 1024;
+  let sumP = 0;
+  for (let i = 0; i < POINTS; i++) {
+    const freq = low * Math.pow(top / low, i / (POINTS - 1));
+    const w = (2 * Math.PI * freq) / rate;
+    const c1 = Math.cos(w);
+    const s1 = Math.sin(w);
+    const c2 = Math.cos(2 * w);
+    const s2 = Math.sin(2 * w);
+    let p = 1;
+    for (const [b0, b1, b2, a1, a2] of coeffs) {
+      const numRe = b0 + b1 * c1 + b2 * c2;
+      const numIm = -(b1 * s1 + b2 * s2);
+      const denRe = 1 + a1 * c1 + a2 * c2;
+      const denIm = -(a1 * s1 + a2 * s2);
+      p *= (numRe * numRe + numIm * numIm) / (denRe * denRe + denIm * denIm);
+    }
+    sumP += p;
+  }
+  return Math.sqrt(sumP / POINTS);
 }
 
-/** 便捷入口：一组增益 → 线性预衰减 */
+/**
+ * EQ 整体线性增益因子：使 EQ 前后平均响度（RMS）大致一致。
+ * 钳制在 `[0.35, 2.0]`；全平（0.2% 容差内）精确返回 `1.0`。
+ */
+export function headroomPreamp(coeffs: readonly BiquadCoeffs[], sampleRate: number): number {
+  const rmsGain = pinkRmsGain(coeffs, sampleRate);
+  if (Math.abs(rmsGain - 1) < 0.002) return 1;
+  return Math.max(0.35, Math.min(2.0, 1 / Math.max(rmsGain, 1e-3)));
+}
+
+/** 便捷入口：一组增益 → EQ 整体线性增益因子 */
 export function preampForGains(gainsDb: readonly number[], sampleRate: number): number {
   const coeffs = eqCoefficients(gainsDb, sampleRate);
   return headroomPreamp(coeffs, sampleRate);
 }
 
-/** 预衰减对应的 dB（负数 = 衰减），给界面显示用 */
+/** 增益因子对应的 dB（负数 = 净缩放降低，正数 = 响度补偿提升），给界面显示用 */
 export function preampDbForGains(gainsDb: readonly number[], sampleRate: number): number {
   const g = preampForGains(gainsDb, sampleRate);
   return 20 * Math.log10(g);

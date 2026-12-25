@@ -1,10 +1,12 @@
-//! 自定义 `media://` 协议：把本地音频流给 WebView，支持 HTTP Range 与 CORS。
+//! 自定义 `media://` 协议：把本地媒体流给 WebView，支持 HTTP Range 与受限 CORS。
 //!
-//! 为什么不用 asset 协议：
-//! - Web Audio 的 `AnalyserNode` 需要「同源或带 CORS 头」的媒体，否则频谱会静音；
-//! - 这里自己发 `Access-Control-Allow-Origin: *` + `Accept-Ranges`，
-//!   前端 `<audio crossOrigin="anonymous">` 就能做真实频谱分析，且拖动进度条时
-//!   Chromium 会走 206 分段请求，不需要一次性把整个文件读进内存。
+//! 安全边界（2026-12-25 收紧）：
+//! 1. **目录范围**：只允许访问数据目录（含开场音效与缓存）、下载目录、导入目录，
+//!    以及曲库歌曲自身与其同目录歌词/封面。磁盘上任意路径不再可读。
+//! 2. **Origin 白名单**：带 `Origin` 的请求只接受 Tauri 主窗与本地 dev 源；
+//!    `Origin: null`（自定义音源沙箱 iframe 的 opaque origin）一律 403，
+//!    且所有响应都不再回 `Access-Control-Allow-Origin: *`，杜绝跨源 fetch 读取。
+//! 3. 仅允许 `main` WebView 使用本协议（在 `lib.rs` 注册处校验）。
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -12,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use tauri::http::{header, Request, Response, StatusCode};
+
+use crate::state::{path_key, AppState};
 
 /// 单次响应最大字节数：超大文件分段传输，避免内存峰值
 const MAX_CHUNK: u64 = 24 * 1024 * 1024;
@@ -47,7 +51,7 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
-fn allowed(path: &Path) -> bool {
+fn allowed_ext(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -61,12 +65,16 @@ fn allowed(path: &Path) -> bool {
 }
 
 fn err_response(code: StatusCode, msg: &str) -> Response<Vec<u8>> {
+    // 错误响应一律不带 CORS 头，跨源 fetch 连错误体都读不到
     Response::builder()
         .status(code)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(msg.as_bytes().to_vec())
         .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+pub fn forbidden_window_response() -> Response<Vec<u8>> {
+    err_response(StatusCode::FORBIDDEN, "window not allowed")
 }
 
 fn query_path(request: &Request<Vec<u8>>) -> Option<PathBuf> {
@@ -74,6 +82,113 @@ fn query_path(request: &Request<Vec<u8>>) -> Option<PathBuf> {
     let raw = query.split('&').find_map(|kv| kv.strip_prefix("p="))?;
     let decoded = percent_decode_str(raw).decode_utf8().ok()?.to_string();
     Some(PathBuf::from(decoded))
+}
+
+fn origin_allowed(origin: Option<&str>) -> bool {
+    match origin {
+        // 简单 GET（如不带 crossorigin 的媒体标签）不带 Origin 头
+        None | Some("") => true,
+        Some(o) => matches!(
+            o,
+            "http://tauri.localhost"
+                | "https://tauri.localhost"
+                | "http://localhost:1420"
+                | "http://127.0.0.1:1420"
+        ),
+    }
+}
+
+fn cors_origin(request: &Request<Vec<u8>>) -> Option<String> {
+    let o = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())?;
+    if origin_allowed(Some(o)) {
+        Some(o.to_string())
+    } else {
+        None
+    }
+}
+
+fn canonical(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok()
+}
+
+/// 判断 `canon`（已 canonicalize）是否在给定根目录（已 canonicalize）之内。
+fn under_roots(canon: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|r| canon.starts_with(r))
+}
+
+fn path_allowed_for_state(path: &Path, state: &AppState) -> bool {
+    // 先拿当前库快照里的歌曲/歌词路径（克隆出字符串，避免持锁做磁盘 canonicalize）
+    let file_paths: Vec<String> = state.read(|d| {
+        let mut v = Vec::new();
+        for s in &d.songs {
+            if !s.filepath.is_empty() {
+                v.push(s.filepath.clone());
+            }
+            if !s.lrc_path.is_empty() {
+                v.push(s.lrc_path.clone());
+            }
+        }
+        v
+    });
+
+    let canon = match canonical(path) {
+        Some(c) => c,
+        None => return false,
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(r) = canonical(&state.dir) {
+        roots.push(r);
+    }
+    let dir_setting = state.get_str("downloadDir", "");
+    if !dir_setting.trim().is_empty() {
+        if let Some(r) = canonical(Path::new(dir_setting.trim())) {
+            roots.push(r);
+        }
+    }
+    let dl_dir = state.downloads.settings().save_dir;
+    if !dl_dir.trim().is_empty() {
+        if let Some(r) = canonical(Path::new(dl_dir.trim())) {
+            roots.push(r);
+        }
+    }
+    if let Some(folders) = state.get_setting("importedFolders").and_then(|v| {
+        v.as_array().map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+    }) {
+        for f in folders {
+            if let Some(r) = canonical(Path::new(&f)) {
+                roots.push(r);
+            }
+        }
+    }
+    if under_roots(&canon, &roots) {
+        return true;
+    }
+
+    // 精确文件（库内歌曲/歌词）与歌曲同目录（只读其歌词/封面扩展名）
+    let canon_key = path_key(&canon.to_string_lossy());
+    let mut parent_dirs: Vec<PathBuf> = Vec::new();
+    for p in &file_paths {
+        if let Some(cp) = canonical(Path::new(p)) {
+            if path_key(&cp.to_string_lossy()) == canon_key {
+                return true;
+            }
+            if let Some(parent) = cp.parent() {
+                // 歌曲恰好在盘符根目录时，不把整个盘符放开
+                if parent.parent().is_some() {
+                    parent_dirs.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    under_roots(&canon, &parent_dirs)
 }
 
 fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
@@ -101,11 +216,20 @@ fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-pub fn handle(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+pub fn handle(request: &Request<Vec<u8>>, state: &AppState) -> Response<Vec<u8>> {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    if !origin_allowed(origin) {
+        crate::logger::log(&format!("[media] 拒绝非法 Origin: {}", origin.unwrap_or("")));
+        return err_response(StatusCode::FORBIDDEN, "origin not allowed");
+    }
+    let acao = cors_origin(request);
+
     if request.method() == "OPTIONS" {
-        return Response::builder()
+        let mut b = Response::builder()
             .status(StatusCode::NO_CONTENT)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
             .header(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -115,22 +239,37 @@ pub fn handle(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
                 header::ACCESS_CONTROL_EXPOSE_HEADERS,
                 "Content-Range, Content-Length, Accept-Ranges",
             )
-            .body(Vec::new())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
+            .header(header::VARY, "Origin");
+        if let Some(o) = &acao {
+            b = b.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, o.as_str());
+        }
+        return b.body(Vec::new()).unwrap_or_else(|_| Response::new(Vec::new()));
     }
 
     let path = match query_path(request) {
         Some(p) => p,
         None => return err_response(StatusCode::BAD_REQUEST, "missing path"),
     };
-    if !allowed(&path) {
-        crate::logger::log(&format!("拒绝非法类型: {}", path.display()));
+    if !allowed_ext(&path) {
+        crate::logger::log(&format!("[media] 拒绝非法类型: {}", path.display()));
         return err_response(StatusCode::FORBIDDEN, "unsupported file type");
     }
-    let meta = match std::fs::metadata(&path) {
+    if !path_allowed_for_state(&path, state) {
+        crate::logger::log(&format!("[media] 拒绝越界路径: {}", path.display()));
+        return err_response(StatusCode::FORBIDDEN, "path outside allowed roots");
+    }
+    serve(request, &path, acao.as_deref())
+}
+
+fn serve(
+    request: &Request<Vec<u8>>,
+    path: &Path,
+    acao: Option<&str>,
+) -> Response<Vec<u8>> {
+    let meta = match std::fs::metadata(path) {
         Ok(m) if m.is_file() => m,
         _ => {
-            crate::logger::log(&format!("文件不存在: {}", path.display()));
+            crate::logger::log(&format!("[media] 文件不存在: {}", path.display()));
             return err_response(StatusCode::NOT_FOUND, "file not found");
         }
     };
@@ -158,17 +297,9 @@ pub fn handle(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         partial = true;
     }
     let len = end - start + 1;
-    if start == 0 {
-        crate::logger::log(&format!(
-            "音频流打开: {} ({} 字节, 本次 {})",
-            path.display(),
-            total,
-            len
-        ));
-    }
 
     let mut buf = vec![0u8; len as usize];
-    let read_ok = File::open(&path)
+    let read_ok = File::open(path)
         .and_then(|mut f| {
             f.seek(SeekFrom::Start(start))?;
             f.read_exact(&mut buf)?;
@@ -185,21 +316,22 @@ pub fn handle(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         } else {
             StatusCode::OK
         })
-        .header(header::CONTENT_TYPE, mime_for(&path))
+        .header(header::CONTENT_TYPE, mime_for(path))
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, len.to_string())
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "range, content-type, accept")
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
         .header(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
             "Content-Range, Content-Length, Accept-Ranges",
         )
-        // Web Audio（AnalyserNode）要求媒体是「同源或 CORS 明确放行」的，
-        // 且 Tauri 自定义协议在 Windows 上走 http，加上抑制 CORP 限制更稳
+        .header(header::VARY, "Origin")
         .header("Cross-Origin-Resource-Policy", "cross-origin")
-        .header("Timing-Allow-Origin", "*")
         .header(header::CACHE_CONTROL, "no-store");
+
+    if let Some(o) = acao {
+        builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+    }
 
     if partial {
         builder = builder.header(
@@ -218,18 +350,30 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn temp_file(name: &str, bytes: usize) -> PathBuf {
-        let path = std::env::temp_dir().join(name);
+    fn temp_dir(tag: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("aurora_media_{tag}_{}_{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn temp_file_in(dir: &Path, name: &str, bytes: usize) -> PathBuf {
+        let path = dir.join(name);
         let mut f = File::create(&path).unwrap();
         f.write_all(&vec![7u8; bytes]).unwrap();
         path
     }
 
-    fn request_for(path: &Path, range: Option<&str>) -> Request<Vec<u8>> {
+    fn request_for(path: &Path, range: Option<&str>, origin: Option<&str>) -> Request<Vec<u8>> {
         let uri = media_url(&path.to_string_lossy());
         let mut builder = Request::builder().method("GET").uri(uri);
         if let Some(r) = range {
             builder = builder.header(header::RANGE, r);
+        }
+        if let Some(o) = origin {
+            builder = builder.header(header::ORIGIN, o);
         }
         builder.body(Vec::new()).unwrap()
     }
@@ -245,9 +389,11 @@ mod tests {
     }
 
     #[test]
-    fn serves_partial_content_with_cors() {
-        let path = temp_file("aurora_media_test_a.mp3", 4096);
-        let resp = handle(&request_for(&path, Some("bytes=0-1023")));
+    fn serves_partial_content_with_matching_origin() {
+        let d = temp_dir("cors");
+        let path = temp_file_in(&d, "a.mp3", 4096);
+        let req = request_for(&path, Some("bytes=0-1023"), Some("http://tauri.localhost"));
+        let resp = serve(&req, &path, cors_origin(&req).as_deref());
         assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(resp.body().len(), 1024);
         assert_eq!(
@@ -255,40 +401,66 @@ mod tests {
             "bytes 0-1023/4096"
         );
         assert_eq!(
-            resp.headers().get(header::ACCEPT_RANGES).unwrap(),
-            "bytes"
-        );
-        assert_eq!(
             resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
-            "*"
+            "http://tauri.localhost"
         );
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
-    fn serves_full_body_without_range() {
-        let path = temp_file("aurora_media_test_b.mp3", 2048);
-        let resp = handle(&request_for(&path, None));
+    fn sandbox_null_origin_rejected_without_cors() {
+        let d = temp_dir("null_origin");
+        let path = temp_file_in(&d, "a.mp3", 2048);
+        let req = request_for(&path, None, Some("null"));
+        let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        assert!(!origin_allowed(origin));
+        let req_evil = request_for(&path, None, Some("https://evil.example"));
+        let o2 = req_evil.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        assert!(!origin_allowed(o2));
+        // 非 origin 请求（普通媒体加载）正常可读且不返回通配 ACAO
+        let req_plain = request_for(&path, None, None);
+        let resp = serve(&req_plain, &path, None);
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.body().len(), 2048);
-        let _ = std::fs::remove_file(path);
+        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
     fn rejects_unknown_extension_and_missing_file() {
-        let path = temp_file("aurora_media_test_c.txt", 10);
-        assert_eq!(handle(&request_for(&path, None)).status(), StatusCode::FORBIDDEN);
-        let _ = std::fs::remove_file(&path);
-        let missing = std::env::temp_dir().join("aurora_media_missing.mp3");
-        assert_eq!(handle(&request_for(&missing, None)).status(), StatusCode::NOT_FOUND);
+        let d = temp_dir("ext");
+        let txt = temp_file_in(&d, "a.txt", 10);
+        assert!(!allowed_ext(&txt));
+        let missing = d.join("missing.mp3");
+        let req = request_for(&missing, None, None);
+        assert_eq!(serve(&req, &missing, None).status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
     fn clamps_oversized_chunk_to_partial() {
-        let path = temp_file("aurora_media_test_d.mp3", (MAX_CHUNK + 1024) as usize);
-        let resp = handle(&request_for(&path, Some("bytes=0-")));
+        let d = temp_dir("big");
+        let path = temp_file_in(&d, "big.mp3", (MAX_CHUNK + 1024) as usize);
+        let req = request_for(&path, Some("bytes=0-"), None);
+        let resp = serve(&req, &path, None);
         assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(resp.body().len() as u64, MAX_CHUNK);
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn path_roots_check_blocks_sibling_escape() {
+        let base = temp_dir("roots");
+        let inside = base.join("allowed");
+        std::fs::create_dir_all(&inside).unwrap();
+        let secret = base.join("secret.mp3");
+        std::fs::write(&secret, b"x").unwrap();
+        let ok_file = inside.join("ok.mp3");
+        std::fs::write(&ok_file, b"x").unwrap();
+
+        let canon_secret = canonical(&secret).unwrap();
+        let roots = vec![canonical(&inside).unwrap()];
+        assert!(!under_roots(&canon_secret, &roots));
+        assert!(under_roots(&canonical(&ok_file).unwrap(), &roots));
+        let _ = std::fs::remove_dir_all(base);
     }
 }

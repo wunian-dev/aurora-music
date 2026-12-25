@@ -29,6 +29,8 @@ import { useApp } from "@/store/app";
 import { usePlayer } from "@/store/player";
 import { flushAchievementsNow, useAchievements } from "@/store/achievements";
 import { useSettings } from "@/store/settings";
+import { useUpdateCache } from "@/store/updateCache";
+import type { UpdateCacheSnapshot } from "@/lib/types";
 import { toast } from "@/store/toast";
 import { lockedAudioHint, lockedAudioPlatform } from "@/lib/utils";
 import { LyricBridge } from "@/components/LyricBridge";
@@ -100,7 +102,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** 打开设置时停留的标签。"听不到声音"要直接跳到「关于」看排查说明。 */
   const [settingsTab, setSettingsTab] = useState<
-    "appearance" | "audio" | "account" | "rules" | "lyrics" | "about" | undefined
+    "appearance" | "audio" | "account" | "rules" | "sources" | "lyrics" | "about" | undefined
   >(undefined);
   /**
    * 弹窗的锚点按钮。弹窗以它为 transform-origin「长出来 / 缩回去」，
@@ -235,6 +237,7 @@ export default function App() {
           void api
             .downloadIngest(task.id)
             .then((snap) => {
+              useApp.getState().noteIngestStatus(task.id, "ok");
               useApp.getState().applySnapshot(snap);
               toast.success(
                 `已导入「${task.song.name}」${
@@ -243,6 +246,9 @@ export default function App() {
               );
             })
             .catch((err) => {
+              // 失败后释放防重标记：任务手动重试再次完成时仍能自动入库
+              ingested.delete(task.id);
+              useApp.getState().noteIngestStatus(task.id, "failed");
               toast.error(`入库失败：${err}`);
             });
         } else if (kind === "failed") {
@@ -262,8 +268,31 @@ export default function App() {
     };
   }, []);
 
+  // 更新说明本地缓存：启动先读本地快照（0 网络），订阅后端节流检测/手动检查落盘后的广播实时同步。
+  // 打开 AU 弹窗本身不触发任何联网检查。
+  useEffect(() => {
+    void useUpdateCache.getState().refreshLocal();
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    void listen<UpdateCacheSnapshot>("update-cache-changed", (e) => {
+      if (disposed) return;
+      useUpdateCache.getState().applySnapshot(e.payload);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
+      unsub = fn;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  }, []);
+
   // 把引擎挂到 window 上，便于在 devtools 里快速排查音频问题（例如 aurora.engine.el.volume）
   useEffect(() => {
+    if (!import.meta.env.DEV) return;
     (window as unknown as { aurora: unknown }).aurora = {
       engine,
       player: usePlayer,
@@ -550,6 +579,7 @@ export default function App() {
   useEffect(() => {
     const win = getCurrentWindow();
     let timer = 0;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     const save = async () => {
       try {
@@ -566,9 +596,11 @@ export default function App() {
         timer = window.setTimeout(() => void save(), 600);
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       });
     return () => {
+      disposed = true;
       window.clearTimeout(timer);
       unlisten?.();
     };
@@ -586,7 +618,11 @@ export default function App() {
   //    `app-close-requested` 事件，这里收到后 flush → quit。
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let disposed = false;
+    let closing = false;
     void listen("app-close-requested", () => {
+      if (closing) return;
+      closing = true;
       void (async () => {
         // 播放记忆：退出前把当前曲目与进度立刻写入设置（不等 3s 节流）
         try {
@@ -607,7 +643,7 @@ export default function App() {
         }
         // 听歌成就：退出前尽力把内存里的最新累计写盘
         try {
-          flushAchievementsNow();
+          await flushAchievementsNow();
         } catch {
           /* 失败不影响退出 */
         }
@@ -619,9 +655,13 @@ export default function App() {
         }
       })();
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   // ------------------------------------------------------------- 托盘菜单 / 隐藏到托盘
@@ -631,13 +671,15 @@ export default function App() {
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let unlistenHide: (() => void) | undefined;
+    let closeDisposed = false;
     void listen<string>("tray-control", (e) => {
       const s = usePlayer.getState();
       if (e.payload === "toggle") s.toggle();
       else if (e.payload === "prev") s.prev();
       else if (e.payload === "next") s.next();
     }).then((fn) => {
-      unlisten = fn;
+      if (closeDisposed) fn();
+      else unlisten = fn;
     });
     // 隐藏到托盘前：把防抖中的设置写盘（隐藏不退出，但下次崩了就没机会补写）
     void listen("app-hide-to-tray", () => {
@@ -660,9 +702,11 @@ export default function App() {
         /* ignore */
       }
     }).then((fn) => {
-      unlistenHide = fn;
+      if (closeDisposed) fn();
+      else unlistenHide = fn;
     });
     return () => {
+      closeDisposed = true;
       unlisten?.();
       unlistenHide?.();
     };
@@ -674,6 +718,7 @@ export default function App() {
 
   // ------------------------------------------------------------- 拖拽导入
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void getCurrentWindow()
       .onDragDropEvent((event) => {
@@ -687,6 +732,7 @@ export default function App() {
           void (async () => {
             const files: string[] = [];
             const locked: string[] = [];
+            let skippedNonAudio = 0;
             for (const path of paths) {
               // 🔴 先挑出平台加密格式。
               //    不挑的话它会落进 else 分支被当成文件夹导入 ——
@@ -698,9 +744,14 @@ export default function App() {
               }
               if (/\.(mp3|wav|flac|ogg|oga|opus|m4a|m4r|aac|mp4)$/i.test(path)) {
                 files.push(path);
+              } else if (/\.(jpe?g|png|webp|gif|bmp|ico|txt|lrc|srt|pdf|zip|rar|7z|exe|mp4|mkv|avi|mov)$/i.test(path)) {
+                skippedNonAudio++;
               } else {
                 await importFolder(path);
               }
+            }
+            if (skippedNonAudio > 0) {
+              toast.info(`已忽略 ${skippedNonAudio} 个非音频文件（支持导入音频文件或整个文件夹）`);
             }
             if (locked.length) {
               const hint = lockedAudioHint(locked);
@@ -711,9 +762,13 @@ export default function App() {
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [importFiles, importFolder]);
 
   // ------------------------------------------------------------- 禁用空白处右键菜单
@@ -749,6 +804,8 @@ export default function App() {
           target.tagName === "TEXTAREA" ||
           target.isContentEditable);
 
+      if (typing) return;
+
       if (e.ctrlKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
         void (async () => {
@@ -777,9 +834,12 @@ export default function App() {
         return;
       }
 
-      if (typing) return;
+      // 有弹窗打开时，空格/方向键留给弹窗内交互，不操控后台播放
+      const modalOpen = Boolean(document.querySelector('.dlg-panel[data-phase="in"], [role="dialog"][data-phase="in"]'));
+      if (modalOpen) return;
 
       if (e.code === "Space") {
+        if (target?.closest('button, [role="slider"], [type="range"]')) return;
         e.preventDefault();
         toggle();
       } else if (e.ctrlKey && e.key === "ArrowRight") {
@@ -812,15 +872,24 @@ export default function App() {
   // ------------------------------------------------------------- 歌词窗口握手
   const bridgeRef = useRef(false);
   useEffect(() => {
+    let disposed = false;
     const unsubs: Array<() => void> = [];
-    void listen("lyrics-ready", () => {
+    const track = (p: Promise<() => void>) =>
+      p.then((fn) => {
+        if (disposed) fn();
+        else unsubs.push(fn);
+      });
+    void track(listen("lyrics-ready", () => {
       usePlayer.getState().setLyricsWindowOpen(true);
       bridgeRef.current = true;
-    }).then((fn) => unsubs.push(fn));
-    void listen("lyrics-closed", () => {
+    }));
+    void track(listen("lyrics-closed", () => {
       usePlayer.getState().setLyricsWindowOpen(false);
-    }).then((fn) => unsubs.push(fn));
-    return () => unsubs.forEach((fn) => fn());
+    }));
+    return () => {
+      disposed = true;
+      unsubs.forEach((fn) => fn());
+    };
   }, []);
 
   return (

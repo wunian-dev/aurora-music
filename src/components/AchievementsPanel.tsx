@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Clock, Disc3, Flame, Sparkles, Trophy } from "lucide-react";
 import { Dialog } from "./ui/Dialog";
 import { cn } from "@/lib/utils";
@@ -16,6 +16,7 @@ import {
   isHiddenUnlocked,
   isAchievementUnread,
   isTierUnlocked,
+  EMPTY_DATA,
   tierHonor,
   type AchievementData,
   type Honor,
@@ -177,7 +178,7 @@ function Section({
 export function AchievementsPanel({ open, anchor, onClose }: Props) {
   const tick = useAchievements((s) => s.tick);
   const loaded = useAchievements((s) => s.loaded);
-  const data: AchievementData = snapshotData();
+  const data = useMemo<AchievementData>(() => (open ? snapshotData() : EMPTY_DATA), [open, tick]);
   void tick;
   void loaded;
 

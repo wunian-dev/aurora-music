@@ -85,6 +85,51 @@ fn remove_all(dir: &Path) {
     }
 }
 
+/// 把已校验好的临时音频安全落位为 `boot-theme.<ext>`。
+///
+/// 🔴 顺序铁律：先把新文件就位，再清理其它扩展名的旧文件。
+/// 旧实现先 `remove_all` 再 rename，一旦 rename 失败，旧主题音已被删光。
+fn replace_boot_file(dir: &Path, tmp: &Path, ext: &str) -> Result<PathBuf, String> {
+    let dest = dir.join(format!("{STEM}.{ext}"));
+    let cleanup_tmp = |e: String| {
+        let _ = std::fs::remove_file(tmp);
+        e
+    };
+    if let Err(first_err) = std::fs::rename(tmp, &dest) {
+        // 目标存在且系统 rename 未直接覆盖（例如正被占用）→ 先备份旧文件再替换，失败可还原
+        if dest.is_file() {
+            let old_bak = dir.join(format!("{STEM}.old.{ext}"));
+            let _ = std::fs::remove_file(&old_bak);
+            if std::fs::rename(&dest, &old_bak).is_ok() {
+                match std::fs::rename(tmp, &dest) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&old_bak);
+                    }
+                    Err(e2) => {
+                        let _ = std::fs::rename(&old_bak, &dest);
+                        return Err(cleanup_tmp(format!("保存失败：{e2}（已恢复原主题音）")));
+                    }
+                }
+            } else {
+                return Err(cleanup_tmp(format!("保存失败：{first_err}")));
+            }
+        } else {
+            return Err(cleanup_tmp(format!("保存失败：{first_err}")));
+        }
+    }
+
+    // 新文件已经就位，此时再清掉其它扩展名的旧文件（绝不动刚写好的 dest）
+    for other in ALLOWED_EXT {
+        if *other != ext {
+            let p = dir.join(format!("{STEM}.{other}"));
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(dest)
+}
+
 /// 数据目录。
 ///
 /// 🔴 由后端自己从 `AppHandle` 取，不接受前端传参 ——
@@ -123,11 +168,14 @@ pub fn boot_sound_src<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Option<Str
 /// - 时长不符 → 带上实际秒数和允许区间
 /// - 读写失败 → 带系统错误
 #[tauri::command]
-pub fn import_boot_sound<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    src: String,
-) -> Result<String, String> {
-    let src_path = Path::new(&src);
+pub async fn import_boot_sound(app: tauri::AppHandle, src: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || import_boot_sound_inner(&app, &src))
+        .await
+        .map_err(|e| format!("导入任务异常：{e}"))?
+}
+
+fn import_boot_sound_inner(app: &tauri::AppHandle, src: &str) -> Result<String, String> {
+    let src_path = Path::new(src);
     if !src_path.is_file() {
         return Err(format!("找不到文件：{src}"));
     }
@@ -164,21 +212,13 @@ pub fn import_boot_sound<R: tauri::Runtime>(
         ));
     }
 
-    let dir = data_dir(&app)?;
+    let dir = data_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
 
-    let dest = dir.join(format!("{STEM}.{ext}"));
-
-    // 先拷到 `.part`，成功后再改名。中途失败不会破坏已有的自定义音频。
-    let tmp = dir.join(format!("{STEM}.{ext}.part"));
+    // 先拷到临时文件（扩展名须为真实音频后缀以便读取），成功落位后再清其它格式
+    let tmp = dir.join(format!("{STEM}.tmp.{ext}"));
     std::fs::copy(src_path, &tmp).map_err(|e| format!("复制失败：{e}"))?;
-
-    // 改名到目标位置。若已有别的扩展名的旧文件，先清掉（换格式场景）。
-    remove_all(&dir);
-    std::fs::rename(&tmp, &dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("保存失败：{e}")
-    })?;
+    let dest = replace_boot_file(&dir, &tmp, &ext)?;
 
     crate::logger::log(&format!(
         "开场主题音已导入: {} · {:.1}s · {}",
@@ -208,31 +248,46 @@ pub fn clear_boot_sound<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(
 /// 校验口径与 `import_boot_sound` 完全一致（时长 3~20 秒、格式只收 wav），
 /// 失败返回可直接展示的中文原因。
 #[tauri::command]
-pub fn import_boot_sound_wav_b64<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
+pub async fn import_boot_sound_wav_b64(
+    app: tauri::AppHandle,
     data_url: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        import_boot_sound_wav_b64_inner(&app, &data_url)
+    })
+    .await
+    .map_err(|e| format!("导入任务异常：{e}"))?
+}
+
+fn import_boot_sound_wav_b64_inner(
+    app: &tauri::AppHandle,
+    data_url: &str,
 ) -> Result<String, String> {
     // 接受纯 base64 或 data:audio/wav;base64,... 形式
     let b64 = data_url
         .rsplit_once("base64,")
         .map(|(_, rest)| rest)
-        .unwrap_or(&data_url)
+        .unwrap_or(data_url)
         .trim();
     if b64.is_empty() {
         return Err("裁切后的音频为空".into());
+    }
+    // 20s 立体声 48kHz/16bit WAV 约 3.8MB（base64 约 5.1MB）；16MB base64 上限足够且防爆内存
+    if b64.len() > 16 * 1024 * 1024 {
+        return Err("音频数据过大（超过 16MB 编码上限）".into());
     }
 
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| format!("音频数据解码失败：{e}"))?;
+    if bytes.len() > 12 * 1024 * 1024 {
+        return Err("音频数据过大（超过 12MB）".into());
+    }
 
     // 必须在落盘前校验：先写临时文件，读出时长校验通过才改名替换。
-    // 🔴 临时文件后缀必须是 `.wav`：`lofty::Probe::open` 按**扩展名**识别格式，
-    //    用 `.wav.part` 会直接「读不出时长」。所以用 `boot-theme.tmp.wav`，
-    //    校验通过后再 rename 到 `boot-theme.wav`（校验失败时删掉临时文件，
-    //    不会破坏已有的自定义音频）。
-    let dir = data_dir(&app)?;
+    // 🔴 临时文件后缀必须是 `.wav`：`lofty::Probe::open` 按**扩展名**识别格式。
+    let dir = data_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
     let tmp = dir.join(format!("{STEM}.tmp.wav"));
     std::fs::write(&tmp, &bytes).map_err(|e| format!("写入失败：{e}"))?;
@@ -259,12 +314,7 @@ pub fn import_boot_sound_wav_b64<R: tauri::Runtime>(
         )));
     }
 
-    let dest = dir.join(format!("{STEM}.wav"));
-    remove_all(&dir);
-    std::fs::rename(&tmp, &dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("保存失败：{e}")
-    })?;
+    let dest = replace_boot_file(&dir, &tmp, "wav")?;
 
     crate::logger::log(&format!(
         "开场主题音已导入（裁切片段）: {} · {:.1}s · wav",
@@ -320,42 +370,84 @@ mod tests {
         assert!(find_existing(&dir).is_none(), "remove_all 应清空全部扩展名");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn replace_failure_keeps_previous_audio_and_success_cleans_other_ext() {
+        let dir = std::env::temp_dir().join(format!("aurora_boot_replace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_mp3 = dir.join("boot-theme.mp3");
+        std::fs::write(&old_mp3, b"OLD_MP3").unwrap();
+
+        // 临时源文件不存在 → rename 必失败 → 旧 mp3 原封不动
+        let missing_tmp = dir.join("boot-theme.tmp.wav");
+        assert!(replace_boot_file(&dir, &missing_tmp, "wav").is_err());
+        assert_eq!(std::fs::read(&old_mp3).unwrap(), b"OLD_MP3");
+
+        // 正常替换为 wav → 新文件就位后才删旧 mp3
+        std::fs::write(&missing_tmp, b"NEW_WAV").unwrap();
+        let dest = replace_boot_file(&dir, &missing_tmp, "wav").unwrap();
+        assert!(dest.ends_with("boot-theme.wav"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"NEW_WAV");
+        assert!(!old_mp3.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
 mod boundary_tests {
-    //! 用真实音频文件验证时长边界。
-    //! 测试文件由 ffmpeg 生成（见 .tmp-audio/），缺失时自动跳过 —— 
-    //! 不让单测依赖机器上装没装 ffmpeg。
+    //! 自包含测试：用运行时生成的 WAV / Ogg 字节验证格式与时长边界，永不依赖外部 `.tmp-audio` 跳过。
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(".tmp-audio")
-            .join(name)
+    fn write_wav(path: &Path, secs: u32) {
+        let rate: u32 = 8000;
+        let frames = rate * secs;
+        let data_len = frames * 2;
+        let mut buf = Vec::with_capacity(44 + data_len as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&rate.to_le_bytes());
+        buf.extend_from_slice(&(rate * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.resize(buf.len() + data_len as usize, 0);
+        std::fs::write(path, buf).unwrap();
     }
 
     #[test]
-    fn duration_reads_real_files() {
-        for (f, want) in [("exact-8s.mp3", 8.0), ("too-short.mp3", 2.0), ("too-long.mp3", 25.0)] {
-            let p = tmp(f);
-            if !p.is_file() {
-                eprintln!("跳过 {f}（测试音频不存在）");
-                continue;
-            }
-            let s = duration_seconds(&p).unwrap_or_else(|| panic!("{f} 读不出时长"));
-            assert!((s - want).abs() < 0.5, "{f} 期望约 {want}s，实际 {s}s");
+    fn duration_reads_self_contained_wav_files() {
+        let dir = std::env::temp_dir().join(format!("aurora_boot_boundary_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases = [
+            ("min.wav", MIN_SECONDS as u32, MIN_SECONDS),
+            ("short.wav", 1u32, 1.0f64),
+            ("max.wav", MAX_SECONDS as u32, MAX_SECONDS),
+        ];
+        for (name, secs, want) in cases {
+            let p = dir.join(name);
+            write_wav(&p, secs);
+            let got = duration_seconds(&p).expect("自生成 WAV 必须能读出时长");
+            assert!((got - want).abs() < 0.05, "{name} 期望 {want}s 实际 {got}s");
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn ogg_is_rejected_by_extension() {
-        let p = tmp("wrong-format.ogg");
-        if !p.is_file() {
-            eprintln!("跳过（测试音频不存在）");
-            return;
-        }
+        let dir = std::env::temp_dir().join(format!("aurora_boot_ogg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("sample.ogg");
+        std::fs::write(&p, b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        assert_eq!(ext_of(&p), "ogg");
         assert!(!ALLOWED_EXT.contains(&ext_of(&p).as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

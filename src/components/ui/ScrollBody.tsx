@@ -35,8 +35,23 @@ export function ScrollBody({
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
+    const observed = new Set<Element>();
+    const syncChildren = () => {
+      for (const child of Array.from(el.querySelectorAll("*"))) {
+        if (!observed.has(child)) {
+          observed.add(child);
+          ro.observe(child);
+        }
+      }
+      measure();
+    };
+    syncChildren();
+    // 不包额外 wrapper（保住调用方 space-y 等直接子选择器），改观察内部全部子元素尺寸变化
+    const mo = new MutationObserver(syncChildren);
+    mo.observe(el, { childList: true, subtree: true });
     el.addEventListener("scroll", measure, { passive: true });
     return () => {
+      mo.disconnect();
       ro.disconnect();
       el.removeEventListener("scroll", measure);
     };

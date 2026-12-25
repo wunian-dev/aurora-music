@@ -3,8 +3,8 @@
 //! - 左键单击托盘图标：显示并聚焦主窗口（`show_menu_on_left_click(false)`，左键不弹菜单）。
 //! - 播放控制菜单项只是把命令发回给主窗口前端（`tray-control` 事件），
 //!   由前端调 `usePlayer` 的 toggle/prev/next —— 播放状态本来就归前端管。
-//! - 「退出」与标题栏 X 一致：先发 `app-close-requested` 让前端 flush 写盘，
-//!   再走统一退出入口；同时起 800ms 看门狗，前端没响应也照样退，不留死进程。
+//! - 「退出」与标题栏 X 一致：先发 `app-close-requested` 让前端 flush 写盘并调 `quit`，
+//!   5s 内前端未发起退出才由看门狗兜底，不留死进程也不在写盘中途抢退。
 //!
 //! 🔴 关闭窗口到托盘的行为（`closeAction = "tray"`）在 `lib.rs` 的
 //!    `CloseRequested` 里处理（隐藏主窗口，不退出）。托盘只负责重新显示。
@@ -23,17 +23,10 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// 托盘「退出」：flush → quit，带 800ms 看门狗。
+/// 托盘「退出」：flush → 前端调 quit → 5s 未响应由看门狗兜底。
 fn quit_from_tray(app: &AppHandle) {
-    crate::logger::log("[托盘] 点击退出，已通知前端写盘");
-    let _ = app.emit("app-close-requested", ());
-    let handle = app.clone();
-    let _ = std::thread::Builder::new()
-        .name("aurora-tray-quit-watchdog".into())
-        .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            crate::shutdown::request_quit(&handle, "托盘退出（前端未响应，看门狗）");
-        });
+    crate::logger::log("[托盘] 点击退出，通知前端写盘并等待 quit");
+    crate::shutdown::request_flush_then_quit(app, "tray");
 }
 
 /// 启动时创建托盘图标（失败只写日志，不影响播放器运行）。

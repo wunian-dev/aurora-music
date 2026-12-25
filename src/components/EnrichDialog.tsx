@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { invalidateLocalCover } from "@/lib/cover";
+import { useApp } from "@/store/app";
 import type {
   EnrichApplyItem,
   EnrichCandidate,
@@ -80,9 +82,15 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
   // 「正在匹配」和「正在写入」才算忙；apply 阶段平时是可以点按钮的
   const busy = scanning || (phase === "match" && !matched) || writing;
   const unlisten = useRef<(() => void) | null>(null);
+  const genRef = useRef(0);
+  const cancelAndClose = () => {
+    genRef.current += 1;
+    onClose();
+  };
 
   // 每次打开都从「扫描」重新来，避免上一次的残留结果骗人
   useEffect(() => {
+    genRef.current += 1;
     if (!open) return;
     setPhase("scan");
     setScan(null);
@@ -119,10 +127,12 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
   }, [open]);
 
   const doScan = async () => {
+    const gen = ++genRef.current;
     setScanning(true);
     setResult(null);
     try {
       const res = await api.enrichScan({ ids, want, overwrite });
+      if (gen !== genRef.current) return;
       setScan(res);
       if (res.items.length === 0) {
         toast.info(
@@ -134,16 +144,17 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
       } else {
         setPhase("match");
         // 扫描完立刻匹配：用户点「扫描缺项」本意就是要结果，多一次点击没意义
-        void doMatch(res.items.map((i) => i.id));
+        void doMatch(res.items.map((i) => i.id), gen);
       }
     } catch (e) {
-      toast.error(`扫描失败：${e}`);
+      if (gen === genRef.current) toast.error(`扫描失败：${e}`);
     } finally {
-      setScanning(false);
+      if (gen === genRef.current) setScanning(false);
     }
   };
 
-  const doMatch = async (overrideIds?: string[]) => {
+  const doMatch = async (overrideIds?: string[], inheritGen?: number) => {
+    const gen = inheritGen ?? genRef.current;
     const idsToMatch = overrideIds ?? scan?.items.map((i) => i.id) ?? [];
     if (idsToMatch.length === 0) return;
     setPhase("match");
@@ -153,18 +164,20 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
     setExpanded(new Set());
     try {
       const res = await api.enrichRun(idsToMatch, want, overwrite, []);
+      if (gen !== genRef.current) return;
       setMatched(true);
       setMatches(res.matches);
       // 默认只勾高置信度且确实有东西可写的
       setChosen(
         new Set(
           res.matches
-            .filter((m) => m.confidence === "high" && (m.willWriteLyric || m.willWriteCover))
+            .filter((m) => m.confidence === "high" && (m.willWriteLyric || m.willWriteCover || want.tag))
             .map((m) => m.id)
         )
       );
       setPhase("apply");
     } catch (e) {
+      if (gen !== genRef.current) return;
       toast.error(`匹配失败：${e}`);
       setPhase("scan");
     }
@@ -177,7 +190,7 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
   };
 
   /** 候选上是否可写词 / 图（按 want + 候选自身能力算） */
-  const candidateWillWrite = (m: EnrichMatch, c: EnrichCandidate | null) => {
+  const candidateWillWrite = (_m: EnrichMatch, c: EnrichCandidate | null) => {
     if (!c) return { lyric: false, cover: false };
     return {
       lyric: want.lyric && c.hasLyric,
@@ -186,6 +199,7 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
   };
 
   const doApply = async () => {
+    const gen = ++genRef.current;
     const picks = matches.filter((m) => chosen.has(m.id));
     if (picks.length === 0) {
       toast.info("还没有勾选任何一项");
@@ -212,14 +226,21 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
         overwrite,
         payload
       );
+      // 写入了封面/标签：失效本地封面缓存并立即刷新曲库快照（即使弹窗已关也刷新数据层）
+      const idSet = new Set(payload.map((p) => p.id));
+      for (const s of useApp.getState().songs) {
+        if (idSet.has(s.id) && s.filepath) invalidateLocalCover(s.filepath);
+      }
+      void api.snapshot().then((snap) => useApp.getState().applySnapshot(snap)).catch(() => {});
+      if (gen !== genRef.current) return;
       setResult({ ok: res.applied.ok, failed: res.applied.failed });
       setPhase("done");
       if (res.applied.ok > 0) toast.success(`已补全 ${res.applied.ok} 首`);
       if (res.applied.failed > 0) toast.error(`${res.applied.failed} 首写入失败`);
     } catch (e) {
-      toast.error(`写入失败：${e}`);
+      if (gen === genRef.current) toast.error(`写入失败：${e}`);
     } finally {
-      setWriting(false);
+      if (gen === genRef.current) setWriting(false);
     }
   };
 
@@ -273,7 +294,7 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
           const c = candidateOf(m);
           if (!c) return false;
           const w = candidateWillWrite(m, c);
-          if (!(w.lyric || w.cover)) return false;
+          if (!(w.lyric || w.cover || want.tag)) return false;
           return c.confidence !== "none";
         })
         .map((m) => m.id),
@@ -319,7 +340,7 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
           </span>
           {phase === "scan" && (
             <>
-              <Button variant="ghost" size="sm" disabled={busy} onClick={onClose}>
+              <Button variant="ghost" size="sm" onClick={cancelAndClose} title={busy ? "停止等待并关闭窗口（已在后台执行的写入会完成，迟到结果不再写入界面）" : undefined}>
                 取消
               </Button>
               <Button
@@ -335,7 +356,7 @@ export function EnrichDialog({ open, onClose, ids, want: initialWant }: Props) {
           )}
           {phase === "match" && !matched && (
             <>
-              <Button variant="ghost" size="sm" disabled={false} onClick={onClose}>
+              <Button variant="ghost" size="sm" onClick={cancelAndClose} title="停止等待并关闭窗口，迟到结果不再写入界面">
                 取消
               </Button>
               <Button variant="accent" size="sm" disabled>
@@ -644,6 +665,8 @@ function CandidateCard({
   onSelect(): void;
 }) {
   const dt = Math.round(c.durationDeltaMs / 1000);
+  const [imgErr, setImgErr] = useState(false);
+  useEffect(() => setImgErr(false), [c.coverUrl]);
   return (
     <button
       type="button"
@@ -659,16 +682,14 @@ function CandidateCard({
           selected ? "border-[var(--accent)] bg-[var(--accent)]" : "border-ink-3/40"
         )}
       />
-      {c.coverUrl ? (
+      {c.coverUrl && !imgErr ? (
         <img
           src={c.coverUrl}
           alt=""
           className="h-9 w-9 shrink-0 rounded-[5px] object-cover"
           loading="lazy"
           referrerPolicy="no-referrer"
-          onError={(e) => {
-            (e.currentTarget as HTMLImageElement).style.display = "none";
-          }}
+          onError={() => setImgErr(true)}
         />
       ) : (
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[5px] bg-white/60 text-ink-3/60">

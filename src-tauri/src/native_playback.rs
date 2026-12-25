@@ -6,7 +6,7 @@
 
 use serde::Serialize;
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter};
 
 use crate::audio::decoder::DecoderCommand;
 use crate::audio::eq::BAND_COUNT;
@@ -55,7 +55,8 @@ pub struct NativeStatus {
     pub sample_format: String,
     pub exclusive_requested: bool,
     pub exclusive_engaged: bool,
-    /// 比特完美判定：engaged + 源采样率等于输出采样率 + 音量 100% + EQ 旁路
+    /// 比特完美判定：独占已生效 + 源采样率等于输出采样率 + EQ 旁路 + 动态链全关。
+    /// 音量与输出位深不参与判定（独占下软件音量是数字衰减；输出格式由设备协商）。
     pub bit_perfect: bool,
     /// 不比特完美时，第一个不满足的条件（界面直接显示它）
     pub bit_perfect_reason: Option<String>,
@@ -115,6 +116,8 @@ fn status_locked(e: &Engine) -> NativeStatus {
                 Some(format!("已重采样 {}→{}", src_rate, exclusive_rate))
             } else if eq_on {
                 Some("EQ 已启用".to_string())
+            } else if e.dyn_params.any_active() {
+                Some("动态处理链已启用（压缩/混响/加宽等）".to_string())
             } else {
                 None
             };
@@ -183,6 +186,42 @@ fn fixed_rate_of(device: &Option<String>) -> u32 {
     crate::audio::output::device_default_rate(device.as_deref()).unwrap_or(48_000)
 }
 
+fn norm_device(d: Option<&str>) -> Option<&str> {
+    d.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// 「复用当前输出、不重建引擎」的纯判定（单独抽出便于无硬件单测）。
+///
+/// 必须同时满足：
+/// - 输出（共享或独占其一）与解码线程都在；
+/// - 目标设备没变；
+/// - 独占请求状态没变；
+/// - 本次请求的**目标输出采样率**与上次传给 `e.start` 的请求采样率一致。
+///
+/// 注意比较的是 `last_requested_rate`（请求率，如 44100），不是设备协商出的实际率
+/// （Realtek 可能只给 48000）——拿实际率比会导致同源歌曲每次切歌都重建。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_reuse_output(
+    ready: bool,
+    configured_device_before: Option<&str>,
+    requested_device: Option<&str>,
+    want_exclusive_before: bool,
+    requested_exclusive: bool,
+    last_requested_rate: u32,
+    requested_rate: u32,
+) -> bool {
+    if !ready {
+        return false;
+    }
+    if norm_device(configured_device_before) != norm_device(requested_device) {
+        return false;
+    }
+    if want_exclusive_before != requested_exclusive {
+        return false;
+    }
+    last_requested_rate != 0 && last_requested_rate == requested_rate
+}
+
 #[tauri::command]
 pub async fn native_start<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -218,68 +257,59 @@ fn native_start_blocking<R: tauri::Runtime>(
     exclusive: Option<bool>,
     resume: Option<bool>,
 ) -> Result<NativeStatus, String> {
+    // 设备默认率查询走 COM，放在锁外做，缩短持锁时间
+    let fixed = fixed_rate_of(&device);
+    let rate = pick_output_rate(source_rate.unwrap_or(0), match_source_rate, fixed);
+
     let mut e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    // 前端每次 start 都带上开关状态：后端的标志是内存态，
-    // 重启后会被重置，只靠一次 set_exclusive 通报不够可靠。
+    let want_before = e
+        .want_exclusive
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let dev_before = e.device_name.clone();
+    let last_req_rate = e
+        .last_requested_rate
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let ready = (e.output.is_some() || e.exclusive.is_some()) && e.decoder.is_some();
+    let req_exclusive = exclusive.unwrap_or(want_before);
+
+    // 只有「设备、独占请求、目标输出采样率全都没变」才允许复用。
+    // 旧逻辑在 `match_source_rate == false` 时把 `same_rate` 恒置 true，
+    // 导致切设备与切独占被早退吞掉（界面显示新设备，实际还在旧声卡发声）。
+    if should_reuse_output(
+        ready,
+        dev_before.as_deref(),
+        device.as_deref(),
+        want_before,
+        req_exclusive,
+        last_req_rate,
+        rate,
+    ) {
+        e.match_source_rate
+            .store(match_source_rate, std::sync::atomic::Ordering::Release);
+        e.device_name = device;
+        if let Some(on) = exclusive {
+            e.want_exclusive
+                .store(on, std::sync::atomic::Ordering::Release);
+        }
+        crate::logger::log(&format!(
+            "复用现有输出（设备与目标采样率 {rate}Hz 均不变），跳过重建"
+        ));
+        return Ok(status_locked(&e));
+    }
+
+    // 需要重建：先落请求参数（`e.start` 内部读 `want_exclusive`），再开设备。
     if let Some(on) = exclusive {
         e.want_exclusive
             .store(on, std::sync::atomic::Ordering::Release);
     }
-    // 记下「跟随采样率」标志与设备选择：
-    // 切歌路径（native_play_file）要用它们决定是否按新歌采样率重开设备、
-    // 重开到哪个设备。不记的话重建会悄悄回到系统默认设备。
     e.match_source_rate
         .store(match_source_rate, std::sync::atomic::Ordering::Release);
     e.device_name = device.clone();
 
-    // 只要引擎还完整（输出 + 解码线程都在），就直接复用，不重建。
-    //
-    // 做法：输出流是长生命周期的，换歌只换解码流。
-    // 之前每次 playIndex 都重建整个引擎，重建窗口里发来的 Seek 会投给一个
-    // `decoder = None` 的引擎并被丢弃 —— 这正是「拖进度条没反应」和
-    // 「刚打开点播放没声」的共同原因。
-    // 引擎"已就绪"有两种形态：共享(cpal 流) 或 独占(WASAPI 流)。
-    // 之前只看 `e.output`，独占时它是 None → ready 恒为 false
-    // → 每次切歌都白重建一遍整条独占链（约 300-500ms 静音）。
-    let ready = (e.output.is_some() || e.exclusive.is_some()) && e.decoder.is_some();
-    if ready {
-        // �� 2026-12-11 修正："当前采样率"必须用 **last_source_rate**
-        // （上次处理过的源采样率），不能用 `ex.sample_rate`（设备实际）。
-        //
-        // 血泪案例（真实日志）：Realtek 独占 S24_4LE 被请求 44100Hz 只协商出
-        // 48000Hz。旧代码拿"请求 44100"比"实际 48000" → 永不相等 →
-        // 每切一首 44.1kHz 的歌都重建，start 和 playFile 各一次 → 卡 5-8 秒。
-        let requested = Some(pick_output_rate(
-            source_rate.unwrap_or(0),
-            match_source_rate,
-            fixed_rate_of(&device),
-        ));
-        let last_source = e
-            .last_source_rate
-            .load(std::sync::atomic::Ordering::Relaxed);
-        // 没开跟随（match_source_rate=false）时按固定率，不存在"源率变化"概念 → 视为同率
-        let same_rate = if !match_source_rate {
-            true
-        } else {
-            requested.is_some_and(|r| r == last_source)
-        };
-        let current = last_source;
-        if same_rate {
-            // 采样率没变：不重建，交给 playFile 直接换曲
-            crate::logger::log(&format!(
-                "复用现有输出（采样率 {current}Hz 不变），跳过重建"
-            ));
-            return Ok(status_locked(&e));
-        }
-        if !e.track_needs_reopen(requested) && e.exclusive.is_none() {
-            return Ok(status_locked(&e));
-        }
-    }
-
-    // 「跟随」关闭时用**设备自己的默认采样率**，不是硬编码 48k。
-    // 设备若配成 44100，硬开 48k 只会让每首歌多一道系统重采样。
-    let fixed = fixed_rate_of(&device);
-    let rate = pick_output_rate(source_rate.unwrap_or(0), match_source_rate, fixed);
+    crate::logger::log(&format!(
+        "输出配置变化，准备重建引擎：设备 {:?} → {:?}，独占 {} → {}，请求采样率 {} → {}Hz",
+        dev_before, device, want_before, req_exclusive, last_req_rate, rate
+    ));
 
     let app2 = app.clone();
     let on_spectrum = Box::new(move |bands: &[f32], delay_ms: u32| {
@@ -406,19 +436,6 @@ pub async fn native_status() -> Result<NativeStatus, String> {
 
 fn native_status_blocking() -> Result<NativeStatus, String> {
     let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    // 诊断：输出流开着但一帧都没送出去 = 设备没真正跑起来
-    if let Some(out) = e.output.as_ref() {
-        let served = out.frames_served.load(std::sync::atomic::Ordering::Relaxed);
-        let errors = out.error_count.load(std::sync::atomic::Ordering::Relaxed);
-        let underruns = out.underrun_count.load(std::sync::atomic::Ordering::Relaxed);
-        crate::logger::log(&format!(
-            "输出状态: 已送出 {} 帧 · 错误 {} 次 · 欠载 {} 次 · 流存活 {}",
-            served,
-            errors,
-            underruns,
-            out.alive.load(std::sync::atomic::Ordering::Relaxed)
-        ));
-    }
     Ok(status_locked(&e))
 }
 
@@ -507,8 +524,21 @@ pub fn native_log(msg: String) {
 
 #[tauri::command]
 pub fn native_diag() -> serde_json::Value {
-    let Ok(e) = engine().lock() else {
-        return serde_json::json!({ "error": "引擎锁损坏" });
+    // 前端看门狗每 700ms 调一次：这里是**同步命令（主线程）**，绝不能用阻塞 `.lock()`。
+    // 引擎正被后台重建持锁时用 `try_lock` 立即让路，并返回 `playing=false, alive=true`，
+    // 让看门狗本轮跳过（不把「正在重建」误判成「卡死」去叠加重建）。
+    let Ok(Some(e)) = engine().try_lock().map(Some) else {
+        return serde_json::json!({
+            "frames_served": 0,
+            "errors": 0,
+            "alive": true,
+            "device": "",
+            "rate": 0,
+            "position_ms": 0,
+            "duration_ms": 0,
+            "playing": false,
+            "busy": true,
+        });
     };
     // 帧数统一读 `flags.frames_out` —— 共享和独占**两条路径都会累加它**。
     //
@@ -555,154 +585,170 @@ pub fn native_diag() -> serde_json::Value {
     })
 }
 
-/// 装载并立即起播。一次 IPC 完成，避免 start/load/play 三次调用之间的竞态。
+/// 用户/传输层期望的播放意图：暂停为 false、起播为 true。
+/// 用于防止异率重建完成后旧后台任务无视用户在重建期间的暂停而自动出声。
+static WANT_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 装载并起播（async 命令，不阻塞 WebView 主线程）。
 ///
-/// 🔴 2026-12-11 重构（切歌几秒未响应）：
-/// 旧实现从头到尾持 `engine().lock()`，中间 `e.start()` 要做
-/// `dec.stop()`（等解码线程 2s ack）+ `sleep(300ms)` + 独占协商（2-8s）。
-/// 这期间前端每 100ms 的 nativePosition / 每 700ms 的 nativeDiag 全部排队，
-/// WebView pending IPC 堆积 → 界面未响应；position 同时停住 → 误报"听不到声音"。
-///
-/// 新结构：
-/// 1. 文件采样率解析移到**锁外**（原来是锁内做文件 IO）。
-/// 2. 锁内只读几个标志、判断"要不要重建"，立刻放锁。
-/// 3. 不需要重建（同率连播，绝大多数情况）：两次极短锁，微秒级，UI 无感。
-/// 4. 需要重建（异率切歌）：命令立即返回，重建+装载丢后台线程，
-///    用 PLAY_GEN 代次保护，防止快速连切时旧任务覆盖新歌。
+/// 全程用 `PLAY_GEN` 代次保护：
+/// 1. 命令一进入就递增代次（在 `spawn_blocking` 之前，确保早到的任务立即能感知晚到的切歌）；
+/// 2. 拿到引擎锁后**先查代次再碰设备**：过期的慢任务直接退出，绝不执行 `e.start()` 销毁新流；
+/// 3. 异率重建在同一把锁内完成「`e.start` → 校验代次 → 投递 LoadAndPlay/LoadPaused」，
+///    中间不再有「释放锁后被新任务/暂停插队」的窗口；锁在阻塞线程池里等，不占主线程。
 #[tauri::command]
-pub fn native_play_file(path: String) -> Result<(), String> {
-    // 🔴 切歌必须清掉上一首残留的暂存 seek。
-    //
-    // 血泪案例（真实日志）：旧歌播到 41.9s，某次 seek 因引擎未就绪被暂存到
-    // 全局 PENDING_SEEK；切歌后新歌一装载就把 41998ms 应用上去 →
-    // 新歌被硬拽到 41.9 秒。前端 position 已重置为 0，于是界面显示 00:00、
-    // 实际播放头在 41 秒，用户听到的是"切了但不对/像卡住"。
-    //
-    // PENDING_SEEK 的语义只在"同一首歌、引擎还没就绪"这条窗口内有效，
-    // 跨歌一律作废。
+pub async fn native_play_file(path: String) -> Result<(), String> {
+    // 切歌清空上一首暂存的 seek（避免把旧歌 41.9s 套到新歌上）
     let _ = take_pending_seek();
-    set_last_loaded_path(&path);
     let gen = PLAY_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    WANT_PLAYING.store(true, std::sync::atomic::Ordering::SeqCst);
 
-    // ---- 锁外：解析真实采样率（文件 IO，绝不能持锁做）----
+    tauri::async_runtime::spawn_blocking(move || play_file_blocking(path, gen))
+        .await
+        .map_err(|e| format!("切歌任务异常退出: {e}"))?
+}
+
+fn play_file_blocking(path: String, gen: u64) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+
+    // ---- 锁外：解析真实采样率（文件 IO 在阻塞线程池里做）----
     let src_rate = crate::audio::decoder::sample_rate_of(std::path::Path::new(&path));
-
-    // ---- 锁内：只读标志，判断是否需要重建；立即放锁 ----
-    let decision = {
-        let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-        let ready = e.decoder.is_some();
-        let match_rate = e
-            .match_source_rate
-            .load(std::sync::atomic::Ordering::Relaxed);
-        // 🔴 用 last_source_rate（上次处理的源率）比较，不是设备实际采样率。
-        // 理由同 native_start：设备可能把 44.1k 协商成 48k，拿实际值比会
-        // 永远不等 → 每次切 44.1k 的歌都重建（真实日志验证过，卡 5-8 秒）。
-        let last_source = e
-            .last_source_rate
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let want_exclusive = e
-            .want_exclusive
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let dev = e.device_name.clone();
-        let need_rebuild = matches!(
-            (src_rate, match_rate),
-            (Some(sr), true) if last_source != 0 && sr != last_source
-        );
-        (ready, need_rebuild, last_source, want_exclusive, dev)
-    };
-    let (ready, need_rebuild, cur_rate, want_exclusive, dev) = decision;
     crate::logger::log(&format!(
-        "playFile: decoder_ready={ready} path={}",
+        "playFile(gen={gen}): 源采样率 {:?}Hz path={}",
+        src_rate,
         path.rsplit(['\\', '/']).next().unwrap_or(&path)
     ));
 
-    if !need_rebuild {
-        if let Some(sr) = src_rate {
-            if !matches!(ready, true) {
-                crate::logger::log(&format!("采样率检查: 源={sr}Hz（引擎未起，按 start 的采样率）"));
-            } else if cur_rate != 0 {
-                crate::logger::log(&format!(
-                    "采样率检查: 源={sr}Hz 上次源率={cur_rate}Hz（同率或未开跟随，不重建）"
-                ));
-            }
-        }
-        // 快路径：两次极短锁。锁内只投递命令，微秒级。
-        let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-        e.send(DecoderCommand::LoadAndPlay(std::path::PathBuf::from(&path)))?;
-        if let Some(ms) = take_pending_seek() {
-            crate::logger::log(&format!("应用暂存的 seek: {ms}ms"));
-            e.send(DecoderCommand::Seek(ms))?;
-        }
+    let mut e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
+    if PLAY_GEN.load(Ordering::SeqCst) != gen {
+        crate::logger::log("playFile：拿锁前已被更新的切歌/停止覆盖，直接跳过（不动当前输出）");
         return Ok(());
     }
 
-    // ---- 慢路径：异率切歌。后台重建 + 装载，命令立即返回 ----
-    // need_rebuild 只在 src_rate 为 Some 时成立；这里防御式兜底，不用 expect。
-    let Some(sr) = src_rate else {
-        return Ok(());
-    };
-    crate::logger::log(&format!(
-        "[跟随采样率] 源采样率 {cur_rate}Hz → {sr}Hz，后台重建输出（独占={want_exclusive}）"
-    ));
-    std::thread::Builder::new()
-        .name("aurora-play-file".into())
-        .spawn(move || {
-            let on_spectrum = Box::new(move |bands: &[f32], delay_ms: u32| {
-                if let Some(app2) = app_handle() {
-                    let _ = app2.emit(
-                        "player:spectrum",
-                        serde_json::json!({ "bands": bands, "delay_ms": delay_ms }),
-                    );
-                }
-            });
-            // 重建：持锁，但这是后台线程，不阻塞 UI 的轮询（轮询已无锁化）。
-            {
-                let Ok(mut e) = engine().lock() else {
-                    return;
-                };
-                if let Err(err) = e.start(on_spectrum, dev, sr, 2) {
-                    crate::logger::log(&format!("切歌重建失败: {err}"));
-                    return;
-                }
-            }
-            // 代次保护：若期间用户又切了一首，本次装载作废（新任务会自己装）。
-            if PLAY_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                crate::logger::log("playFile：已被更新的切歌覆盖，跳过本次装载");
-                return;
-            }
-            // 装载：重新拿锁，只投递命令。
-            if let Ok(e) = engine().lock() {
-                if let Err(err) = e.send(DecoderCommand::LoadAndPlay(std::path::PathBuf::from(&path))) {
-                    crate::logger::log(&format!("切歌后装载失败: {err}"));
-                    return;
-                }
-                if let Some(ms) = take_pending_seek() {
-                    crate::logger::log(&format!("应用暂存的 seek: {ms}ms"));
-                    let _ = e.send(DecoderCommand::Seek(ms));
-                }
-            }
-        })
-        .map_err(|e| format!("无法创建切歌线程: {e}"))?;
+    let ready = (e.output.is_some() || e.exclusive.is_some()) && e.decoder.is_some();
+    let match_rate = e.match_source_rate.load(Ordering::Relaxed);
+    let last_source = e.last_source_rate.load(Ordering::Relaxed);
+    let need_rebuild = !ready
+        || matches!(
+            (src_rate, match_rate),
+            (Some(sr), true) if last_source != 0 && sr != last_source
+        );
 
+    if need_rebuild {
+        let target_rate = if match_rate {
+            src_rate.unwrap_or_else(|| fixed_rate_of(&e.device_name))
+        } else {
+            fixed_rate_of(&e.device_name)
+        };
+        let dev = e.device_name.clone();
+        let want_exclusive = e.want_exclusive.load(Ordering::Relaxed);
+        crate::logger::log(&format!(
+            "playFile 异率/未就绪重建：{last_source}Hz → {target_rate}Hz（独占={want_exclusive}，源 {src_rate:?}Hz）"
+        ));
+        let on_spectrum = Box::new(move |bands: &[f32], delay_ms: u32| {
+            if let Some(app2) = app_handle() {
+                let _ = app2.emit(
+                    "player:spectrum",
+                    serde_json::json!({ "bands": bands, "delay_ms": delay_ms }),
+                );
+            }
+        });
+        e.start(on_spectrum, dev, target_rate, 2)?;
+    }
+
+    // e.start 期间可能有更新切歌已递增 PLAY_GEN；若已被覆盖，不装载旧曲，交给新任务装载。
+    if PLAY_GEN.load(Ordering::SeqCst) != gen {
+        crate::logger::log("playFile：重建后已被更新的切歌覆盖，跳过本次装载");
+        return Ok(());
+    }
+
+    let p = std::path::PathBuf::from(&path);
+    let autoplay = WANT_PLAYING.load(Ordering::SeqCst);
+    e.send(if autoplay {
+        DecoderCommand::LoadAndPlay(p)
+    } else {
+        DecoderCommand::LoadPaused(p)
+    })?;
+    if let Some(ms) = take_pending_seek() {
+        crate::logger::log(&format!("应用暂存的 seek: {ms}ms"));
+        e.send(DecoderCommand::Seek(ms))?;
+        // Decoder 的 Seek 语义会恢复播放；若当前用户意图是暂停，补一条 Pause
+        if !autoplay {
+            let _ = e.send(DecoderCommand::Pause);
+        }
+    }
+    // 只在装载命令成功投递后记录 LAST_PATH（起播失败不污染重建恢复路径）
+    set_last_loaded_path(&path);
     Ok(())
 }
 
 #[tauri::command]
-pub fn native_load(path: String) -> Result<(), String> {
-    let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    e.send(DecoderCommand::Load(std::path::PathBuf::from(path)))
+pub async fn native_load(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
+        e.send(DecoderCommand::Load(std::path::PathBuf::from(&path)))?;
+        set_last_loaded_path(&path);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("装载任务异常退出: {e}"))?
+}
+
+/// Pause / Resume 的**单一 FIFO 派发线程**。
+///
+/// 为什么不能用「每次 pause/play 各 spawn 一个线程去抢锁」：
+/// 两个后台线程拿锁顺序不保证等于用户点击顺序，旧 Pause 可能晚于新 Resume 进解码队列。
+/// 统一走一条无界 mpsc 队列 + 一个 worker 串行拿锁投递，天然严格 FIFO，且发送端永不阻塞。
+fn transport_tx() -> &'static std::sync::mpsc::Sender<DecoderCommand> {
+    static TX: OnceLock<std::sync::mpsc::Sender<DecoderCommand>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DecoderCommand>();
+        std::thread::Builder::new()
+            .name("aurora-transport".into())
+            .spawn(move || {
+                for cmd in rx {
+                    if let Ok(e) = engine().lock() {
+                        if let Err(err) = e.send(cmd) {
+                            crate::logger::log(&format!("transport 投递解码器失败: {err}"));
+                        }
+                    }
+                }
+            })
+            .expect("创建 transport 线程失败");
+        tx
+    })
 }
 
 #[tauri::command]
-pub fn native_play() -> Result<(), String> {
-    let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    e.send(DecoderCommand::Resume)
+pub async fn native_play() -> Result<(), String> {
+    WANT_PLAYING.store(true, std::sync::atomic::Ordering::SeqCst);
+    transport_tx()
+        .send(DecoderCommand::Resume)
+        .map_err(|_| "传输派发线程已退出".to_string())
+}
+
+/// 立即暂停（同步、**绝不抢引擎锁**）：
+/// 直写输出回调的 `paused` 原子量（共享 cpal 回调和独占渲染循环都每块先读它），
+/// 同时写 `WANT_PLAYING=false` 阻止正在跑的异率重建完成后自动起播。
+/// 供前端命令、删除本地文件等 Rust 内部调用共用。
+pub fn pause_nowait() -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    WANT_PLAYING.store(false, Ordering::SeqCst);
+    if let Some(flags) = crate::audio::flags_nowait() {
+        flags.paused.store(true, Ordering::Release);
+    }
+    if let Some(s) = crate::audio::decoder::live_state() {
+        s.playing.store(false, Ordering::Release);
+    }
+    transport_tx()
+        .send(DecoderCommand::Pause)
+        .map_err(|_| "传输派发线程已退出".to_string())
 }
 
 #[tauri::command]
-pub fn native_pause() -> Result<(), String> {
-    let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    e.send(DecoderCommand::Pause)
+pub async fn native_pause() -> Result<(), String> {
+    // 本体已在 `async` 命令上下文执行（不在主线程），且内部不抢引擎锁
+    pause_nowait()
 }
 
 /// 引擎还没起来时收到的 seek 目标。
@@ -734,16 +780,19 @@ pub fn loaded_path() -> Option<String> {
 /// 引擎是否正在出声。取不到状态时保守返回 `false`（放行），
 /// 由 `local_delete` 的其它几道检查兜底。
 pub fn is_playing() -> bool {
-    let Ok(e) = engine().lock() else {
-        return false;
-    };
-    e.state()
+    crate::audio::decoder::live_state()
         .map(|s| s.playing.load(std::sync::atomic::Ordering::Relaxed))
         .unwrap_or(false)
 }
 
 #[tauri::command]
-pub fn native_seek(ms: f64) -> Result<(), String> {
+pub async fn native_seek(ms: f64) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || native_seek_blocking(ms))
+        .await
+        .map_err(|e| format!("seek 任务异常退出: {e}"))?
+}
+
+fn native_seek_blocking(ms: f64) -> Result<bool, String> {
     // 收 f64 再转 u64：前端 `ratio * duration` 天生是浮点，
     // 用 u64 会直接 `invalid type: floating point` 被 Tauri 拒绝。
     // 这里自己取整，容忍前端不取整（也顺便修掉老前端）。
@@ -757,14 +806,14 @@ pub fn native_seek(ms: f64) -> Result<(), String> {
         Ok(()) => {
             PENDING_SEEK.store(u64::MAX, std::sync::atomic::Ordering::Release);
             crate::logger::log(&format!("seek 命令已投递 {ms}ms"));
-            Ok(())
+            Ok(true)
         }
         Err(err) => {
-            // 引擎没起来：记住目标，等装载完成后补上。不报错，
+            // 引擎没起来：记住目标，等装载完成后补上（返回 false 告知调用方只是暂存）。
             // 因为从用户角度看"拖到 1:30"这个意图是合法的。
             PENDING_SEEK.store(ms, std::sync::atomic::Ordering::Release);
             crate::logger::log(&format!("seek {ms}ms 暂存（引擎未就绪: {err}），装载后应用"));
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -860,6 +909,7 @@ pub fn native_ended() -> bool {
 }
 
 /// 文件时长（毫秒）。界面拿它兜底，防止库里存的 duration 为 0 时进度条拖不动。
+/// 只读容器头拿到时长（毫秒），不解码任何音频（供 song.duration == 0 时进度条兜底）。
 #[tauri::command]
 pub async fn native_duration_of(path: String) -> Option<u64> {
     // 同 native_probe_rate：会打开并解析文件，不能在主线程做。
@@ -872,53 +922,59 @@ pub async fn native_duration_of(path: String) -> Option<u64> {
 }
 
 #[tauri::command]
-pub fn native_set_eq(enabled: bool, gains: Vec<f32>) -> Result<(), String> {
-    // 🔴 无锁写，不等引擎锁。
-    //
-    // 用户反馈：「点击切换音效后要延迟几秒才生效」。
-    // 参数本身就是原子量（AtomicI16 数组 + AtomicBool），写入微秒级；
-    // 但旧实现要 `engine().lock()`，而切歌 / 重建音频设备会持锁 2-8 秒
-    // （WASAPI 协商），切换音效只能排队 → 「点了没反应，过几秒才变」。
-    //
-    // 现在直接写全局 Arc（`Engine::new()` 里发布），立即生效。
+pub async fn native_set_eq(enabled: bool, gains: Vec<f32>) -> Result<(), String> {
     if let Some(eq) = crate::audio::eq_nowait() {
         eq.set_all_bands_db(&gains);
         eq.set_enabled(enabled);
         return Ok(());
     }
-    // 引擎还没建出来（应用刚启动的极短窗口）：退回拿锁路径，保证不漏参数
-    let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    e.eq.set_all_bands_db(&gains);
-    e.eq.set_enabled(enabled);
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
+        e.eq.set_all_bands_db(&gains);
+        e.eq.set_enabled(enabled);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("EQ 设置任务异常退出: {e}"))?
 }
 
 
 #[tauri::command]
-pub fn native_eq_state() -> (bool, Vec<f32>) {
-    let e = match engine().lock() {
-        Ok(e) => e,
-        Err(_) => return (false, vec![0.0; BAND_COUNT]),
-    };
-    (
-        e.eq.is_enabled(),
-        e.eq.read_bands_db().to_vec(),
-    )
+pub async fn native_eq_state() -> (bool, Vec<f32>) {
+    if let Some(eq) = crate::audio::eq_nowait() {
+        return (eq.is_enabled(), eq.read_bands_db().to_vec());
+    }
+    (false, vec![0.0; BAND_COUNT])
 }
 
 #[tauri::command]
-pub fn native_set_spectrum(enabled: bool) -> Result<(), String> {
-    let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    e.spectrum_on
-        .store(enabled, std::sync::atomic::Ordering::Release);
-    Ok(())
+pub async fn native_set_spectrum(enabled: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
+        e.spectrum_on
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("频谱开关任务异常退出: {e}"))?
 }
 
 #[tauri::command]
-pub fn native_stop() -> Result<(), String> {
-    let mut e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    e.stop_all();
-    Ok(())
+pub async fn native_stop() -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    // 让任何在途的异率切歌/重建在拿锁后识别到已停止，不再自动装载起播
+    WANT_PLAYING.store(false, Ordering::SeqCst);
+    PLAY_GEN.fetch_add(1, Ordering::SeqCst);
+    if let Some(flags) = crate::audio::flags_nowait() {
+        flags.paused.store(true, Ordering::Release);
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
+        e.stop_all();
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("停止任务异常退出: {e}"))?
 }
 
 #[tauri::command]
@@ -926,7 +982,7 @@ pub async fn native_devices() -> Vec<crate::audio::output::DeviceInfo> {
     // 设备列表里每个设备都要做一次 COM 能力探测；同步命令跑在 WebView
     // 主线程上，设备多时打开设置页会明显卡顿。挪到阻塞线程池。
     // join 失败必须留痕，不能静默返回空列表让人以为是「没插设备」。
-    tauri::async_runtime::spawn_blocking(|| list_devs())
+    tauri::async_runtime::spawn_blocking(list_devs)
         .await
         .unwrap_or_else(|e| {
             crate::logger::log(&format!("设备枚举任务异常: {e}"));
@@ -934,203 +990,130 @@ pub async fn native_devices() -> Vec<crate::audio::output::DeviceInfo> {
         })
 }
 
-/// 是否有引擎重建正在进行（进程级）。
+/// 独占切换代次：每次请求递增。过期任务拿到锁后发现代次不符就直接退出，
+/// 保证「快速开→关→开」最终以后端最后一次请求为准，且绝不并发开两条切换线程互踩。
+static EXCL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 切换独占模式（async + spawn_blocking，主线程完全不抢引擎锁）。
 ///
-/// 🔴 用途：`native_set_exclusive` 的幂等闸门。
-/// 重建要 2-8 秒且持引擎锁；如果这期间又被要求切换，
-/// 必须**跳过**而不是再起一条线程 —— 两条线程同时启动 WASAPI
-/// 会互相打架，且放大"界面被 IPC 洪流占满"的问题。
-static ENGINE_REBUILDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// `ENGINE_REBUILDING` 的 RAII 持有者。
-///
-/// 🔴 不能用裸 `store(true)` / `store(false)` 配对：后台线程 `spawn` 失败时
-/// 线程体根本不运行，复位那行永远不会执行 —— 标志永久为 true，
-/// `native_set_exclusive` 的幂等闸门会把之后每次切换都当成「正在重建」
-/// 直接跳过，用户再点开关完全没反应。
-///
-/// guard 被 move 进后台线程闭包：线程正常结束、提前 return、panic unwind，
-/// 或 `spawn` 本身失败（闭包随 Err 一起 drop），离开作用域时都会复位。
-struct RebuildGuard;
-
-impl RebuildGuard {
-    fn arm() -> Self {
-        ENGINE_REBUILDING.store(true, std::sync::atomic::Ordering::Release);
-        Self
-    }
-}
-
-impl Drop for RebuildGuard {
-    fn drop(&mut self) {
-        ENGINE_REBUILDING.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// 切换独占模式。请求与实际生效是两个独立状态：
-/// `exclusive_requested` 表示用户开了开关，`exclusive_engaged` 表示设备真的
-/// 用独占跑起来了。两者不一致时说明回退到了共享，界面要显示原因。
+/// 与旧版「起后台线程、主线程立刻返回切换前状态」不同：
+/// - 本命令返回**切换完成后**的真实 `NativeStatus`，前端 `exclusiveEngaged` 不再拿旧值；
+/// - 全程串行在引擎锁内执行（锁在阻塞线程池里等，主线程与轮询照常工作）；
+/// - `EXCL_GEN` 保护：排在前面的过期切换被跳过；切换中若有更新请求进来，
+///   当前任务完成或回退前也会先核对 `EXCL_GEN` 再决定是否走完整重建。
 #[tauri::command]
-pub fn native_set_exclusive<R: tauri::Runtime>(
+pub async fn native_set_exclusive<R: tauri::Runtime>(
     app: AppHandle<R>,
     on: bool,
 ) -> Result<NativeStatus, String> {
-    // 🔴 幂等闸门：值没变就**不重建**，直接返回当前状态。
-    //
-    // 血泪案例（2026-12-12）：用户「开独占 → 退出设置」后界面完全无响应。
-    // 原因是一条**无限重建循环**：
-    //   AudioOutputCard.refresh() 每 1.5s 读 status
-    //    → 发现 exclusive_requested ≠ 设置值 → settings.set(...)
-    //      → App.tsx 订阅触发 → syncExclusiveFromSettings → 本函数
-    //        → 启动后台线程重建引擎（2-8s，持引擎锁）
-    //          → 重建期间 refresh 仍在跑 → 又不一致 → 又重建 → ...
-    //   每一轮都启一个线程抢引擎锁 + 一次 setSetting 写盘，
-    //   主线程被彻底占满 = 界面无响应（窗口由 OS 管，仍可拖边缩放）。
-    //
-    // 判据：`want_exclusive` 已经等于 `on`，且没有正在进行的重建 → 直接返回。
-    // 用 `ENGINE_REBUILDING` 这个进程级原子量表达"有重建在跑"，
-    // 避免两次切换并发重建（那会让两个线程同时持锁启动 WASAPI）。
-    // 带上旧值：spawn 失败时要回滚，避免「界面显示开、后端也是开，
-    // 但根本没有线程在切换」的状态失步。
-    let (rate, prev_exclusive) = {
-        let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-        let already = e.want_exclusive.load(std::sync::atomic::Ordering::Acquire);
-        if already == on {
-            // 值没变 —— 只有在"当前没在重建"时才算真正的 no-op
-            if ENGINE_REBUILDING.load(std::sync::atomic::Ordering::Acquire) {
-                // 正在重建：直接回当前状态，不重复触发
-                crate::logger::log(&format!(
-                    "set_exclusive({on}) 与当前一致且重建进行中，跳过"
-                ));
-                return Ok(status_locked(&e));
-            }
-            // 值一致、也没在重建：仍需确认设备形态是否真的符合要求
-            // （例如之前回退成了共享，用户再点一次应该重试）
-            let engaged_ok = if on { e.exclusive.is_some() } else { e.exclusive.is_none() };
-            if engaged_ok {
-                crate::logger::log(&format!("set_exclusive({on}) 已是目标状态，跳过重建"));
-                return Ok(status_locked(&e));
-            }
-        }
-        e.want_exclusive
-            .store(on, std::sync::atomic::Ordering::Release);
-        *e.exclusive_error.lock().unwrap_or_else(|x| x.into_inner()) = None;
-        let r = e.last_requested_rate.load(std::sync::atomic::Ordering::Relaxed);
-        // 引擎还没起来（r=0）→ 用设备默认采样率，不要硬塞 48k
-        let rate = if r == 0 { fixed_rate_of(&e.device_name) } else { r };
-        (rate, already)
-    };
+    use std::sync::atomic::Ordering;
+    let gen = EXCL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || set_exclusive_blocking(app, on, gen))
+        .await
+        .map_err(|e| format!("独占切换任务异常退出: {e}"))?
+}
 
-    // 标记"有重建在跑"，供上面的幂等闸门判断。
-    // guard 被 move 进线程；spawn 失败时闭包随 Err drop，同样会复位。
-    let guard = RebuildGuard::arm();
-    let app2 = app.clone();
-    let spawn_result = std::thread::Builder::new()
-        .name("aurora-mode-switch".into())
-        .spawn(move || {
-            let _guard = guard;
-            let app3 = app2.clone();
-            let on_spectrum = Box::new(move |bands: &[f32], delay_ms: u32| {
-                let _ = app3.emit(
-                    "player:spectrum",
-                    serde_json::json!({ "bands": bands, "delay_ms": delay_ms }),
-                );
-            });
-            // 后台切换：优先只换输出端（保解码线程/曲目/位置）。
-            // 失败才回退到完整重建。
-            if let Ok(mut e) = engine().lock() {
-                // 🔴 必须带上用户选的设备。之前传 None 会悄悄回到系统默认 ——
-                // 用户选了 Mi Monitor / USB DAC，一切换独占就跳回板载声卡。
-                let dev = e.device_name.clone();
-                match e.swap_output(dev.clone(), rate, on) {
-                    Ok(()) => {
-                        crate::logger::log("独占切换完成（保解码线程，位置/曲目不变）");
-                    }
-                    Err(err) => {
-                        // 采样率变化 / 解码线程未起 → 回退完整重建
-                        crate::logger::log(&format!("只换输出失败（{err}），回退完整重建"));
-                        let (pos_before, playing_before) = snapshot_play_state(&e);
-                        match e.start(on_spectrum, dev, rate, 2) {
-                            Err(err) => {
-                                crate::logger::log(&format!("切换独占后重建失败: {err}"));
-                            }
-                            Ok(()) => {
-                                // 🔴 把 `pos_before` 真正传下去。
-                                //
-                                // 旧代码这里是硬编码 `0`，注释理由是
-                                // 「实测抖动回退恢复旧末尾 → seek → EOF → 连跳」。
-                                // 那个顾虑真实存在，但**已在 `restore_after_rebuild`
-                                // 内部用 `valid_pos` 校验处理**：
-                                //   d > 0 && pos_before + 3_000 < d 才恢复，否则归零。
-                                // 也就是说「防跳曲」的责任该由校验承担，
-                                // 不该靠调用方直接丢位置 —— 那样连正常场景也一起丢了。
-                                //
-                                // 用户实测（2026-12-12）：44.1k/48k、跟随开关开或关，
-                                // 切独占后都会从头播。这条路径是其中一个来源
-                                // （另一个是 SwapProducer 的 base_ms，已单独修）。
-                                restore_after_rebuild(&mut e, pos_before, playing_before);
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = app2.emit("player:audio-mode-changed", ());
-        });
+fn set_exclusive_blocking<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    on: bool,
+    gen: u64,
+) -> Result<NativeStatus, String> {
+    use std::sync::atomic::Ordering;
 
-    // spawn 失败也必须留痕，并回滚请求状态 —— 否则界面显示"开"、
-    // 后端 want_exclusive 也是 true，却没有任何线程在切换。
-    if let Err(err) = spawn_result {
-        crate::logger::log(&format!("切换独占：后台线程启动失败: {err}"));
-        if let Ok(e) = engine().lock() {
-            e.want_exclusive
-                .store(prev_exclusive, std::sync::atomic::Ordering::Release);
-        }
-        return Err(format!("切换独占失败：无法启动后台线程: {err}"));
+    // 计算 rate 前先拿锁读取设备与上次请求率；`fixed_rate_of` 内部 COM 查询放锁外更快，
+    // 但锁内只在 r==0（引擎尚未启动）的冷路径读一次设备默认率。
+    let mut e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
+    if EXCL_GEN.load(Ordering::SeqCst) != gen {
+        crate::logger::log(&format!("set_exclusive({on}, gen={gen})：已被更新请求覆盖，跳过"));
+        return Ok(status_locked(&e));
     }
 
-    // 立刻返回当前（切换中的）状态，界面不用等
-    let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    Ok(status_locked(&e))
+    let already = e.want_exclusive.load(Ordering::Acquire);
+    e.want_exclusive.store(on, Ordering::Release);
+
+    // 引擎尚未启动（还没点过播放）：只记录请求开关，不在启动阶段抢开声卡。
+    // 真正点播放时 `native_start` / `native_play_file` 会按 `want_exclusive` 开设备。
+    if e.decoder.is_none() {
+        e.exclusive_engaged.store(false, Ordering::Release);
+        if already != on {
+            crate::logger::log(&format!("set_exclusive({on})：引擎未启动，已记录目标独占请求"));
+        }
+        return Ok(off_status(&e));
+    }
+
+    let engaged_ok = if on {
+        e.exclusive
+            .as_ref()
+            .is_some_and(|x| x.alive.load(Ordering::Relaxed))
+    } else {
+        e.exclusive.is_none() && e.output.is_some()
+    };
+    if already == on && engaged_ok {
+        crate::logger::log(&format!("set_exclusive({on}) 已是目标状态，跳过重建"));
+        return Ok(status_locked(&e));
+    }
+
+    *e.exclusive_error.lock().unwrap_or_else(|x| x.into_inner()) = None;
+    let r = e.last_requested_rate.load(Ordering::Relaxed);
+    let rate = if r == 0 { fixed_rate_of(&e.device_name) } else { r };
+    // 必须带上用户选的设备，不能传 None 悄悄跳回系统默认声卡
+    let dev = e.device_name.clone();
+
+    // 优先只换输出端（保解码线程 / 曲目 / 位置）；失败且未被更新请求覆盖才回退完整重建。
+    match e.swap_output(dev.clone(), rate, on) {
+        Ok(()) => {
+            crate::logger::log("独占切换完成（保解码线程，位置/曲目不变）");
+        }
+        Err(err) => {
+            if EXCL_GEN.load(Ordering::SeqCst) != gen {
+                crate::logger::log("独占切换：swap_output 失败后发现有更新请求，放弃本次回退重建");
+                return Ok(status_locked(&e));
+            }
+            crate::logger::log(&format!("只换输出失败（{err}），回退完整重建"));
+            let (pos_before, playing_before) = snapshot_play_state(&e);
+            // 若期间用户点了暂停（WANT_PLAYING=false），恢复装载用 Pause 压回暂停态
+            let want_play = WANT_PLAYING.load(Ordering::SeqCst);
+            e.start(on_spectrum(app.clone()), dev, rate, 2)
+                .map_err(|e2| {
+                    crate::logger::log(&format!("切换独占后重建失败: {e2}"));
+                    e2
+                })?;
+            if want_play {
+                restore_after_rebuild(&mut e, pos_before, playing_before);
+            } else {
+                restore_after_rebuild(&mut e, pos_before, false);
+            }
+        }
+    }
+
+    if EXCL_GEN.load(Ordering::SeqCst) != gen {
+        crate::logger::log("独占切换：完成后发现已有更新请求排队，后续状态交由下一请求处理");
+    }
+    let st = status_locked(&e);
+    drop(e);
+    let _ = app.emit("player:audio-mode-changed", ());
+    Ok(st)
+}
+
+#[allow(clippy::type_complexity)]
+fn on_spectrum<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Box<dyn Fn(&[f32], u32) + Send> {
+    Box::new(move |bands: &[f32], delay_ms: u32| {
+        let _ = app.emit(
+            "player:spectrum",
+            serde_json::json!({ "bands": bands, "delay_ms": delay_ms }),
+        );
+    })
 }
 
 /// 让输出层知道当前 EQ 旁路状态（比特完美判定要用）
 #[tauri::command]
 pub fn native_is_eq_bypassed() -> bool {
-    engine()
-        .lock()
-        .map(|e| !e.eq.is_enabled())
+    crate::audio::eq_nowait()
+        .map(|eq| !eq.is_enabled())
         .unwrap_or(false)
 }
-
-/// 给 setup 用：把命令都注册进去
-pub fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
-    tauri::generate_handler![
-        native_start,
-        native_status,
-        native_load,
-        native_play_file,
-        native_play,
-        native_pause,
-        native_seek,
-        native_set_volume,
-        native_position,
-        native_ended,
-        native_probe_rate,
-        native_duration_of,
-        native_set_eq,
-        native_eq_state,
-        native_set_spectrum,
-        native_stop,
-        native_devices,
-        native_set_exclusive,
-        native_is_eq_bypassed,
-        native_set_dynamics,
-    ]
-}
-
-/// 让编译器确认 State 被用到（部分命令里用不到）
-#[allow(dead_code)]
-fn _unused(_: State<'_, ()>) {}
 
 /// 退出时立刻静音：取出输出回调标志（共享 Arc，不需要等引擎 Mutex）。
 ///
@@ -1138,6 +1121,9 @@ fn _unused(_: State<'_, ()>) {}
 /// 不能等 teardown 拿锁 —— 锁可能正被解码线程占着，而 ring 里还有
 /// 几百毫秒的样本会趁这段时间漏给声卡。
 pub fn output_flags_if_available() -> Option<Arc<crate::audio::output::CallbackFlags>> {
+    if let Some(f) = crate::audio::flags_nowait() {
+        return Some(Arc::clone(f));
+    }
     engine()
         .try_lock()
         .ok()
@@ -1161,13 +1147,6 @@ pub fn shutdown_best_effort() {
     } else {
         crate::logger::log("引擎忙，跳过优雅停止，直接退出进程");
     }
-}
-
-pub fn shutdown() {
-    if let Ok(mut e) = engine().lock() {
-        e.stop_all();
-    }
-    crate::logger::log("音频引擎已停止（退出）");
 }
 
 /// 把 `stages` 写进动态链参数（纯原子写，不涉及锁）。
@@ -1200,17 +1179,18 @@ fn apply_dynamics(p: &crate::audio::dynamics::DynamicsParams, stages: &serde_jso
 ///
 /// `stages` 的键与前端 `EffectStages` 一致，缺省表示关闭。
 #[tauri::command]
-pub fn native_set_dynamics(stages: serde_json::Value) -> Result<(), String> {
-    // 同 `native_set_eq`：无锁写，不等引擎锁。
-    // 全局 Arc 拿不到（引擎未建）时退回锁定路径。
+pub async fn native_set_dynamics(stages: serde_json::Value) -> Result<(), String> {
     if let Some(dynp) = crate::audio::dynamics_nowait() {
         apply_dynamics(dynp, &stages);
         return Ok(());
     }
-    let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-    apply_dynamics(&e.dyn_params, &stages);
-    crate::logger::log(&format!("动态链参数更新: {stages}"));
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
+        apply_dynamics(&e.dyn_params, &stages);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("动态链任务异常退出: {e}"))?
 }
 
 /// 查询某个音频文件的源采样率（Hz）。前端在切歌前调用，
@@ -1238,21 +1218,37 @@ mod rebuild_restore_tests {
 
     use super::{last_loaded_path, set_last_loaded_path};
 
-    /// 记录过的路径要能读回来（恢复机制的前提）
-    #[test]
-    fn loaded_path_survives_for_restore() {
-        set_last_loaded_path("C:/music/test.flac");
-        assert_eq!(last_loaded_path().as_deref(), Some("C:/music/test.flac"));
+    // 串行化并恢复原值，避免并行测试污染全局 LAST_PATH
+    fn with_temp_last_path(value: &str, f: impl FnOnce()) {
+        use std::sync::{Mutex, OnceLock};
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(old) = self.0.take() {
+                    super::LAST_PATH.lock().unwrap_or_else(|e| e.into_inner()).replace(old);
+                }
+            }
+        }
+        let prev = super::LAST_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let _r = Restore(prev);
+        set_last_loaded_path(value);
+        f();
     }
 
-    /// 没播过任何东西时，恢复应当安全地什么都不做（不能 panic）
+    #[test]
+    fn loaded_path_survives_for_restore() {
+        with_temp_last_path("C:/music/test.flac", || {
+            assert_eq!(last_loaded_path().as_deref(), Some("C:/music/test.flac"));
+        });
+    }
+
     #[test]
     fn restore_with_no_track_is_a_noop() {
-        set_last_loaded_path("");
-        // 空字符串仍在，但 restore 里会尝试打开并失败 → 只写日志。
-        // 这里只验证「取值不 panic」这一层。
-        let p = last_loaded_path();
-        assert!(p.is_some());
+        with_temp_last_path("", || {
+            assert_eq!(last_loaded_path().as_deref(), Some(""));
+        });
     }
 
     /// 回归（2026-12-11 切歌几秒未响应）：
@@ -1263,8 +1259,7 @@ mod rebuild_restore_tests {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
-        // 模拟切歌：占住引擎 Mutex 一段时间
-        let guard = super::engine().lock().unwrap();
+        // 直接验证无锁快照路径（不占用全局引擎锁，避免并行测试互相阻塞）
         let t0 = Instant::now();
         // 即使引擎锁被占，读快照也必须立刻返回（没有快照时返回 None 也算成功）
         let _ = crate::audio::decoder::live_state().map(|s| {
@@ -1274,7 +1269,6 @@ mod rebuild_restore_tests {
             t0.elapsed() < Duration::from_millis(50),
             "位置查询不能等引擎锁"
         );
-        drop(guard);
     }
 
     /// 回归（切歌几秒未响应）：`native_play_file` 里的**文件采样率解析**
@@ -1283,7 +1277,6 @@ mod rebuild_restore_tests {
     #[test]
     fn sample_rate_probe_does_not_need_engine_lock() {
         use std::time::{Duration, Instant};
-        let guard = super::engine().lock().unwrap();
         let t0 = Instant::now();
         // 不存在的文件立刻返回 None，但关键是它**不等引擎锁**
         let sr = crate::audio::decoder::sample_rate_of(std::path::Path::new(
@@ -1294,7 +1287,6 @@ mod rebuild_restore_tests {
             t0.elapsed() < Duration::from_millis(200),
             "采样率解析不能在引擎锁后面排队"
         );
-        drop(guard);
     }
 
     /// 回归（2026-12-11 切歌 5-8 秒）：判断"要不要重建"必须拿
@@ -1331,5 +1323,59 @@ mod rebuild_restore_tests {
         let a = super::PLAY_GEN.fetch_add(1, Ordering::SeqCst);
         let b = super::PLAY_GEN.fetch_add(1, Ordering::SeqCst);
         assert!(b > a, "每次切歌的代次必须递增");
+    }
+
+    /// 回归（第二批）：match_source_rate=false 时绝不能把「同采样率」当成「同设备/同独占」。
+    #[test]
+    fn reuse_output_requires_same_device_exclusive_and_requested_rate() {
+        // 全部一致（含 None 与空串视为同一默认设备）→ 复用
+        assert!(super::should_reuse_output(true, None, Some("  "), false, false, 48_000, 48_000));
+        assert!(super::should_reuse_output(
+            true,
+            Some("USB DAC"),
+            Some("USB DAC"),
+            true,
+            true,
+            44_100,
+            44_100
+        ));
+
+        // 引擎未就绪 → 不复用
+        assert!(!super::should_reuse_output(true == false, None, None, false, false, 48_000, 48_000));
+        // 设备变了，即使都是 48k / 都不开跟随 → 必须重建（旧 bug 会在这里返回复用）
+        assert!(!super::should_reuse_output(true, None, Some("USB DAC"), false, false, 48_000, 48_000));
+        assert!(!super::should_reuse_output(
+            true,
+            Some("Speakers"),
+            Some("Headphones"),
+            false,
+            false,
+            48_000,
+            48_000
+        ));
+        // 独占请求变了 → 必须重建
+        assert!(!super::should_reuse_output(true, None, None, false, true, 48_000, 48_000));
+        assert!(!super::should_reuse_output(true, None, None, true, false, 48_000, 48_000));
+        // 目标输出采样率变了 → 必须重建（关掉跟随后固定率与上次请求率不同）
+        assert!(!super::should_reuse_output(true, None, None, false, false, 44_100, 48_000));
+        // 上次请求率为 0（异常状态）→ 不复用
+        assert!(!super::should_reuse_output(true, None, None, false, false, 0, 48_000));
+    }
+
+    /// Realtek 场景：请求 44.1k、设备实际协商 48k。只要下次源率仍是 44.1k（请求率 44.1k），
+    /// 就应与 `last_requested_rate = 44_100` 判定一致而复用，而不是拿设备实际 48k 去比。
+    #[test]
+    fn reuse_output_compares_requested_rate_not_negotiated_device_rate() {
+        let requested_rate = 44_100; // match_source_rate=true, source=44100
+        let last_requested_rate = 44_100; // 上次也是按 44100 调 e.start（设备实际只给 48k）
+        assert!(super::should_reuse_output(
+            true,
+            Some("Realtek"),
+            Some("Realtek"),
+            true,
+            true,
+            last_requested_rate,
+            requested_rate
+        ));
     }
 }

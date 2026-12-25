@@ -35,9 +35,15 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         // 音频流协议：支持 Range + CORS，供 Web Audio 做真实频谱
-        .register_asynchronous_uri_scheme_protocol("media", |_ctx, request, responder| {
+        .register_asynchronous_uri_scheme_protocol("media", |ctx, request, responder| {
+            let is_main = ctx.webview_label() == "main";
+            let app = ctx.app_handle().clone();
             std::thread::spawn(move || {
-                let response = media::handle(&request);
+                let response = if is_main {
+                    media::handle(&request, &app.state::<AppState>())
+                } else {
+                    media::forbidden_window_response()
+                };
                 responder.respond(response);
             });
         })
@@ -52,6 +58,26 @@ pub fn run() {
             app.manage(st);
             let st = app.state::<AppState>();
             logger::init(&st.dir);
+            // 曲库「内嵌标签优先」启动同步：修正已入库歌曲中被文件名长度规则判反/未读标签的字段。
+            // 只读文件头标签（后台线程、延迟 1.5s 让前端先拿首屏快照），有改动才写库并发 library-changed。
+            {
+                let handle = app.handle().clone();
+                std::thread::Builder::new()
+                    .name("tag-sync-startup".into())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        let st = handle.state::<AppState>();
+                        let changed = commands::sync_library_from_tags(&st);
+                        if changed > 0 {
+                            let _ = handle.emit("library-changed", ());
+                        }
+                    })
+                    .ok();
+            }
+            // 更新说明缓存：纯本地加载/迁移/内置快照补空桶（零网络），随后启动节流检测。
+            // 迁移成功后清掉旧 settings 键，防止以后旧键复活成僵尸缓存。
+            download::updatecache::init(st.dir.clone(), &st.settings_value());
+            st.remove_settings(&["lastUpdateNotes", "releaseNotesByVersion"]);
             // 嗅探规则：用户手改 > 远端下发 > 内置默认，校验失败自动回退（写日志）
             download::rules::init(&st.dir);
             // 自定义音源：只加载元数据与副本，不执行任何脚本
@@ -60,25 +86,14 @@ pub fn run() {
             // 🔴 公钥未配置时直接返回；任何失败都静默降级用本地规则，
             //    绝不影响播放与下载 —— 见 rulesync 模块头部的三道闸门说明。
             download::rulesync::spawn_background_sync(st.dir.clone());
-            // L2 版本检查：延迟 6 秒查一次，有新版本通过事件通知前端弹提示。
-            // 🔴 只提示不安装 —— 见 updatecheck 模块头部说明。
-            {
-                let handle = app.handle().clone();
-                download::updatecheck::spawn_background_check(move |r| {
-                    use download::updatecheck::CheckResult;
-                    if let CheckResult::Update { .. } = r {
-                        let _ = handle.emit(
-                            "update-available",
-                            commands::update_result_json(r),
-                        );
-                    }
-                });
-            }
+            // L2 版本检查：延迟 6 秒触发，但带 24h 节流（命中节流零网络直接用本地缓存恢复提示）。
+            // 🔴 只提示不安装；检测到新版本时说明正文直接复用检测结果落盘，0 额外说明请求。
+            download::updatecache::spawn_startup_check(app.handle().clone());
             native_playback::init(app.handle());
             // 下载队列：注入 AppHandle 并起常驻调度线程
             st.downloads.set_app(app.handle().clone());
             st.downloads.start();
-            online::enforce_cache_limit(&*st);
+            online::enforce_cache_limit(&st);
             logger::log(&format!(
                 "数据目录 {} · 歌曲 {} 首 · 歌单 {}",
                 st.dir.display(),
@@ -219,6 +234,7 @@ pub fn run() {
             commands::achievements_reset,
             commands::update_check,
             commands::update_download,
+            commands::update_cancel_download,
             commands::update_install,
             commands::online_add,
             commands::online_clear_cache,
@@ -226,6 +242,7 @@ pub fn run() {
             commands::online_remove,
             commands::online_repair,
             commands::app_version,
+            commands::get_update_notes_cache,
             commands::resolve_link,
             commands::music_search,
             commands::music_charts,
@@ -319,23 +336,10 @@ pub fn run() {
                     //    现在：prevent_close → 通知前端 → 前端 flush 完
                     //    调 `quit_app` 走统一退出入口。
                     //
-                    //    ⚠️ 必须有兜底：前端若已崩溃/无响应，事件发出去也
-                    //    没人处理，窗口就永远关不掉。所以同时起一个
-                    //    看门狗线程，超时后无条件退出。
+                    //    兜底：只有前端 5s 内都没调 quit_app（真卡死/无响应）才强行走退出，
+                    //    绝不固定 800ms 抢在前端 flush 完成之前退出。
                     api.prevent_close();
-                    let _ = app.emit("app-close-requested", ());
-                    crate::logger::log("[退出] 已通知前端写盘");
-
-                    let handle = app.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("aurora-close-watchdog".into())
-                        .spawn(move || {
-                            // 给前端 800ms 完成 flush + quit；超时就直接退
-                            // （设置写盘是内存→文件的毫秒级操作，
-                            //   800ms 足够，也给 IPC 往返留余量）
-                            std::thread::sleep(std::time::Duration::from_millis(800));
-                            shutdown::request_quit(&handle, "主窗口 CloseRequested（前端未响应，看门狗）");
-                        });
+                    shutdown::request_flush_then_quit(&app, "close");
                 }
                 WindowEvent::Destroyed => {
                     // 兜底：万一 CloseRequested 没来（WM_CLOSE 直接销毁），

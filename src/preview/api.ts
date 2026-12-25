@@ -6,8 +6,14 @@ import type {
   ChartResponse,
   CoverArt,
   CredentialStatus,
+  DeleteReport,
   DownloadSettings,
   DownloadTask,
+  EnrichApplyItem,
+  EnrichRunReport,
+  EnrichScanRequest,
+  EnrichScanResult,
+  EnrichWant,
   ImportOutcome,
   LyricLine,
   ParsedLyrics,
@@ -142,13 +148,68 @@ export async function mediaUrl(_path: string): Promise<string> {
 
 export const api = {
   snapshot: async () => (await wait(), snapshot()),
-  settings: async () => settings,
   setSetting: async () => {},
   importFiles: async () => (await wait(200), importOutcome()),
   importFolder: async () => (await wait(300), importOutcome()),
   rescanFolders: async () => null,
   probeDurations: async () => (await wait(200), snapshot()),
   removeSongs: async () => snapshot(),
+  deleteLocalFiles: async (ids: string[] = []): Promise<DeleteReport> => {
+    await wait(80);
+    const list = ids.length ? ids : [];
+    return {
+      trashed: list.length,
+      missing: 0,
+      skipped: 0,
+      items: list.map((id) => {
+        const s = songs.find((x) => x.id === id);
+        return {
+          id,
+          path: s?.filepath ?? "",
+          ok: true,
+          reason: "预览环境模拟删除（未触碰磁盘）",
+          warnings: [],
+        };
+      }),
+    };
+  },
+  enrichScan: async (req: EnrichScanRequest): Promise<EnrichScanResult> => {
+    await wait(80);
+    const selected = songs.filter((s) => (req.ids ?? []).includes(s.id));
+    const items = selected.map((s) => ({
+      id: s.id,
+      path: s.filepath,
+      title: s.title,
+      artist: s.artist,
+      hasLyric: Boolean(s.lrcPath),
+      hasCover: false,
+      hasArtist: Boolean(s.artist),
+    }));
+    return { items, clean: 0, total: items.length };
+  },
+  enrichRun: async (
+    _ids: string[] = [],
+    _want?: EnrichWant,
+    _overwrite?: boolean,
+    apply: EnrichApplyItem[] = []
+  ): Promise<EnrichRunReport> => {
+    await wait(100);
+    return {
+      applied: {
+        ok: 0,
+        failed: apply.length,
+        items: apply.map((a) => ({
+          id: a.id,
+          ok: false,
+          wroteLyric: false,
+          wroteCover: false,
+          lyricPath: "",
+          message: "预览环境不写入本地标签/歌词文件",
+        })),
+      },
+      matches: [],
+    };
+  },
   // 预览里要能真的切歌单，否则没法验证「切换歌单后正在播放的曲目不被顶掉」
   setCurrent: async (id?: string) => ({
     ...snapshot(),
@@ -230,7 +291,6 @@ export const api = {
   revealPath: async () => {},
   openDataDir: async () => {},
   openLyricsWindow: async () => {},
-  closeLyricsWindow: async () => {},
   // ---- 曲库体检（预览环境模拟数据） ----
   healthScan: async () => ({
     total: 128,
@@ -296,7 +356,6 @@ export const api = {
   lyricsWindowVisible: async () => false,
   openMiniWindow: async () => {},
   closeMiniWindow: async () => {},
-  toggleMiniWindow: async () => false,
   miniWindowVisible: async () => false,
   miniBeginDrag: async () => {},
   saveWindowSize: async () => {},
@@ -347,7 +406,6 @@ export const api = {
   nativeProbeRate: async () => null,
   nativeDurationOf: async () => null,
   nativeSetEq: async () => {},
-  nativeEqState: async () => [false, [0, 0, 0, 0, 0, 0]],
   nativeSetSpectrum: async () => {},
   nativeStop: async () => {},
   // ---- 开场主题音（预览环境无后端，一律走内置） ----
@@ -375,7 +433,6 @@ export const api = {
     exclusive_error: null,
     exclusive_format: "",
   }),
-  nativeIsEqBypassed: async () => true,
   nativeLog: async () => {},
   nativeSetDynamics: async () => {},
   nativeDiag: async () => ({
@@ -415,7 +472,6 @@ export const api = {
     return null;
   },
   sourcesSetDeclared: async () => {},
-  sourcesRuntimeStatus: async () => ({ activeId: null, declared: {}, pending: false, timeoutMs: 20000 }),
   sourcesBridgePoll: async () => null as [number, string] | null,
   sourcesBridgeRespond: async (_slotId: number, _ok: boolean, _json: string) => false,
   sourcesBridgeCancel: async () => {},
@@ -459,7 +515,6 @@ export const api = {
   snifferRulesValidate: async () => ({ ok: true, errors: [] }),
   snifferRulesSet: async () => true,
   snifferRulesReset: async () => true,
-  snifferRulesTest: async (platform: string) => `[预览] ${platform} 不支持实际探测`,
   // 听歌成就：预览里用内存对象（不落盘）
   achievementsGet: async () => previewAchievements,
   achievementsSet: async (data: Record<string, unknown>) => {
@@ -471,13 +526,23 @@ export const api = {
   // 版本检查：预览返回「已是最新」，不弹提示（避免预览界面出现假更新）
   updateCheck: async () => ({ check: "up-to-date" as const, current: "2.0.0" }),
   updateDownload: async () => ({ path: "C:/demo/updates/Aurora-Music-Setup.exe", fileName: "Aurora-Music-Setup.exe", size: 0 }),
+  updateCancelDownload: async () => {},
   updateInstall: async () => {},
   onlineAdd: async () => ({ kind: "failed" as const, message: "preview 不支持在线收听" }),
   onlineClearCache: async () => ({ removed: 0, removedSongs: 0 }),
   onlineCacheStats: async () => ({ bytes: 0, files: 0, limit: 1073741824 }),
-  onlineRemove: async () => ({ songs: [], playlists: [], currentId: "__library__", settings: {}, dataDir: "" } as never),
   onlineRepair: async () => ({ ok: false, cover: false, lyric: false }),
   appVersion: async () => "2.0.0",
+  getUpdateNotesCache: async () => ({
+    currentVersion: "2.0.0",
+    currentNotes:
+      "### 新增\n- **预览说明**：升级后此处依然常驻显示本版本更新内容\n  - 二级圆点示例：支持加粗小标题与 `code` 行内样式\n\n### 修复\n- 修复切歌停顿问题，文本排版不再显示裸 Markdown 符号",
+    currentPublished: "2026-12-24T00:00:00Z",
+    currentUrl: "https://github.com/wunian-dev/aurora-music/releases/tag/v2.0.0",
+    pendingUpdate: null,
+    lastCheckAt: 0,
+    isChecking: false,
+  }),
   // ---- 网络导入（预览用假数据：只驱动 UI，不落盘）----
   resolveLink: async (): Promise<RemoteSong> => ({
     platform: "netease",
@@ -533,13 +598,6 @@ export const api = {
     { key: "qqmusic", name: "QQ 音乐", audio: false, lyrics: true, needsLogin: true, note: "仅歌词" },
   ],
   downloadIngest: async (): Promise<Snapshot> => snapshot(),
-  downloadQualities: async (): Promise<[Quality, string][]> => [
-    ["master", "超清母带"],
-    ["lossless", "无损"],
-    ["high", "高品质 320k"],
-    ["standard", "标准 128k"],
-    ["low", "低码率"],
-  ],
   // ---- 音源账号（预览：内存里存，刷新即丢）----
   openExternal: async () => {},
   credentialStatus: async (): Promise<CredentialStatus[]> => [

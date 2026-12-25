@@ -13,6 +13,7 @@ import { useState, useSyncExternalStore } from "react";
 import { api } from "@/lib/api";
 import type { UpdateCheck } from "@/lib/types";
 import { Button } from "./ui/Button";
+import { ReleaseNotesMarkdown } from "./ReleaseNotesMarkdown";
 
 /**
  * 版本更新提示内容（放进 `AnchorPopover` 里用）。
@@ -39,9 +40,9 @@ import { Button } from "./ui/Button";
 //    重新打开弹窗还能看到进度 / 已下载路径 / 失败原因。
 export type UpdateDlState =
   | { state: "idle" }
-  | { state: "downloading"; done: number; total: number; percent: number }
-  | { state: "done"; path: string; latest?: string }
-  | { state: "error"; msg: string };
+  | { state: "downloading"; url: string; done: number; total: number; percent: number }
+  | { state: "done"; url: string; path: string; latest?: string; fileName: string; isPortable: boolean }
+  | { state: "error"; url: string; msg: string };
 
 /** 最近一次"有新版本"的检查结果（标题栏收到事件时缓存），供关于页直接展示而不用重新检查 */
 let cachedUpdate: UpdateCheck | null = null;
@@ -72,20 +73,30 @@ function getDlState(): UpdateDlState {
   return dlState;
 }
 
+let cancelRequested = false;
+
 /** 开始下载新版本安装包（幂等：已在下载就不重复发）。不依赖任何组件的挂载状态。 */
-export async function startUpdateDownload(url: string, latest?: string, sha256?: string): Promise<void> {
+export async function startUpdateDownload(
+  url: string,
+  latest?: string,
+  sha256?: string,
+  fileName?: string
+): Promise<void> {
   if (dlState.state === "downloading") return;
-  setDlState({ state: "downloading", done: 0, total: 0, percent: 0 });
+  cancelRequested = false;
+  const isPortable = (fileName ?? url.split("/").pop() ?? "").toLowerCase().includes("portable");
+  setDlState({ state: "downloading", url, done: 0, total: 0, percent: 0 });
   let unlisten: (() => void) | undefined;
   try {
     const { listen } = await import("@tauri-apps/api/event");
     unlisten = await listen<{ done: number; total: number; percent: number }>(
       "update-download-progress",
       (e) => {
-        if (dlState.state !== "downloading") return;
+        if (dlState.state !== "downloading" || dlState.url !== url) return;
         const p = e.payload || { done: 0, total: 0, percent: 0 };
         setDlState({
           state: "downloading",
+          url,
           done: Number(p.done) || 0,
           total: Number(p.total) || 0,
           percent: Number(p.percent) || 0,
@@ -96,13 +107,27 @@ export async function startUpdateDownload(url: string, latest?: string, sha256?:
     unlisten = undefined;
   }
   try {
-    const r = await api.updateDownload(url, undefined, sha256);
-    setDlState({ state: "done", path: r.path, latest });
+    const r = await api.updateDownload(url, fileName, sha256);
+    if (cancelRequested) {
+      setDlState({ state: "idle" });
+      return;
+    }
+    setDlState({ state: "done", url, path: r.path, latest, fileName: r.fileName, isPortable });
   } catch (e) {
-    setDlState({ state: "error", msg: String((e as Error).message || e) });
+    if (cancelRequested || String(e).includes("已取消下载")) {
+      setDlState({ state: "idle" });
+    } else {
+      setDlState({ state: "error", url, msg: String((e as Error).message || e) });
+    }
   } finally {
     unlisten?.();
   }
+}
+
+export function cancelUpdateDownload(): void {
+  cancelRequested = true;
+  setDlState({ state: "idle" });
+  void api.updateCancelDownload().catch(() => {});
 }
 
 /** 启动已下载的安装程序（等价于用户双击 exe；非静默，后续由用户自己操作） */
@@ -127,23 +152,41 @@ export function UpdateNotice({
   data: UpdateCheck;
   onClose(): void;
 }) {
-  const dl = useUpdateDlState();
+  // Hooks 必须全部位于任何条件 return 之前
+  const globalDl = useUpdateDlState();
+  const [kind, setKind] = useState<"setup" | "portable">("setup");
+  const [installMsg, setInstallMsg] = useState<string | null>(null);
+  const [installed, setInstalled] = useState(false);
+
+  const targetUrl =
+    data.check === "update"
+      ? (kind === "portable" ? data.portableUrl : data.setupUrl) || ""
+      : "";
+  // 只展示属于当前所选安装包（URL 一致）的下载状态，杜绝新版本弹出旧安装包
+  const dl: UpdateDlState = globalDl.state !== "idle" && globalDl.url === targetUrl
+    ? globalDl
+    : { state: "idle" };
 
   if (data.check !== "update") return null;
 
   const startDownload = () => {
-    if (data.check !== "update" || !data.setupUrl) return;
-    void startUpdateDownload(data.setupUrl, data.latest, data.setupSha256);
+    if (!targetUrl) return;
+    setInstallMsg(null);
+    const fn = kind === "portable" ? undefined : "Aurora-Music-Setup.exe";
+    void startUpdateDownload(
+      targetUrl,
+      data.latest,
+      kind === "portable" ? data.portableSha256 : data.setupSha256,
+      fn
+    );
   };
-  const [installMsg, setInstallMsg] = useState<string | null>(null);
-  const [installed, setInstalled] = useState(false);
   const doInstall = async () => {
-    if (dl.state !== "done") return;
+    if (dl.state !== "done" || dl.isPortable) return;
     setInstallMsg(null);
     const r = await startUpdateInstall(dl.path);
     if (r.ok) {
       setInstalled(true);
-      setInstallMsg("已启动安装程序，请按向导完成安装；安装完成后重新打开本软件即可。");
+      setInstallMsg("已启动安装向导，本软件将自动保存并退出以便覆盖安装。完成向导后重新打开即可。");
     } else {
       setInstallMsg(`启动安装程序失败：${r.msg}`);
     }
@@ -174,12 +217,10 @@ export function UpdateNotice({
         </button>
       </div>
 
-      {/* 更新说明 */}
+      {/* 更新说明（与关于页同款 Markdown 层级排版，不显示裸 ### / ** 符号） */}
       {data.notes && (
         <div className="mx-4 mb-3 max-h-52 overflow-y-auto rounded-inner border border-white/50 bg-white/45 p-2.5">
-          <pre className="whitespace-pre-wrap font-sans text-[10.5px] leading-relaxed text-ink-2">
-            {data.notes}
-          </pre>
+          <ReleaseNotesMarkdown text={data.notes} compact />
         </div>
       )}
 
@@ -237,41 +278,68 @@ export function UpdateNotice({
       {/* 底部：两行布局 —— 主操作（下载/安装/所在文件夹）占一行，次操作（稍后/浏览器）占一行，
           每行按钮不换行（whitespace-nowrap）。弹窗宽度也加宽，文字不会再折成两行。 */}
       <div className="space-y-2 border-t border-white/50 px-4 py-3">
-        {dl.state === "done" ? (
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              variant="ghost"
-              className="flex-1 whitespace-nowrap"
-              onClick={() => {
-                void api.revealPath(dl.path).catch(() => {});
-              }}
+        {data.portableUrl && (
+          <div className="flex items-center gap-1.5 text-[10.5px]">
+            <button
+              type="button"
+              className={`flex-1 rounded-[8px] border px-2 py-1 transition ${kind === "setup" ? "border-accent/40 bg-accent/10 text-ink font-medium" : "border-white/50 bg-white/35 text-ink-3"}`}
+              onClick={() => { setKind("setup"); setInstallMsg(null); setInstalled(false); }}
             >
-              <FolderOpen size={12} /> 打开所在文件夹
-            </Button>
-            <Button
-              size="sm"
-              className="flex-1 whitespace-nowrap"
-              disabled={installed}
-              onClick={() => void doInstall()}
+              安装版（向导安装）
+            </button>
+            <button
+              type="button"
+              className={`flex-1 rounded-[8px] border px-2 py-1 transition ${kind === "portable" ? "border-accent/40 bg-accent/10 text-ink font-medium" : "border-white/50 bg-white/35 text-ink-3"}`}
+              onClick={() => { setKind("portable"); setInstallMsg(null); setInstalled(false); }}
             >
-              <Rocket size={12} /> {installed ? "安装程序已启动" : "立即安装"}
-            </Button>
+              便携版（免安装）
+            </button>
           </div>
+        )}
+        {dl.state === "done" ? (
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="ghost"
+                className="flex-1 whitespace-nowrap"
+                onClick={() => {
+                  void api.revealPath(dl.path).catch(() => {});
+                }}
+              >
+                <FolderOpen size={12} /> 打开所在文件夹
+              </Button>
+              {!dl.isPortable && (
+                <Button
+                  size="sm"
+                  className="flex-1 whitespace-nowrap"
+                  disabled={installed}
+                  onClick={() => void doInstall()}
+                >
+                  <Rocket size={12} /> {installed ? "安装程序已启动" : "立即安装"}
+                </Button>
+              )}
+            </div>
+            {dl.isPortable && (
+              <p className="text-[9.5px] leading-relaxed text-ink-3">
+                便携版请退出当前软件后，用新下载的 exe 替换原便携版 exe 再启动（配置与曲库自动保留）。
+              </p>
+            )}
+          </div>
+        ) : dl.state === "downloading" ? (
+          <Button size="sm" variant="ghost" className="w-full whitespace-nowrap" onClick={cancelUpdateDownload}>
+            取消下载
+          </Button>
         ) : (
           <Button
             size="sm"
             className="w-full whitespace-nowrap"
-            disabled={dl.state === "downloading" || !data.setupUrl}
-            title={!data.setupUrl ? "该 Release 未提供安装包资产" : `下载 ${data.setupUrl.split("/").pop()}`}
+            disabled={!targetUrl}
+            title={!targetUrl ? "该 Release 未提供对应资产" : `下载 ${targetUrl.split("/").pop()}`}
             onClick={startDownload}
           >
-            {dl.state === "downloading" ? (
-              <Loader2 size={12} className="animate-spin" />
-            ) : (
-              <Download size={12} />
-            )}
-            {dl.state === "downloading" ? "下载中…" : "下载新版安装包"}
+            <Download size={12} />
+            {dl.state === "error" ? "重新下载" : kind === "portable" ? "下载新版便携版" : "下载新版安装包"}
           </Button>
         )}
         <div className="flex items-center gap-2">
@@ -310,14 +378,3 @@ function formatDate(iso: string): string {
 }
 
 /** 用一个图标版本，供「关于」页手动检查时复用视觉 */
-export function UpdateBadge({ onClick }: { onClick(): void }) {
-  return (
-    <button
-      onClick={onClick}
-      className="flex items-center gap-1 rounded-[6px] bg-accent/12 px-1.5 py-0.5 text-[9px] font-medium text-accent transition hover:bg-accent/20"
-    >
-      <Download size={9} />
-      可更新
-    </button>
-  );
-}

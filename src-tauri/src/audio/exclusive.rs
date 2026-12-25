@@ -32,8 +32,6 @@ use wasapi::{
 
 use crate::logger;
 
-/// 环形缓冲容量（样本数，含声道），与共享模式保持一致
-pub const RING_CAPACITY: usize = 48_000 * 2;
 
 /// 独占模式下的样本格式。顺序即回退顺序：质量高 → 低。
 ///
@@ -134,8 +132,6 @@ pub struct ExclusiveHandle {
     pub sample_rate: u32,
     pub channels: u16,
     pub format: ExclusiveFormat,
-    /// 专属线程里累计送出的帧数（诊断用）
-    pub frames_served: Arc<AtomicU64>,
     pub alive: Arc<AtomicBool>,
     shutdown: Option<std::sync::mpsc::Sender<()>>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -237,7 +233,6 @@ pub fn open_exclusive(
         sample_rate: info.sample_rate,
         channels: info.channels,
         format: info.format,
-        frames_served,
         alive,
         shutdown: Some(shutdown_tx),
         join: Some(join),
@@ -381,7 +376,7 @@ fn run_exclusive(
                 scratch.resize(need, 0);
             }
             scratch[..need].fill(0);
-            let _ = unsafe { session.render.write_to_device(&scratch[..need], None) };
+            let _ = session.render.write_to_device(&scratch[..need], None);
             continue;
         }
 
@@ -396,7 +391,7 @@ fn run_exclusive(
                 scratch.resize(need, 0);
             }
             scratch[..need].fill(0);
-            let _ = unsafe { session.render.write_to_device(&scratch[..need], None) };
+            let _ = session.render.write_to_device(&scratch[..need], None);
             continue;
         }
 
@@ -414,7 +409,7 @@ fn run_exclusive(
                 scratch.resize(need, 0);
             }
             scratch[..need].fill(0);
-            let _ = unsafe { session.render.write_to_device(&scratch[..need], None) };
+            let _ = session.render.write_to_device(&scratch[..need], None);
             continue;
         }
         let need = frames * bytes_per_frame;
@@ -448,7 +443,7 @@ fn run_exclusive(
             .frames_out
             .fetch_add(written_frames as u64, Ordering::Release);
 
-        if let Err(e) = unsafe { session.render.write_to_device(buf, None) } {
+        if let Err(e) = session.render.write_to_device(buf, None) {
             // AUDCLNT_E_DEVICE_INVALIDATED(0x88890016)：设备被系统撤销
             // （切走默认设备、驱动重置、休眠唤醒…）。
             // 统一走上报：先区分是不是引擎主动拆流，是则不误报掉线。
@@ -457,7 +452,7 @@ fn run_exclusive(
         }
     }
 
-    let _ = unsafe { session.client.stop_stream() };
+    let _ = session.client.stop_stream();
     Ok(())
 }
 
@@ -748,109 +743,6 @@ impl Drop for ProAudioThread {
     }
 }
 
-/// 枚举可用于独占的设备名
-pub fn list_devices() -> Vec<String> {
-    let Ok(enumerator) = DeviceEnumerator::new() else {
-        return Vec::new();
-    };
-    let Ok(coll) = enumerator.get_device_collection(Direction::Render) else {
-        return Vec::new();
-    };
-    let count = coll.get_nbr_devices().unwrap_or(0);
-    let mut out = Vec::new();
-    for i in 0..count {
-        if let Ok(dev) = coll.get_device_at_index(i) {
-            if let Ok(name) = dev.get_friendlyname() {
-                out.push(name);
-            }
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn format_chain_goes_high_quality_to_low() {
-        assert_eq!(FORMAT_CHAIN[0], ExclusiveFormat::F32);
-        assert_eq!(FORMAT_CHAIN[3], ExclusiveFormat::S16);
-        // 字节数必须是 4/3/4/2
-        assert_eq!(ExclusiveFormat::F32.bytes_per_sample(), 4);
-        assert_eq!(ExclusiveFormat::S24Packed.bytes_per_sample(), 3);
-        assert_eq!(ExclusiveFormat::S24Padded.bytes_per_sample(), 4);
-        assert_eq!(ExclusiveFormat::S16.bytes_per_sample(), 2);
-    }
-
-    #[test]
-    fn f32_samples_are_written_bit_exact() {
-        let mut buf = [0u8; 4];
-        let mut d = crate::pcm_scale::Dither16::new();
-        ExclusiveFormat::F32.write_sample(0.5, &mut buf, &mut d);
-        assert_eq!(f32::from_le_bytes(buf), 0.5);
-    }
-
-    #[test]
-    fn s16_uses_the_2_pow_n_scaling() {
-        let mut buf = [0u8; 2];
-        let mut d = crate::pcm_scale::Dither16::new();
-        ExclusiveFormat::S16.write_sample(1000.0 / 32768.0, &mut buf, &mut d);
-        assert_eq!(i16::from_le_bytes([buf[0], buf[1]]), 1000);
-    }
-
-    #[test]
-    fn s24_packed_is_three_bytes_little_endian() {
-        let mut buf = [0u8; 3];
-        let mut d = crate::pcm_scale::Dither16::new();
-        ExclusiveFormat::S24Packed.write_sample(1.0, &mut buf, &mut d);
-        // +1.0 饱和到 8388607 = 0x7FFFFF
-        assert_eq!(buf, [0xFF, 0xFF, 0x7F]);
-    }
-
-    #[test]
-    fn s24_padded_is_left_aligned_in_32_bits() {
-        let mut buf = [0u8; 4];
-        let mut d = crate::pcm_scale::Dither16::new();
-        ExclusiveFormat::S24Padded.write_sample(1.0, &mut buf, &mut d);
-        // 0x7FFFFF << 8 = 0x7FFFFF00
-        let v = i32::from_le_bytes(buf);
-        assert_eq!(v, 0x7FFF_FF00);
-        // 低 8 位必须是 0（填充）
-        assert_eq!(v & 0xFF, 0);
-    }
-
-    #[test]
-    fn capability_memo_only_caches_true() {
-        let memo = CapabilityMemo::new();
-        let calls = std::cell::Cell::new(0);
-        let probe = || {
-            calls.set(calls.get() + 1);
-            false
-        };
-        assert!(!memo.get_or_probe("busy", probe));
-        // 失败不缓存：下一次必须重新探测（设备可能已空闲）
-        assert!(!memo.get_or_probe("busy", probe));
-        assert_eq!(calls.get(), 2);
-    }
-
-    #[test]
-    fn capability_memo_reuses_true_answer_without_probing() {
-        let memo = CapabilityMemo::new();
-        let calls = std::cell::Cell::new(0);
-        assert!(memo.get_or_probe("dac", || {
-            calls.set(calls.get() + 1);
-            true
-        }));
-        // 命中缓存：即使 probe 这次会给 false，也不该再调用
-        assert!(memo.get_or_probe("dac", || {
-            calls.set(calls.get() + 1);
-            false
-        }));
-        assert_eq!(calls.get(), 1);
-    }
-}
-
 /// 「名义上可独占」的进程级缓存。
 ///
 /// 🔴 只缓存 `true`。本项目返回的是裸 bool，无法区分「设备不支持」与
@@ -943,4 +835,87 @@ fn probe_supports_exclusive(dev: &cpal::Device, name: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_chain_goes_high_quality_to_low() {
+        assert_eq!(FORMAT_CHAIN[0], ExclusiveFormat::F32);
+        assert_eq!(FORMAT_CHAIN[3], ExclusiveFormat::S16);
+        // 字节数必须是 4/3/4/2
+        assert_eq!(ExclusiveFormat::F32.bytes_per_sample(), 4);
+        assert_eq!(ExclusiveFormat::S24Packed.bytes_per_sample(), 3);
+        assert_eq!(ExclusiveFormat::S24Padded.bytes_per_sample(), 4);
+        assert_eq!(ExclusiveFormat::S16.bytes_per_sample(), 2);
+    }
+
+    #[test]
+    fn f32_samples_are_written_bit_exact() {
+        let mut buf = [0u8; 4];
+        let mut d = crate::pcm_scale::Dither16::new();
+        ExclusiveFormat::F32.write_sample(0.5, &mut buf, &mut d);
+        assert_eq!(f32::from_le_bytes(buf), 0.5);
+    }
+
+    #[test]
+    fn s16_uses_the_2_pow_n_scaling() {
+        let mut buf = [0u8; 2];
+        let mut d = crate::pcm_scale::Dither16::new();
+        ExclusiveFormat::S16.write_sample(1000.0 / 32768.0, &mut buf, &mut d);
+        assert_eq!(i16::from_le_bytes([buf[0], buf[1]]), 1000);
+    }
+
+    #[test]
+    fn s24_packed_is_three_bytes_little_endian() {
+        let mut buf = [0u8; 3];
+        let mut d = crate::pcm_scale::Dither16::new();
+        ExclusiveFormat::S24Packed.write_sample(1.0, &mut buf, &mut d);
+        // +1.0 饱和到 8388607 = 0x7FFFFF
+        assert_eq!(buf, [0xFF, 0xFF, 0x7F]);
+    }
+
+    #[test]
+    fn s24_padded_is_left_aligned_in_32_bits() {
+        let mut buf = [0u8; 4];
+        let mut d = crate::pcm_scale::Dither16::new();
+        ExclusiveFormat::S24Padded.write_sample(1.0, &mut buf, &mut d);
+        // 0x7FFFFF << 8 = 0x7FFFFF00
+        let v = i32::from_le_bytes(buf);
+        assert_eq!(v, 0x7FFF_FF00);
+        // 低 8 位必须是 0（填充）
+        assert_eq!(v & 0xFF, 0);
+    }
+
+    #[test]
+    fn capability_memo_only_caches_true() {
+        let memo = CapabilityMemo::new();
+        let calls = std::cell::Cell::new(0);
+        let probe = || {
+            calls.set(calls.get() + 1);
+            false
+        };
+        assert!(!memo.get_or_probe("busy", probe));
+        // 失败不缓存：下一次必须重新探测（设备可能已空闲）
+        assert!(!memo.get_or_probe("busy", probe));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn capability_memo_reuses_true_answer_without_probing() {
+        let memo = CapabilityMemo::new();
+        let calls = std::cell::Cell::new(0);
+        assert!(memo.get_or_probe("dac", || {
+            calls.set(calls.get() + 1);
+            true
+        }));
+        // 命中缓存：即使 probe 这次会给 false，也不该再调用
+        assert!(memo.get_or_probe("dac", || {
+            calls.set(calls.get() + 1);
+            false
+        }));
+        assert_eq!(calls.get(), 1);
+    }
 }

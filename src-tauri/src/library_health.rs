@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::download::tagging;
-use crate::state::{Song, LIBRARY_ID};
+use crate::state::Song;
 
 /// 低码率门槛（kbps）。低于它算"码率偏低"。
 const LOW_BITRATE: u32 = 128;
@@ -58,6 +58,8 @@ pub struct DimensionResult {
     pub label: String,
     pub count: usize,
     pub items: Vec<Issue>,
+    /// 该维度全部问题条目的稳定 id 列表（概览只带 id 不带重明细，供红点按差集判新增）
+    pub ids: Vec<String>,
 }
 
 /// 全库概览：每个维度的计数（不返回明细，用于左侧列表）
@@ -77,16 +79,18 @@ pub fn overview(songs: &[Song]) -> HealthOverview {
         } else {
             Vec::new()
         };
-        let count = if key == "duplicate" {
-            items.len()
+        let ids: Vec<String> = if key == "duplicate" {
+            items.iter().map(|i| i.id.clone()).collect()
         } else {
-            count_light(key, songs)
+            songs.iter().filter(|s| light_match(key, s)).map(|s| s.id.clone()).collect()
         };
+        let count = ids.len();
         dims.push(DimensionResult {
             key: key.to_string(),
             label: label.to_string(),
             count,
             items,
+            ids,
         });
     }
     HealthOverview {
@@ -96,21 +100,15 @@ pub fn overview(songs: &[Song]) -> HealthOverview {
 }
 
 /// 轻量维度的计数（不构造明细，避免大曲库上做无谓的字符串拼接）
-fn count_light(key: &str, songs: &[Song]) -> usize {
+fn light_match(key: &str, s: &Song) -> bool {
     match key {
-        "missing" => songs
-            .iter()
-            .filter(|s| !Path::new(&s.filepath).is_file())
-            .count(),
-        "tags" => songs.iter().filter(|s| tag_gap(s).is_some()).count(),
-        "quality" => songs.iter().filter(|s| quality_gap(s).is_some()).count(),
-        "lyric" => songs.iter().filter(|s| lyric_gap(s).is_some()).count(),
-        "cover" => songs.iter().filter(|s| cover_gap(s).is_some()).count(),
-        "naming" => songs
-            .iter()
-            .filter(|s| s.online.is_none() && naming_gap(&s.filepath).is_some())
-            .count(),
-        _ => 0,
+        "missing" => !Path::new(&s.filepath).is_file(),
+        "tags" => tag_gap(s).is_some(),
+        "quality" => quality_gap(s).is_some(),
+        "lyric" => lyric_gap(s).is_some(),
+        "cover" => cover_gap(s).is_some(),
+        "naming" => s.online.is_none() && naming_gap(&s.filepath).is_some(),
+        _ => false,
     }
 }
 
@@ -129,11 +127,13 @@ pub fn detail(key: &str, songs: &[Song]) -> DimensionResult {
             .filter_map(|s| single_issue(key, s))
             .collect()
     };
+    let ids = items.iter().map(|i| i.id.clone()).collect();
     DimensionResult {
         key: key.to_string(),
         label: label.to_string(),
         count: items.len(),
         items,
+        ids,
     }
 }
 
@@ -317,11 +317,6 @@ fn duplicates(songs: &[Song]) -> Vec<Issue> {
 /// 便利入口：整库 → 概览
 pub fn scan_overview(songs: &[Song]) -> HealthOverview {
     overview(songs)
-}
-
-/// 当前歌单 id 是否值得体检（只有整库有意义）
-pub fn should_scan(dir_id: &str) -> bool {
-    dir_id == LIBRARY_ID
 }
 
 #[cfg(test)]

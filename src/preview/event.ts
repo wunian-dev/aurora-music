@@ -16,56 +16,56 @@ type Cb = (e: { payload: unknown }) => void;
 
 export async function listen<T>(event: string, cb: (e: { payload: T }) => void) {
   const fn = cb as unknown as Cb;
+  // 记录定时器句柄：组件卸载调用 unlisten 时必须取消尚未触发的回调，
+  // 避免卸载后仍 setState 或跨窗口写脏状态。
+  const timers: number[] = [];
+  const later = (ms: number, run: () => void) => {
+    timers.push(window.setTimeout(run, ms));
+  };
+
   if (event === "lyric-lines") {
-    window.setTimeout(
-      () => fn({ payload: { lines: DEMO_LINES, title: "冈仁波齐", artist: "五年" } }),
-      260
-    );
+    later(260, () => fn({ payload: { lines: DEMO_LINES, title: "冈仁波齐", artist: "五年" } }));
   }
   if (event === "lyric-style") {
     // ?scheme=mist 之类可以直接预览某套配色（纯预览用，不进产品逻辑）
     const q = new URLSearchParams(window.location.search);
-    window.setTimeout(
-      () =>
-        fn({
-          payload: {
-            accent: "aurora",
-            scheme: q.get("scheme") ?? "aurora",
-            fontSize: Number(q.get("font") ?? 32),
-            opacity: Number(q.get("opacity") ?? 82),
-          },
-        }),
-      200
+    later(200, () =>
+      fn({
+        payload: {
+          accent: "aurora",
+          scheme: q.get("scheme") ?? "aurora",
+          fontSize: Number(q.get("font") ?? 32),
+          opacity: Number(q.get("opacity") ?? 82),
+        },
+      })
     );
   }
   if (event === "lyric-tick") {
-    window.setTimeout(
-      () => fn({ payload: { position: 4000 + 4 * 4000 + 1800, index: 4, playing: true } }),
-      700
-    );
+    later(700, () => fn({ payload: { position: 4000 + 4 * 4000 + 1800, index: 4, playing: true } }));
   }
   // 预览「有新版本」视觉：加 ?update=1 参数即可，默认不触发。
   // 只在预览层用，产品逻辑里这个事件由 Rust 后台推送。
   if (event === "update-available") {
     const q = new URLSearchParams(window.location.search);
     if (q.get("update")) {
-      window.setTimeout(
-        () =>
-          fn({
-            payload: {
-              check: "update",
-              latest: "2.1.0",
-              current: "2.0.0",
-              url: "https://github.com/wunian-dev/aurora-music/releases/latest",
-              notes: "### 更新\n- 修复了独占模式下切歌偶发爆音\n- 歌词滚动更顺滑\n- 嗅探检测新增分层结论",
-              published: "2026-12-20T00:00:00Z",
-            },
-          }),
-        900
+      later(900, () =>
+        fn({
+          payload: {
+            check: "update",
+            latest: "2.1.0",
+            current: "2.0.0",
+            url: "https://github.com/wunian-dev/aurora-music/releases/latest",
+            notes: "### 更新\n- 修复了独占模式下切歌偶发爆音\n- 歌词滚动更顺滑\n- 嗅探检测新增分层结论",
+            published: "2026-12-20T00:00:00Z",
+          },
+        })
       );
     }
   }
-  return () => {};
+  return () => {
+    for (const t of timers) window.clearTimeout(t);
+    timers.length = 0;
+  };
 }
 
 export async function once<T>(event: string, cb: (e: { payload: T }) => void) {

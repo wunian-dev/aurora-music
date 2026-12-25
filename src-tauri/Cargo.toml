@@ -1,6 +1,6 @@
 [package]
 name = "aurora-music"
-version = "2.5.2"
+version = "2.6.0"
 description = "Aurora Music — 本地音乐播放器（Tauri + Rust 后端）"
 authors = ["五年"]
 edition = "2021"
@@ -14,7 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
@@ -51,3 +51,64 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# 方案 A（2026-12-25）：开发版（cargo run / tauri dev）只对「音频重采样 / FFT / 编解码」
+# 第三方依赖开启 O3 优化，避免 debug 下 rubato/realfft/symphonia 比 release 慢 ~20 倍、
+# 解码线程供粮跟不上 48kHz 消费导致一顿一顿（日志实证欠载补静音 + 音频 0.62 倍速）。
+# 注意：
+# - 项目自身代码仍按 dev 默认 opt-level = 0 编译（保留断点调试、溢出检查）；
+# - 不使用 ["*"] 通配，避免触发 windows / tauri / wry 等巨型 crate 全量 O2/O3 重编；
+# - 下列包名均已对照 Cargo.lock 逐一核实存在，显式列出无未匹配告警。
+[profile.dev.package.rubato]
+opt-level = 3
+
+[profile.dev.package.realfft]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3
+
+[profile.dev.package.strength_reduce]
+opt-level = 3
+
+[profile.dev.package.transpose]
+opt-level = 3
+
+[profile.dev.package.primal-check]
+opt-level = 3
+
+[profile.dev.package.symphonia-core]
+opt-level = 3
+
+[profile.dev.package.symphonia-common]
+opt-level = 3
+
+[profile.dev.package.symphonia-metadata]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-alac]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-flac]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-ogg]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-riff]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-isomp4]
+opt-level = 3

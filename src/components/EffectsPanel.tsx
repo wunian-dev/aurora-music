@@ -1,9 +1,8 @@
-import { Download, Plus, RotateCcw, Save, SlidersHorizontal, Trash2, Upload, X } from "lucide-react";
+import { Download, RotateCcw, Save, SlidersHorizontal, Trash2, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api } from "@/lib/api";
-import { BAND_COUNT, BAND_LABELS, EFFECTS, STAGE_STATUS, type EffectKey } from "@/lib/audio";
-import { native } from "@/lib/native";
+import { BAND_LABELS, EFFECTS, STAGE_STATUS, isStageActive } from "@/lib/audio";
 import { preampForGains } from "@/lib/eq";
 import { usePlayer } from "@/store/player";
 import { toast } from "@/store/toast";
@@ -28,6 +27,7 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
   /** 动态参数下发的 rAF 句柄：拖动滑块时一帧只发一次 IPC */
   const dynRaf = useRef<number>(0);
   const effect = usePlayer((s) => s.effect);
+  const activeCustomPreset = usePlayer((s) => s.activeCustomPreset);
   const gains = usePlayer((s) => s.gains);
   const preamp = preampForGains(gains, 48000);
   const preampDb = 20 * Math.log10(preamp);
@@ -52,6 +52,8 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
       compress: Number(raw.compress ?? 0),
       width: Number(raw.width ?? 1),
       reverb: Number(raw.reverb ?? 0),
+      mono: Boolean(raw.mono),
+      balance: Number(raw.balance ?? 0.5),
     };
   }, [globalStages]);
 
@@ -64,9 +66,15 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
   const [renamingPreset, setRenamingPreset] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
 
+  useEffect(() => {
+    return () => {
+      if (dynRaf.current) cancelAnimationFrame(dynRaf.current);
+    };
+  }, []);
+
   const stageLabels = useMemo(() => {
     return Object.entries(effectStages)
-      .filter(([, v]) => (typeof v === "boolean" ? v : Number(v) > 0 && Number(v) !== 1))
+      .filter(([k, v]) => isStageActive(k, v))
       .map(([k]) => STAGE_STATUS[k]?.label ?? k);
   }, [effectStages]);
 
@@ -158,7 +166,7 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
               onClick={() => setEffect(p.key)}
               className={cn(
                 "rounded-inner border px-3 py-2.5 text-left transition-all duration-200 ease-soft",
-                effect === p.key
+                !activeCustomPreset && effect === p.key
                   ? "border-transparent bg-[linear-gradient(180deg,#2b2d3a,#191a22)] text-white shadow-[0_14px_26px_-16px_rgba(20,21,28,0.8)]"
                   : "border-white/60 bg-white/45 text-ink hover:bg-white/70"
               )}
@@ -167,7 +175,7 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
               <p
                 className={cn(
                   "mt-0.5 line-clamp-2 text-[10.5px] leading-snug",
-                  effect === p.key ? "text-white/60" : "text-ink-3"
+                  !activeCustomPreset && effect === p.key ? "text-white/60" : "text-ink-3"
                 )}
               >
                 {p.desc}
@@ -182,12 +190,14 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
             <span className="truncate text-[10.5px] font-medium text-ink-3">
               {stageLabels.length ? stageLabels.join(" · ") : "直通，无额外处理"}
             </span>
-            {preamp < 0.999 && (
+            {(preamp < 0.995 || preamp > 1.005) && (
               <span
                 className="shrink-0 rounded-[6px] bg-white/60 px-1.5 py-0.5 text-[9.5px] font-semibold tabular-nums text-ink-2"
-                title="为防止提升后削波，整条链前自动衰减这么多"
+                title="EQ 按平均响度自动平衡：轻度收束强提升频段防止音量漂移，偶发尖峰由末端软限幅兜底"
               >
-                预衰减 {preampDb.toFixed(1)} dB
+                {preamp < 1
+                  ? `响度平衡 ${preampDb.toFixed(1)} dB`
+                  : `响度补偿 +${preampDb.toFixed(1)} dB`}
               </span>
             )}
           </div>
@@ -242,6 +252,27 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
 
         <div className="mt-3 rounded-inner border border-white/60 bg-white/45 px-4 py-3">
           <p className="text-[11.5px] font-semibold text-ink-2">动态处理链</p>
+          <div className="mt-2 flex items-center gap-2 text-[10.5px] text-ink-2">
+            {(
+              [
+                ["subsonic", "次声滤波"],
+                ["mono", "单声道"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={`rounded-full border px-2.5 py-1 font-medium transition ${localStages[key] ? "border-accent/40 bg-accent/12 text-ink" : "border-white/60 bg-white/45 text-ink-3"}`}
+                onClick={() => {
+                  const nextStages = { ...localStages, [key]: !localStages[key] };
+                  setLocalStages(nextStages);
+                  setStages(nextStages);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <div className="mt-2.5 space-y-2">
             {(
               [
@@ -282,6 +313,44 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
                   />
                   <span className="w-[30px] shrink-0 text-right text-[9.5px] tabular-nums text-ink-3">
                     {Math.round(v * 100)}
+                  </span>
+                </div>
+              );
+            })}
+            {(
+              [
+                ["width", "声场宽度", "100 = 原样，>100 加宽，<100 收窄"],
+                ["balance", "左右平衡", "50 = 居中，0 = 全左，100 = 全右"],
+              ] as const
+            ).map(([key, label, hint]) => {
+              const raw = Number(localStages[key] ?? (key === "width" ? 1 : 0.5));
+              const shown = Math.round(raw * 100);
+              return (
+                <div key={key} className="flex items-center gap-2.5">
+                  <div className="w-[68px] shrink-0">
+                    <p className="text-[10.5px] font-semibold text-ink-2">{label}</p>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={key === "width" ? 200 : 100}
+                    value={shown}
+                    onChange={(e) => {
+                      const v = Number(e.target.value) / 100;
+                      const nextStages = { ...localStages, [key]: v };
+                      setLocalStages(nextStages);
+                      if (dynRaf.current) cancelAnimationFrame(dynRaf.current);
+                      dynRaf.current = requestAnimationFrame(() => {
+                        dynRaf.current = 0;
+                        setStages(nextStages);
+                      });
+                    }}
+                    className="h-[3px] flex-1 cursor-pointer appearance-none rounded-full bg-[rgba(120,126,180,0.25)] accent-[var(--accent)]"
+                    aria-label={label}
+                    title={hint}
+                  />
+                  <span className="w-[30px] shrink-0 text-right text-[9.5px] tabular-nums text-ink-3">
+                    {shown}
                   </span>
                 </div>
               );
@@ -345,7 +414,12 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
                 ) : (
                   <span
                     key={p.name}
-                    className="group flex items-center gap-1 rounded-full border border-white/70 bg-white/60 py-1 pl-2.5 pr-1 text-[11px] font-medium text-ink transition-colors hover:bg-white/85"
+                    className={cn(
+                      "group flex items-center gap-1 rounded-full border py-1 pl-2.5 pr-1 text-[11px] font-medium transition-colors",
+                      activeCustomPreset === p.name
+                        ? "border-transparent bg-[#222330] text-white"
+                        : "border-white/70 bg-white/60 text-ink hover:bg-white/85"
+                    )}
                   >
                     <button
                       className="max-w-[120px] truncate"
@@ -412,7 +486,12 @@ export function EffectsPanel({ open, onClose, anchor }: Props) {
       </ScrollBody>
 
       <div className="flex shrink-0 items-center justify-end gap-3 border-t border-[var(--line)] px-6 py-4">
-        <Button variant="glass" size="sm" onClick={() => setGains(new Array(BAND_COUNT).fill(0))}>
+        <Button
+          variant="glass"
+          size="sm"
+          title="恢复标准（EQ 旁路并清空所有动态处理参数）"
+          onClick={() => setEffect("standard")}
+        >
           <RotateCcw size={12} strokeWidth={2.2} /> 归零
         </Button>
       </div>

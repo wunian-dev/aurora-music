@@ -118,6 +118,7 @@ impl Ver {
 
 /// 检查结果。**所有失败都在这里表达，不 panic、不抛错。**
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // Update 携带完整 Release 文本字段，每进程仅低频构造一次
 pub enum CheckResult {
     /// 有新版本可用
     Update {
@@ -137,8 +138,10 @@ pub enum CheckResult {
         setup_url: String,
         /// 便携版直链（Release 资产 `*-Portable.exe`，没有则为空）
         portable_url: String,
-        /// 安装版资产 SHA-256（GitHub asset digest，格式 `sha256:...`，没有则为空）
+        /// 安装版资产 SHA-256（GitHub asset digest，64 位 hex，没有则为空）
         setup_sha256: String,
+        /// 便携版资产 SHA-256（64 位 hex，没有则为空）
+        portable_sha256: String,
     },
     /// 已是最新
     UpToDate,
@@ -194,34 +197,16 @@ pub fn compare_release(release: &Value, current: &str) -> CheckResult {
         .unwrap_or(RELEASES_PAGE)
         .to_string();
 
-    // Release 说明只取前 8 行，避免提示条过长
-    let notes = release
-        .get("body")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .lines()
-        .take(8)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
-    // 完整说明（上限 200 行）：给「关于 Aurora Music」的版本更新内容区用。
-    // 提示条仍用上面 8 行版本，保持简洁。
-    let notes_full = release
-        .get("body")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .lines()
-        .take(200)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
+    // 完整说明（上限 200 行 + 2 万字符双上限）：给「关于」弹窗缓存用；
+    // 提示条取前 8 行版本，保持简洁。
+    let notes_full = full_notes_of(release);
+    let notes = short_notes_of(&notes_full);
 
     // 从 release.assets 里挑出安装版 / 便携版直链（browser_download_url）
     let mut setup_url = String::new();
     let mut portable_url = String::new();
     let mut setup_sha256 = String::new();
+    let mut portable_sha256 = String::new();
     if let Some(assets) = release.get("assets").and_then(|x| x.as_array()) {
         for a in assets {
             let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
@@ -244,6 +229,12 @@ pub fn compare_release(release: &Value, current: &str) -> CheckResult {
                     .to_ascii_lowercase();
             } else if lower.ends_with("-portable.exe") {
                 portable_url = dl.to_string();
+                portable_sha256 = a
+                    .get("digest")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches("sha256:")
+                    .to_ascii_lowercase();
             }
         }
     }
@@ -262,10 +253,146 @@ pub fn compare_release(release: &Value, current: &str) -> CheckResult {
         setup_url,
         portable_url,
         setup_sha256,
+        portable_sha256,
     }
 }
 
-/// 联网检查一次。**失败返回 `Failed`，不 panic。**
+/// 严格校验是否为本仓库 GitHub Release 下载页直链（防 `evil.example/?x=github.com/...` 子串绕过）。
+pub fn is_official_release_url(raw: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if u.scheme() != "https" || u.host_str() != Some("github.com") || !u.username().is_empty() {
+        return false;
+    }
+    if u.port_or_known_default() != Some(443) {
+        return false;
+    }
+    let segs: Vec<&str> = u.path_segments().map(|s| s.collect()).unwrap_or_default();
+    // /wunian-dev/aurora-music/releases/download/<tag>/<asset> 或 /releases/latest
+    segs.len() >= 4
+        && segs[0] == "wunian-dev"
+        && segs[1] == "aurora-music"
+        && segs[2] == "releases"
+        && (segs[3] == "download" || segs[3] == "latest")
+}
+
+/// 提取安全的资产文件名：从 URL path 最后一段或显式 file_name 清洗，拒绝路径分隔符与查询串混入。
+pub fn sanitize_asset_file_name(raw: &str) -> String {
+    let s = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string();
+    if s.is_empty() || s.eq_ignore_ascii_case(".exe") {
+        return String::new();
+    }
+    if s.to_ascii_lowercase().ends_with(".exe") {
+        s
+    } else {
+        format!("{s}.exe")
+    }
+}
+
+pub fn url_asset_file_name(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(|x| x.to_string())))
+        .map(|seg| sanitize_asset_file_name(&seg))
+        .unwrap_or_default()
+}
+
+pub fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 当 GitHub asset `digest` 缺失时，按 URL 的 tag + 文件名向官方 API 补查一次 SHA-256。
+pub fn fetch_asset_sha256(client: &reqwest::blocking::Client, url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let segs: Vec<&str> = u.path_segments()?.collect();
+    if segs.len() < 6 || segs[3] != "download" {
+        return None;
+    }
+    let tag = segs[4];
+    let fname = segs[5];
+    let api = format!("https://api.github.com/repos/wunian-dev/aurora-music/releases/tags/{tag}");
+    let v: Value = client.get(api).send().ok()?.json().ok()?;
+    let assets = v.get("assets")?.as_array()?;
+    for a in assets {
+        if a.get("name").and_then(|x| x.as_str()) == Some(fname) {
+            let d = a.get("digest").and_then(|x| x.as_str()).unwrap_or("");
+            let hex = d.trim_start_matches("sha256:").to_ascii_lowercase();
+            if is_valid_sha256(&hex) {
+                return Some(hex);
+            }
+        }
+    }
+    None
+}
+
+/// 单条说明最大字符数：防超长单行把 settings/缓存文件撑爆（200 行上限之外的双保险）。
+pub const MAX_NOTE_CHARS: usize = 20_000;
+
+/// 提取 Release 完整说明（200 行 + MAX_NOTE_CHARS 字符双上限），清理开头误写的字面量 `/n`。
+pub fn full_notes_of(release: &Value) -> String {
+    let raw = release
+        .get("body")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+    let cleaned = raw.strip_prefix("/n").unwrap_or(raw).trim_start();
+    let text = cleaned
+        .lines()
+        .take(200)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    text.chars().take(MAX_NOTE_CHARS).collect()
+}
+
+/// 从完整说明取前 8 行摘要（供更新提示小弹窗与本地缓存的待升级摘要）。
+pub fn short_notes_of(notes_full: &str) -> String {
+    notes_full
+        .lines()
+        .take(8)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+pub fn release_page_for_version(version: &str) -> String {
+    format!("https://github.com/wunian-dev/aurora-music/releases/tag/v{version}")
+}
+
+/// 编译进程序的内置快照（首行 `<!-- version: X.Y.Z -->` 必须与当前编译版本一致才返回正文）。
+/// 断网、首次安装刚升级完本地还没有缓存时兜底，保证「当前版本说明」常驻。
+pub fn bundled_notes_for(expected_version: &str) -> Option<String> {
+    const BUNDLED: &str = include_str!("../../release-notes.md");
+    let mut lines = BUNDLED.lines();
+    let first = lines.next()?.trim();
+    let marked = first
+        .strip_prefix("<!--")?
+        .strip_suffix("-->")?
+        .trim();
+    let marked_ver = marked.strip_prefix("version:")?.trim();
+    let snap_v = Ver::parse(marked_ver)?;
+    let exp_v = Ver::parse(expected_version)?;
+    if snap_v != exp_v {
+        return None;
+    }
+    let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+/// 联网检查一次（唯一拉取远端 Release JSON 的底层入口）。**失败返回 `Failed`，不 panic。**
+/// 上层统一由 `updatecache::run_update_check` 调起（带节流、互斥去重与说明落盘），不直接调它。
 pub fn check_once() -> CheckResult {
     let Ok(client) = crate::download::http::client() else {
         return CheckResult::Failed("网络客户端初始化失败".into());
@@ -287,27 +414,6 @@ pub fn check_once() -> CheckResult {
     }
 
     compare_release(&v, CURRENT_VERSION)
-}
-
-/// 后台检查（启动时调一次）。结果通过回调交给上层（写日志 / 发事件）。
-///
-/// 用独立线程：`check_once` 是阻塞 IO，不能占 async executor。
-pub fn spawn_background_check<F>(on_done: F)
-where
-    F: FnOnce(CheckResult) + Send + 'static,
-{
-    std::thread::Builder::new()
-        .name("update-check".into())
-        .spawn(move || {
-            // 延迟 6 秒：让规则同步（3 秒）先跑完，避免两个请求撞在一起
-            std::thread::sleep(std::time::Duration::from_secs(6));
-            let r = check_once();
-            if !matches!(r, CheckResult::UpToDate) {
-                crate::logger::log(&format!("[版本检查] {}", r.describe()));
-            }
-            on_done(r);
-        })
-        .ok();
 }
 
 // ---------------------------------------------------------------- 单测
@@ -484,6 +590,39 @@ mod tests {
             }
             other => panic!("应检测到更新: {other:?}"),
         }
+    }
+
+    #[test]
+    fn official_url_and_filename_validation() {
+        assert!(is_official_release_url("https://github.com/wunian-dev/aurora-music/releases/download/v2.5.3/Aurora-Setup.exe?a=1"));
+        assert!(!is_official_release_url("https://evil.example/?x=github.com/wunian-dev/aurora-music/releases/"));
+        assert!(!is_official_release_url("https://github.com.evil.example/wunian-dev/aurora-music/releases/download/a/b.exe"));
+        assert!(!is_official_release_url("https://user@github.com/wunian-dev/aurora-music/releases/download/a/b.exe"));
+        assert!(!is_official_release_url("http://github.com/wunian-dev/aurora-music/releases/download/a/b.exe"));
+        assert_eq!(url_asset_file_name("https://github.com/wunian-dev/aurora-music/releases/download/v2.5.3/Aurora-Setup.exe?token=x"), "Aurora-Setup.exe");
+        let tricky = url_asset_file_name("https://github.com/wunian-dev/aurora-music/releases/download/v2.5.3/..%5Cevil.exe?x=1");
+        assert!(tricky.ends_with(".exe") && !tricky.contains("..") && !tricky.contains('\\') && !tricky.contains('/'));
+        assert_eq!(sanitize_asset_file_name("..\\foo"), "foo.exe");
+        assert!(is_valid_sha256(&"a".repeat(64)));
+        assert!(!is_valid_sha256(&"a".repeat(63)));
+    }
+
+    #[test]
+    fn bundled_snapshot_matches_current_version_and_has_body() {
+        let body = bundled_notes_for(CURRENT_VERSION)
+            .expect("内置快照版本必须等于当前 CARGO_PKG_VERSION 且正文非空（升版本后需同步 release-notes.md）");
+        assert!(body.contains("###"), "内置快照应是 Markdown 正文，实际开头: {}", &body[..body.len().min(40)]);
+        assert!(bundled_notes_for("999.999.999").is_none(), "其它版本号不得误用内置快照");
+    }
+
+    #[test]
+    fn full_notes_cleans_leading_typo_and_enforces_char_cap() {
+        let typo = release("v2.6.0", json!({ "body": "/n### 修复\n- 修好了" }));
+        assert_eq!(full_notes_of(&typo), "### 修复\n- 修好了");
+        let huge = "x".repeat(MAX_NOTE_CHARS + 500);
+        let r = release("v2.6.0", json!({ "body": huge }));
+        assert_eq!(full_notes_of(&r).chars().count(), MAX_NOTE_CHARS, "超长正文必须按字符数截断");
+        assert_eq!(short_notes_of("a\nb\nc\nd\ne\nf\ng\nh\ni\nj").lines().count(), 8);
     }
 
     #[test]

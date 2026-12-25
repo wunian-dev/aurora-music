@@ -25,10 +25,15 @@
  */
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const ts = require("typescript");
 
 const ROOT = process.cwd();
 const RUST_DIR = join(ROOT, "src-tauri", "src");
 const API_FILE = join(ROOT, "src", "lib", "api.ts");
+const PREVIEW_API_FILE = join(ROOT, "src", "preview", "api.ts");
 const LIB_FILE = join(ROOT, "src-tauri", "src", "lib.rs");
 
 /** 递归收集 .rs 文件 */
@@ -183,6 +188,32 @@ function parseRegisteredCommands() {
   return registered;
 }
 
+/**
+ * 用 TypeScript AST 精确提取 `export const api = { ... }` 的属性名。
+ * 预览替身不进入 tsc 的 `@/lib/api` 类型检查路径（vite 构建时才做别名替换），
+ * 因此必须在这里单独比对：真实 api.ts 有的方法，preview/api.ts 也必须有，
+ * 否则纯浏览器预览点击对应功能时会抛 `xxx is not a function`。
+ */
+function parseApiObjectMethods(file) {
+  const src = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+  const out = new Set();
+  src.forEachChild((node) => {
+    if (!ts.isVariableStatement(node)) return;
+    for (const decl of node.declarationList.declarations) {
+      if (
+        decl.name.getText(src) === "api" &&
+        decl.initializer &&
+        ts.isObjectLiteralExpression(decl.initializer)
+      ) {
+        for (const prop of decl.initializer.properties) {
+          if (prop.name) out.add(prop.name.getText(src).replace(/["']/g, ""));
+        }
+      }
+    }
+  });
+  return out;
+}
+
 const rust = parseRustCommands();
 const fe = parseFrontendCalls();
 const registered = parseRegisteredCommands();
@@ -232,8 +263,18 @@ if (registered.size === 0) {
   }
 }
 
+// 4. 预览替身方法覆盖：真实 api.ts 里的方法，src/preview/api.ts 必须全部提供
+const realMethods = parseApiObjectMethods(API_FILE);
+const previewMethods = parseApiObjectMethods(PREVIEW_API_FILE);
+for (const m of realMethods) {
+  if (!previewMethods.has(m)) {
+    console.error(`✗ 预览替身 src/preview/api.ts 缺少 api 方法: ${m}（预览下调用会报 not a function）`);
+    broken++;
+  }
+}
+
 console.log(
-  `\n检查了 ${rust.size} 个后端命令、${fe.size} 个前端调用、${registered.size} 个已注册命令。`
+  `\n检查了 ${rust.size} 个后端命令、${fe.size} 个前端调用、${registered.size} 个已注册命令、${realMethods.size} 个预览替身方法覆盖。`
 );
 if (broken) {
   console.error(`发现 ${broken} 处契约不一致。\n`);

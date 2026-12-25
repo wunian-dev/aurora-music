@@ -18,13 +18,24 @@ export const PLAY_MODE_META: Record<PlayMode, { label: string; hint: string }> =
   shuffle: { label: "随机播放", hint: "随机挑一首接着放" },
 };
 
-const lyricCache = new Map<string, LyricLine[]>();
+const lyricCache = new Map<string, { lines: LyricLine[]; staticText: boolean }>();
 
 /** 自定义 EQ 预设（存 settings.customPresets；name 唯一） */
 export interface CustomPreset {
   name: string;
   gains: number[];
   stages: Record<string, unknown>;
+}
+
+/**
+ * EQ 旁路判定（前后端与重启恢复共用同一口径）：
+ * - 内置非「标准」预设恒启用；
+ * - 「标准」下若 6 段增益不全为 0（例如套用了自定义预设或手拖了滑块），同样启用；
+ * - 增益全 0 且选「标准」才是真旁路（比特完美判定要求 EQ 真旁路）。
+ * 动态链不受 EQ 旁路影响：stages 直接发给 Rust，由后端按 `stage_active` 判定。
+ */
+export function isEqEnabledFor(effect: EffectKey, gains: number[]): boolean {
+  return effect !== "standard" || gains.some((g) => Number(g) !== 0);
 }
 
 interface PlayerState {
@@ -38,6 +49,8 @@ interface PlayerState {
   muted: boolean;
   mode: PlayMode;
   effect: EffectKey;
+  /** 当前套用的自定义预设名（仅用于展示与重启标记；DSP 开关由 gains/stages 决定） */
+  activeCustomPreset: string | null;
   gains: number[];
   /** 当前动态链强度（localStages 持久化用；setEffect 时为预设 stages，缺省空对象） */
   stages: Record<string, unknown>;
@@ -74,9 +87,8 @@ interface PlayerState {
   toggle(): void;
   stop(): void;
   next(auto?: boolean): void;
-  prev(force?: boolean): void;
-  // §prev 已无「3 秒重播」阈值，force 仅为兼容旧调用点保留
-  seek(ms: number): void;
+  prev(): void;
+  seek(ms: number): Promise<void>;
   setVolume(v: number): void;
   toggleMute(): void;
   cycleMode(): void;
@@ -105,6 +117,8 @@ interface PlayerState {
 }
 
 let loadToken = 0;
+/** 歌词加载代次：后一次歌词请求（自动加载或手动关联）使旧请求的结果作废 */
+let lyricsToken = 0;
 /** 音量下发的 rAF 句柄：拖动时一帧只发一次 IPC */
 let volumeRaf = 0;
 
@@ -149,6 +163,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   muted: false,
   mode: "sequence",
   effect: "standard",
+  activeCustomPreset: null,
   gains: new Array(BAND_COUNT).fill(0),
   stages: {},
   customPresets: [],
@@ -190,10 +205,17 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         ? (rawStages as Record<string, unknown>)
         : ((EFFECT_MAP[effect]?.stages ?? {}) as Record<string, unknown>);
 
+    const activeCustomPreset =
+      typeof settings.activeCustomPreset === "string" &&
+      customPresets.some((p) => p.name === settings.activeCustomPreset)
+        ? (settings.activeCustomPreset as string)
+        : null;
+
     set({
       volume,
       mode,
       effect,
+      activeCustomPreset,
       gains,
       stages,
       customPresets,
@@ -213,10 +235,10 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     // 那是另一条链路），但比特完美判定读到 EQ=关闭，于是误报「EQ 旁路」。
     // 这里补一次，和后端保持一致。
     void native
-      .setEq(effect !== "standard", gains)
+      .setEq(isEqEnabledFor(effect, gains), gains)
       .catch((e) => console.error("[eq] 启动同步失败", e));
     void native
-      .setDynamics(effect === "standard" ? {} : stages)
+      .setDynamics(stages)
       .catch((e) => console.error("[dynamics] 启动同步失败", e));
   },
 
@@ -298,10 +320,8 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       playing: true,
     });
     engine.setKnownDuration(song.duration || 0);
-    noteSongStart(song.id);
-    // 播放记忆：切到新歌立刻把 songId/进度 0 落盘（防抖不等，防止退进程丢）
-    lastMemoryWrite = performance.now();
-    savePlaybackMemory(song.id, 0, true);
+    // 播放次数与播放记忆只在真正起播成功后记账（移到下方 playFile 成功之后），
+    // 避免探测/打开失败白记一次播放并清掉上一首的续播进度。
 
     // 续播（播放记忆）：是「恢复上次位置」，不是用户切歌 → 解除残留屏蔽
     if (resumeMs > 0) suppressTailUntil = 0;
@@ -316,6 +336,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       if (matchRate) {
         sourceRate =
           (await native.probeRate(song.filepath).catch(() => null)) ?? undefined;
+        if (token !== loadToken) return;
       }
       const opts = {
         device: (settings.outputDevice as string) || null,
@@ -335,11 +356,20 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       //   1. start —— 冷启动时建立输出流（采样率未知时用 48k 兜底）
       //   2. playFile —— 内部按真实采样率决定是否重建 + 装载起播
       const st = await native.start(opts);
+      if (token !== loadToken) return;
       if (!st.running) {
         // 引擎报告没起来：再试一次（常见于上一次 stop_all 之后）
-        await native.start(opts);
+        const st2 = await native.start(opts);
+        if (token !== loadToken) return;
+        if (!st2.running) {
+          throw new Error("音频引擎启动后仍未就绪");
+        }
       }
       await native.playFile(song.filepath);
+      if (token !== loadToken) return;
+      noteSongStart(song.id);
+      lastMemoryWrite = performance.now();
+      savePlaybackMemory(song.id, resumeMs, true);
       // 续播：playFile 装载并起播后，再 seek 到上次位置（放在起播后，
       // 避免被播放器内部控制重置；native.seek 会同步写 lastKnownPosition，
       // 后续引擎重建也能恢复到这个位置）。
@@ -350,6 +380,8 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         void native.log(`播放记忆：续播到 ${resumeMs}ms`);
       }
     } catch (e) {
+      // 已被更新的切歌/暂停覆盖：旧曲失败绝不能污染新曲状态。
+      if (token !== loadToken) return;
       // 失败必须把 playing 复原，否则界面显示"在播"但引擎没跑，
       // 进度条不动、拖动也没反应（因为分母或状态都不对）。
       // 🔴 引擎重建中的软失败（"请再点一次播放"）不弹 audioError 红条 ——
@@ -402,14 +434,16 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   },
 
   toggle() {
-    const { playing, index, queue } = get();
-    if (index < 0 || queue.length === 0) {
-      void get().playIndex(0);
+    const { playing, index, queue, playingId } = get();
+    if (queue.length === 0) return;
+    if (index < 0) {
+      const remembered = playingId ? queue.findIndex((s) => s.id === playingId) : -1;
+      void get().playIndex(remembered >= 0 ? remembered : 0);
       return;
     }
     if (playing) {
       notePause();
-      void native.pause();
+      void native.pause().catch((e) => console.warn("[player] 暂停失败", e));
       // 暂停是高频退出点：把当前进度立即落盘
       savePlaybackMemory(get().playingId || get().current()?.id || "", get().position, true);
       set({ playing: false });
@@ -422,7 +456,10 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       void get().playIndex(index);
       return;
     }
-    void native.play();
+    void native.play().catch((e) => {
+      console.warn("[player] 恢复播放失败", e);
+      set({ playing: false });
+    });
     set({ playing: true });
   },
 
@@ -446,8 +483,9 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     if (queue.length === 0) return;
 
     if (auto && mode === "repeat_one") {
-      void native.seek(0);
-      void native.play();
+      void native.seek(0).catch((e) => console.warn("[player] 单曲循环 seek 失败", e));
+      void native.play().catch((e) => console.warn("[player] 单曲循环 play 失败", e));
+      set({ position: 0, lyricIndex: 0, playing: true });
       return;
     }
     if (mode === "shuffle") {
@@ -469,9 +507,9 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         // 回绕：正序从头（0），倒序从尾（length-1）
         void get().playIndex(dir > 0 ? 0 : queue.length - 1);
       } else {
-        void native.pause();
-        set({ playing: false, position: 0, index: -1, lyrics: [], lyricIndex: -1 });
-        // 顺序播放播完最后一首：记住停止时的歌（进度 0），下次启动还能续上
+        void native.pause().catch((e) => console.warn("[player] 列表末尾暂停失败", e));
+        // 顺序播完停在最后一首（保留当前曲目高亮与歌词，仅回到 0 位置并停止）
+        set({ playing: false, position: 0 });
         savePlaybackMemory(get().playingId, 0, true);
       }
       return;
@@ -484,21 +522,19 @@ export const usePlayer = create<PlayerState>((set, get) => ({
    * 方向随列表正/倒序：正序 = 下标 -1，倒序 = 下标 +1。
    * 保留 force 参数仅为兼容已有调用点（现在无实际差别）。
    */
-  prev(_force = false) {
+  prev() {
     const { queue, index, mode } = get();
     if (queue.length === 0) return;
     const dir = useSettings.getState().get<boolean>("listDesc", false) ? -1 : 1;
     // prev 的方向 = 与 next 相反：正序 -1，倒序 +1
     let i = index - dir;
     if (i < 0 || i >= queue.length) {
-      // 到头回绕：顺序播放停在原歌（与旧行为一致）；
-      // 循环/随机回绕到**另一端**（正序 → 末尾，倒序 → 开头）
       i =
         mode === "repeat_all" || mode === "shuffle"
-          ? dir > 0
+          ? i < 0
             ? queue.length - 1
             : 0
-          : 0;
+          : Math.max(0, Math.min(queue.length - 1, i));
     }
     void get().playIndex(i);
   },
@@ -508,7 +544,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     suppressTailUntil = 0;
     // 必须把 invoke 的失败暴露出来：以前是 void，错误被吞进虚空，
     // 表现成"拖了没反应"却看不到任何线索。
-    native.seek(ms).then(
+    return native.seek(ms).then(
       () => void native.log(`store.seek 完成 ${ms}ms`),
       (e) => void native.log(`store.seek 失败 ${ms}ms: ${e}`)
     );
@@ -558,25 +594,31 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     const spec = EFFECT_MAP[key] ?? EFFECT_MAP.standard;
     const stages = key === "standard" ? {} : ((spec.stages ?? {}) as Record<string, unknown>);
     // 「标准」= 完全旁路（不是增益全 0），这是比特完美判定的第 ④ 条
-    void native.setEq(key !== "standard", spec.gains);
-    // 动态处理链：所有预设都下发，让后端按 stages 决定开关
-    void native.setDynamics(stages);
-    set({ effect: key, gains: spec.gains.slice(), stages });
+    void native.setEq(isEqEnabledFor(key, spec.gains), spec.gains).catch((e) => console.warn("[eq] 下发失败", e));
+    void native.setDynamics(stages).catch((e) => console.warn("[dynamics] 下发失败", e));
+    set({ effect: key, activeCustomPreset: null, gains: spec.gains.slice(), stages });
     const s = useSettings.getState();
     s.set("effect", key);
+    s.set("activeCustomPreset", null);
     s.set("eqGains", spec.gains.slice());
     s.set("effectStages", stages);
   },
 
   setGains(gains) {
-    void native.setEq(get().effect !== "standard", gains);
-    set({ gains: gains.slice() });
-    useSettings.getState().set("eqGains", gains.slice());
+    const effect = get().effect;
+    const enabled = isEqEnabledFor(effect, gains);
+    void native.setEq(enabled, gains).catch((e) => console.warn("[eq] 下发失败", e));
+    // 手拖滑块视为脱离当前自定义预设（但仍沿用其动态链 stages）
+    const clearPreset = get().activeCustomPreset !== null;
+    set({ gains: gains.slice(), activeCustomPreset: null });
+    const s = useSettings.getState();
+    s.set("eqGains", gains.slice());
+    if (clearPreset) s.set("activeCustomPreset", null);
   },
 
   setStages(stages) {
     const next = { ...stages };
-    void native.setDynamics(next);
+    void native.setDynamics(next).catch((e) => console.warn("[dynamics] 下发失败", e));
     set({ stages: next });
     useSettings.getState().set("effectStages", next);
   },
@@ -596,16 +638,16 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   applyCustomPreset(name) {
     const p = get().customPresets.find((x) => x.name === name);
     if (!p) return;
-    // 自定义预设：只要增益/动态链有效就启用 EQ（非「标准」）；「标准」语义只属于内置全旁路
-    const anyGain = p.gains.some((g) => g !== 0);
-    const anyStage = Object.keys(p.stages).length > 0;
-    const enabled = anyGain || anyStage;
-    void native.setEq(enabled, p.gains);
-    void native.setDynamics(p.stages);
-    set({ effect: "standard", gains: p.gains.slice(), stages: { ...p.stages } });
+    const gains = foldGains10(p.gains.map((g) => Number(g) || 0)).slice(0, BAND_COUNT);
+    // 自定义预设以 6 段增益为主：有非零增益就启用 EQ；动态链独立下发，不受 effect 标签影响。
+    const enabled = isEqEnabledFor("standard", gains);
+    void native.setEq(enabled, gains).catch((e) => console.warn("[eq] 自定义预设下发失败", e));
+    void native.setDynamics(p.stages).catch((e) => console.warn("[dynamics] 自定义预设下发失败", e));
+    set({ effect: "standard", activeCustomPreset: name, gains: gains.slice(), stages: { ...p.stages } });
     const s = useSettings.getState();
     s.set("effect", "standard");
-    s.set("eqGains", p.gains.slice());
+    s.set("activeCustomPreset", name);
+    s.set("eqGains", gains.slice());
     s.set("effectStages", p.stages);
     toast.info(`已套用预设「${name}」`);
   },
@@ -620,13 +662,28 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     }
     const next = list.map((p) => (p.name === from ? { ...p, name: trimmed } : p));
     set({ customPresets: next });
-    useSettings.getState().set("customPresets", next);
+    const s = useSettings.getState();
+    s.set("customPresets", next);
+    if (get().activeCustomPreset === from) {
+      set({ activeCustomPreset: trimmed });
+      s.set("activeCustomPreset", trimmed);
+    }
   },
 
   removeCustomPreset(name) {
     const next = get().customPresets.filter((p) => p.name !== name);
     set({ customPresets: next });
-    useSettings.getState().set("customPresets", next);
+    const s = useSettings.getState();
+    s.set("customPresets", next);
+    if (get().activeCustomPreset === name) {
+      // 删除当前在用的自定义预设：回到「标准」并关闭 EQ/动态链，避免无声残留却显示标准
+      set({ effect: "standard", activeCustomPreset: null, gains: EFFECT_MAP.standard.gains.slice(), stages: {} });
+      s.set("activeCustomPreset", null);
+      s.set("eqGains", EFFECT_MAP.standard.gains.slice());
+      s.set("effectStages", {});
+      void native.setEq(false, EFFECT_MAP.standard.gains).catch(() => undefined);
+      void native.setDynamics({}).catch(() => undefined);
+    }
   },
 
   importCustomPresets(list) {
@@ -670,6 +727,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
    *    现在按 id 在 queue 里查；查不到才回退 current()。
    */
   async reloadLyricsFor(songId, path) {
+    const token = ++lyricsToken;
     // 清缓存：用户可能换了一个同名文件，缓存会读到旧内容
     lyricCache.delete(path);
 
@@ -685,35 +743,40 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     }
 
     // 只有"这首就是当前显示的那首"才刷新界面，
-    // 否则会把正在播的另一首歌的歌词顶掉。
-    const curId = st.current()?.id ?? "";
-    const isShowing = curId === songId || (!curId && st.playingId === songId);
-
-    if (import.meta.env.DEV) {
-      console.log("[lyrics] reloadLyricsFor", { songId, path, curId, isShowing });
-    }
-    if (!isShowing) return;
+    // 否则会把正在播的另一首歌的歌词顶掉。await 后仍需复查。
+    const stillShowing = () =>
+      (get().current()?.id ?? "") === songId || (!get().current() && get().playingId === songId);
+    if (!stillShowing()) return;
 
     // 直接走读取，不做 `if (!path) findLyric` 的兜底 —— 路径是确定给的
     if (!path) {
-      set({ lyrics: [], lyricIndex: -1, lyricPath: "", lyricStatic: false });
+      if (token === lyricsToken && stillShowing()) {
+        set({ lyrics: [], lyricIndex: -1, lyricPath: "", lyricStatic: false });
+      }
       return;
     }
     try {
       const parsed = await api.readLyrics(path);
-      lyricCache.set(path, parsed.lines);
+      lyricCache.set(path, { lines: parsed.lines, staticText: Boolean(parsed.staticText) });
+      if (token !== lyricsToken || !stillShowing()) return;
       set({ lyrics: parsed.lines, lyricIndex: -1, lyricPath: path, lyricStatic: Boolean(parsed.staticText) });
     } catch (e) {
+      if (token !== lyricsToken || !stillShowing()) return;
       if (import.meta.env.DEV) console.error("[lyrics] 读取失败", path, e);
       set({ lyrics: [], lyricIndex: -1, lyricPath: "", lyricStatic: false });
     }
   },
 
   async reloadLyrics(song) {
+    const token = ++lyricsToken;
+    const isFresh = () => token === lyricsToken && get().current()?.id === song.id;
+
     // 自定义音源 local 源 · lyric 动作（优先于本地 .lrc；未启用/未声明/失败静默回落）
     try {
       const fromSrc = await api.sourcesLocalLyric(song.title || "", song.artist || "", song.album || "", song.filepath).catch(() => null);
-      if (fromSrc && fromSrc.lines.length > 0 && get().current()?.id === song.id) {
+      if (token !== lyricsToken) return;
+      if (fromSrc && fromSrc.lines.length > 0) {
+        if (!isFresh()) return;
         set({ lyrics: fromSrc.lines, lyricIndex: -1, lyricPath: `lx:${song.filepath}`, lyricStatic: false });
         return;
       }
@@ -724,25 +787,29 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     if (!path) {
       path = (await api.findLyric(song.filepath).catch(() => null)) ?? "";
     }
+    if (token !== lyricsToken || !isFresh()) return;
     if (!path) {
       set({ lyrics: [], lyricIndex: -1, lyricPath: "", lyricStatic: false });
       return;
     }
     const cached = lyricCache.get(path);
     if (cached) {
-      set({ lyrics: cached, lyricIndex: -1, lyricPath: path, lyricStatic: false });
+      set({ lyrics: cached.lines, lyricIndex: -1, lyricPath: path, lyricStatic: cached.staticText });
       return;
     }
     try {
       const parsed = await api.readLyrics(path);
-      lyricCache.set(path, parsed.lines);
+      lyricCache.set(path, { lines: parsed.lines, staticText: Boolean(parsed.staticText) });
+      if (!isFresh()) return;
       set({ lyrics: parsed.lines, lyricIndex: -1, lyricPath: path, lyricStatic: Boolean(parsed.staticText) });
     } catch {
+      if (!isFresh()) return;
       set({ lyrics: [], lyricIndex: -1, lyricPath: "", lyricStatic: false });
     }
   },
 
   setLyricsWindowOpen(open) {
+    if (get().lyricsWindowOpen === open) return;
     set({ lyricsWindowOpen: open });
     useSettings.getState().set("lyricsWindowOpen", open);
   },
@@ -781,7 +848,7 @@ native.onTick((pos, dur, playing, ended) => {
   // 暂停/切歌/拖动期间调 notePause 重置采样时钟，不把停顿算进时长。
   const achievePlaying =
     playing && !ended && !(now < suppressTailUntil && dur > 0 && pos >= dur - 80);
-  if (achievePlaying) noteTick(true, state.playingId || state.current()?.id || "");
+  if (achievePlaying) noteTick(true, state.playingId || state.current()?.id || "", pos);
   else notePause();
 
   // 播放记忆：播放中节流保存进度（切歌/暂停/seek/退出时另有立即写盘）

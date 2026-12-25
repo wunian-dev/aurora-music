@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { engine } from "@/lib/audio";
 import { native } from "@/lib/native";
 import { formatTime } from "@/lib/format";
 import { usePlayer } from "@/store/player";
@@ -82,7 +81,7 @@ export function ProgressBar({ className }: { className?: string }) {
     lockUntil.current = performance.now() + 250;
     // 记下来：拖动是不是真的发出去了。devtools 里不看日志就该看到这行。
     void native.log(`progressBar seek → ${Math.round(target)}ms (dur=${Math.round(dur)})`);
-    void Promise.resolve(seek(target)).catch((e) => {
+    void seek(target).catch((e) => {
       lockUntil.current = 0;
       void native.log(`progressBar seek 失败: ${e}`);
     });

@@ -27,15 +27,6 @@ pub fn to_i24(sample: f32) -> i32 {
         .clamp(-8_388_608.0, 8_388_607.0) as i32
 }
 
-/// 32 位 PCM。用 `f64` 缩放：`f32` 存不下全部 32 位整数，
-/// 16/24 位源必须精确落在「左移若干位」的格点上。
-#[inline]
-pub fn to_i32(sample: f32) -> i32 {
-    (f64::from(sample) * 2_147_483_648.0)
-        .round()
-        .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32
-}
-
 /// 16 位输出的 TPDF 抖动。
 ///
 /// 经过链路改动的样本（音量、EQ、淡入淡出）会落在两个 16 位格点之间，
@@ -85,6 +76,13 @@ impl Default for Dither16 {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[cfg(test)]
+pub fn to_i32(sample: f32) -> i32 {
+    (f64::from(sample) * 2_147_483_648.0)
+        .round()
+        .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32
 }
 
 #[cfg(test)]

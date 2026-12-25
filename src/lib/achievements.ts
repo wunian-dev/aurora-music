@@ -32,8 +32,10 @@ export interface AchievementData {
   listeningMs: number;
   /** 听过的不同歌曲 id */
   uniqueSongs: string[];
-  /** 连续天数 */
+  /** 当前连续天数 */
   streakDays: number;
+  /** 历史最长连续天数（旧数据缺省时以当前 streakDays 为下限补齐） */
+  longestStreakDays: number;
   /** 连续最后一天（YYYY-MM-DD） */
   lastDay: string;
   /** 22:00–04:00 累计时长（ms） */
@@ -55,6 +57,7 @@ export const EMPTY_DATA: AchievementData = {
   listeningMs: 0,
   uniqueSongs: [],
   streakDays: 0,
+  longestStreakDays: 0,
   lastDay: "",
   nightMs: 0,
   unlocked: {},
@@ -86,6 +89,7 @@ export function normalizeData(raw: unknown): AchievementData {
     listeningMs: num(o.listeningMs),
     uniqueSongs: strArr(o.uniqueSongs),
     streakDays: num(o.streakDays),
+    longestStreakDays: Math.max(num(o.longestStreakDays), num(o.streakDays)),
     lastDay: str(o.lastDay),
     nightMs: num(o.nightMs),
     unlocked: numRec(o.unlocked),
@@ -172,16 +176,6 @@ export interface Honor {
 
 /** 由「档位 1~5」映射到（材质 + 星标）：
  *  1 银 2★　2 银 3★　3 金 3★　4 金 4★　5 铂金 5★ */
-export function honorFromRank(rank: 1 | 2 | 3 | 4 | 5): Honor {
-  switch (rank) {
-    case 1: return { tier: "silver", stars: 2 };
-    case 2: return { tier: "silver", stars: 3 };
-    case 3: return { tier: "gold", stars: 3 };
-    case 4: return { tier: "gold", stars: 4 };
-    default: return { tier: "platinum", stars: 5 };
-  }
-}
-
 /** 旧数据（unlocked/hidden 只存了时间戳）仍可显示「？？？」：不影响文件格式，无需迁移 */
 export interface HiddenAchievement {
   id: string;
@@ -334,6 +328,7 @@ function isNight(now: number): boolean {
 function advanceStreak(d: AchievementData, day: string): void {
   if (!d.lastDay) {
     d.streakDays = 1;
+    d.longestStreakDays = Math.max(d.longestStreakDays || 0, d.streakDays);
     d.lastDay = day;
     return;
   }
@@ -344,6 +339,7 @@ function advanceStreak(d: AchievementData, day: string): void {
   const diff = Math.round((cur.getTime() - prev.getTime()) / 86_400_000);
   if (diff === 1) d.streakDays += 1;
   else d.streakDays = 1;
+  d.longestStreakDays = Math.max(d.longestStreakDays || 0, d.streakDays);
   d.lastDay = day;
 }
 

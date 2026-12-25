@@ -34,8 +34,17 @@ export function BitPerfectPill() {
 
   const perfect = status.bit_perfect;
   const reason = status.bit_perfect_reason ?? "";
-  const resampling = reason.includes("重采样");
-  const label = perfect ? "完美比特" : resampling ? "已重采样" : "共享输出";
+  const label = perfect
+    ? "完美比特"
+    : !status.exclusive_engaged
+      ? "共享输出"
+      : status.sample_rate !== status.source_rate && status.source_rate > 0
+        ? "已重采样"
+        : reason.includes("EQ")
+          ? "EQ 生效中"
+          : reason.includes("动态")
+            ? "音效处理中"
+            : "非比特完美";
   const detail = perfect
     ? `${status.device || "默认设备"} · ${status.sample_rate} Hz · ${status.channels} ch · ${
         status.exclusive_format || "独占"

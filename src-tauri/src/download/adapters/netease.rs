@@ -105,6 +105,8 @@ impl Default for NeteaseAdapter {
     }
 }
 
+type BatchIdsResult = (Vec<(u64, u32, String)>, Vec<(u64, u32, String)>);
+
 impl NeteaseAdapter {
     fn detail(&self, cl: &reqwest::blocking::Client, id: &str) -> Option<Value> {
         let url = rules::with_rules(|r| {
@@ -124,7 +126,7 @@ impl NeteaseAdapter {
         cl: &reqwest::blocking::Client,
         ids_csv: &str,
         level: &str,
-    ) -> (Vec<(u64, u32, String)>, Vec<(u64, u32, String)>) {
+    ) -> BatchIdsResult {
         let eapi = self.probe_batch_eapi(cl, ids_csv, level).unwrap_or_default();
         if !eapi.is_empty() {
             return (eapi, Vec::new());

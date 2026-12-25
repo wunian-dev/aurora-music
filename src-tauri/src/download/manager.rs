@@ -70,6 +70,9 @@ pub struct DownloadManager {
     credentials: Option<Arc<crate::download::CredentialStore>>,
     /// 应用数据根目录（用来还原"默认保存位置"）
     default_root: Mutex<Option<PathBuf>>,
+    /// 当前**真实存活**的 worker 线程任务 id 集合。
+    /// 这是防「暂停未退出 + 恢复再拉一条线程写同一文件」的唯一权威计数。
+    active_workers: Mutex<std::collections::HashSet<String>>,
 }
 
 impl DownloadManager {
@@ -94,6 +97,7 @@ impl DownloadManager {
             started: Mutex::new(false),
             credentials,
             default_root: Mutex::new(root),
+            active_workers: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -203,30 +207,50 @@ impl DownloadManager {
 
     pub fn pause(&self, id: &str) -> bool {
         let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        let ctl = table.control(id);
-        if let Some(ctl) = &ctl {
+        let Some(t) = table.get(id) else { return false };
+        if !matches!(
+            t.state,
+            TaskState::Queued
+                | TaskState::Preprocess
+                | TaskState::Downloading
+                | TaskState::Postprocess
+                | TaskState::Retrying
+        ) {
+            return false;
+        }
+        if let Some(ctl) = table.control(id) {
             ctl.pause.store(true, Ordering::SeqCst);
         }
         let ok = table.set_state(id, TaskState::Paused);
-        table.update(id, |t| t.message = "已暂停".into());
+        if ok {
+            table.update(id, |t| {
+                t.message = "已暂停".into();
+                t.speed = 0.0;
+            });
+        }
         drop(table);
         self.emit_task("state", self.task_of(id));
         self.emit_all("changed");
+        self.notify();
         ok
     }
 
     pub fn resume(&self, id: &str) -> bool {
         let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(table.get(id).map(|t| t.state), Some(TaskState::Paused)) {
+            return false;
+        }
         if let Some(ctl) = table.control(id) {
             ctl.pause.store(false, Ordering::SeqCst);
             ctl.cancel.store(false, Ordering::SeqCst);
         }
         let ok = table.set_state(id, TaskState::Queued);
-        table.update(id, |t| {
-            t.message = "已恢复，等待重新排队".into();
-            t.error = None;
-            t.attempt = 0;
-        });
+        if ok {
+            table.update(id, |t| {
+                t.message = "已恢复，等待重新排队".into();
+                t.error = None;
+            });
+        }
         drop(table);
         self.emit_task("state", self.task_of(id));
         self.emit_all("changed");
@@ -236,11 +260,20 @@ impl DownloadManager {
 
     pub fn cancel(&self, id: &str) -> bool {
         let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(t) = table.get(id) else { return false };
+        if t.state.is_terminal() {
+            return false;
+        }
         if let Some(ctl) = table.control(id) {
             ctl.cancel.store(true, Ordering::SeqCst);
         }
         let ok = table.set_state(id, TaskState::Cancelled);
-        table.update(id, |t| t.message = "已取消".into());
+        if ok {
+            table.update(id, |t| {
+                t.message = "已取消".into();
+                t.speed = 0.0;
+            });
+        }
         drop(table);
         self.emit_task("state", self.task_of(id));
         self.emit_all("changed");
@@ -250,21 +283,27 @@ impl DownloadManager {
 
     pub fn retry(&self, id: &str) -> bool {
         let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ctl) = table.control(id) {
-            ctl.cancel.store(false, Ordering::SeqCst);
-            ctl.pause.store(false, Ordering::SeqCst);
-        }
         let ok = table.set_state(id, TaskState::Queued);
-        table.update(id, |t| {
-            t.attempt = 0;
-            t.error = None;
-            t.progress = 0.0;
-            t.message = "重新排队".into();
-        });
+        if ok {
+            if let Some(ctl) = table.control(id) {
+                ctl.cancel.store(false, Ordering::SeqCst);
+                ctl.pause.store(false, Ordering::SeqCst);
+            }
+            table.update(id, |t| {
+                t.attempt = 0;
+                t.refresh_count = 0;
+                t.error = None;
+                t.progress = 0.0;
+                t.downloaded = 0;
+                t.message = "重新排队".into();
+            });
+        }
         drop(table);
         self.emit_task("state", self.task_of(id));
         self.emit_all("changed");
-        self.notify();
+        if ok {
+            self.notify();
+        }
         ok
     }
 
@@ -369,14 +408,12 @@ impl DownloadManager {
     fn schedule_loop(self: Arc<Self>) {
         loop {
             let settings = self.settings();
-            let running = {
-                let table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-                table
-                    .snapshot()
-                    .iter()
-                    .filter(|t| matches!(t.state, TaskState::Preprocess | TaskState::Downloading | TaskState::Postprocess))
-                    .count()
-            };
+            // 并发数以**真实存活的 worker 线程数**为准（暂停未退出的 worker 也占额度）
+            let running = self
+                .active_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
             let free = settings.concurrency.saturating_sub(running);
 
             if free > 0 {
@@ -385,8 +422,9 @@ impl DownloadManager {
                     table.next_queued()
                 };
                 if let Some(id) = next {
-                    self.spawn_worker(id);
-                    continue; // 立刻再判一次，尽量把并发塞满
+                    if self.spawn_worker(id) {
+                        continue; // 成功占了一个额度，立刻再判一次
+                    }
                 }
             }
 
@@ -399,14 +437,23 @@ impl DownloadManager {
         }
     }
 
-    fn spawn_worker(self: &Arc<Self>, id: String) {
-        // 先占状态，避免调度循环在 worker 起线程前又挑到同一个任务
+    /// 返回 true 表示确实拉起了新 worker；同一 id 已有存活 worker 时绝不重复起线程。
+    fn spawn_worker(self: &Arc<Self>, id: String) -> bool {
         {
-            let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(table.get(&id).map(|t| t.state), Some(TaskState::Queued)) {
-                return;
+            let mut active = self
+                .active_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !active.insert(id.clone()) {
+                return false;
             }
-            table.set_state(&id, TaskState::Preprocess);
+            let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(table.get(&id).map(|t| t.state), Some(TaskState::Queued))
+                || !table.set_state(&id, TaskState::Preprocess)
+            {
+                active.remove(&id);
+                return false;
+            }
             table.update(&id, |t| t.message = "准备中…".into());
         }
         self.emit_task("state", self.task_of(&id));
@@ -416,13 +463,30 @@ impl DownloadManager {
             .name(format!("aurora-dl-{id}"))
             .spawn({
                 let id2 = id.clone();
-                move || me.run_task(&id2)
+                move || {
+                    me.run_task(&id2);
+                    me.active_workers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id2);
+                    // 唤醒调度器：若任务在 worker 退出途中被恢复成 Queued，现在可以安全重排了
+                    me.notify();
+                }
             });
-        if spawned.is_err() {
+        if let Err(e) = spawned {
+            self.active_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             table.set_state(&id, TaskState::Failed);
-            table.update(&id, |t| t.error = Some("无法创建下载线程".into()));
+            table.update(&id, |t| t.error = Some(format!("无法创建下载线程: {e}")));
+            drop(table);
+            crate::logger::log(&format!("[dl:{id}] 无法创建下载线程: {e}"));
+            self.emit_task("failed", self.task_of(&id));
+            return false;
         }
+        true
     }
 
     /// 一个任务的完整生命周期：传输 →（失败则退避重试 / 刷新链接）→ 落库回调
@@ -455,7 +519,6 @@ impl DownloadManager {
         // 进度推事件要做三重节流：时间、百分比、状态
         let last_emit = Mutex::new(Instant::now() - Duration::from_secs(1));
         let last_pct = Mutex::new(-1.0f64);
-        let started = Instant::now();
 
         loop {
             if ctl.cancel.load(Ordering::SeqCst) {
@@ -469,25 +532,42 @@ impl DownloadManager {
 
             {
                 let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-                if !matches!(table.get(id).map(|t| t.state), Some(TaskState::Preprocess)) {
-                    // 状态被别人改过（例如整体暂停），不要继续跑
-                    if matches!(table.get(id).map(|t| t.state), Some(TaskState::Paused)) {
+                let cur = table.get(id).map(|t| t.state);
+                // 状态被外部改成 Queued（暂停中被恢复重排）或其它状态时：
+                // 本 worker 只负责退出，绝不把 Queued 改回 Downloading。
+                if !matches!(cur, Some(TaskState::Preprocess | TaskState::Downloading)) {
+                    return;
+                }
+                if cur == Some(TaskState::Preprocess) {
+                    if !table.set_state(id, TaskState::Downloading) {
                         return;
                     }
+                    table.update(id, |t| {
+                        t.message = "传输中…".into();
+                        t.error = None;
+                    });
                 }
-                table.set_state(id, TaskState::Downloading).then(|| {});
-                table.update(id, |t| {
-                    t.message = "传输中…".into();
-                    t.error = None;
-                });
             }
             self.emit_task("state", self.task_of(id));
 
             let mgr = self.clone();
             let limit_kbps = settings.speed_limit_kbps;
+            // 每次尝试/续传独立计速：扣除断点续传已有偏移量，跨重试不累计旧时长
+            let attempt_started = Instant::now();
+            let first_done = std::sync::atomic::AtomicU64::new(u64::MAX);
             let on_progress = |done: u64, total: u64| {
-                // 限速：按「已用量 / 应有时长」算该睡多久
-                pace(done, started.elapsed(), limit_kbps);
+                let base = {
+                    let prev = first_done.load(Ordering::Relaxed);
+                    if prev == u64::MAX {
+                        first_done.store(done, Ordering::Relaxed);
+                        done
+                    } else {
+                        prev.min(done)
+                    }
+                };
+                let transferred = done.saturating_sub(base);
+                let attempt_secs = attempt_started.elapsed().as_secs_f64();
+                pace(transferred, attempt_started.elapsed(), limit_kbps);
                 let mut last = last_emit.lock().unwrap_or_else(|e| e.into_inner());
                 let pct = if total > 0 {
                     (done as f64 / total as f64) * 100.0
@@ -504,8 +584,8 @@ impl DownloadManager {
                 *lp = pct;
                 drop(lp);
 
-                let speed = if started.elapsed().as_secs_f64() > 0.2 {
-                    done as f64 / started.elapsed().as_secs_f64()
+                let speed = if attempt_secs > 0.2 {
+                    transferred as f64 / attempt_secs
                 } else {
                     0.0
                 };
@@ -547,27 +627,47 @@ impl DownloadManager {
 
             match outcome {
                 Outcome::Done { audio_path, lrc_path } => {
-                    self.tasks
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .set_state(id, TaskState::Postprocess)
-                        .then(|| {});
-                    self.emit_task("state", self.task_of(id));
+                    // 完成前用户已取消/暂停 → 绝不标 100% Completed 也不发 done 事件
+                    if ctl.cancel.load(Ordering::SeqCst) {
+                        self.settle(id, TaskState::Cancelled, "已取消");
+                        return;
+                    }
+                    if ctl.pause.load(Ordering::SeqCst) {
+                        self.settle(id, TaskState::Paused, "已暂停");
+                        return;
+                    }
                     let lrc_s = lrc_path
                         .as_ref()
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    let ctl_pause = ctl.pause.load(Ordering::SeqCst);
-                    let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-                    table.update(id, |t| {
-                        t.audio_path = audio_path.to_string_lossy().to_string();
-                        t.lrc_path = lrc_s.clone();
-                        t.progress = 100.0;
-                        t.message = "已完成".into();
-                    });
-                    table.set_state(id, TaskState::Completed).then(|| {});
-                    drop(table);
-                    let _ = ctl_pause;
+                    let completed = {
+                        let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                        if !table.set_state(id, TaskState::Postprocess) {
+                            false
+                        } else {
+                            table.update(id, |t| {
+                                t.audio_path = audio_path.to_string_lossy().to_string();
+                                t.lrc_path = lrc_s.clone();
+                            });
+                            if table.set_state(id, TaskState::Completed) {
+                                table.update(id, |t| {
+                                    t.progress = 100.0;
+                                    t.message = "已完成".into();
+                                });
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if !completed {
+                        crate::logger::log(&format!(
+                            "[dl:{id}] 完成落盘时状态已变更，跳过 Completed/done 事件"
+                        ));
+                        self.emit_task("state", self.task_of(id));
+                        self.emit_all("changed");
+                        return;
+                    }
                     crate::logger::log(&format!(
                         "[dl:{id}] 完成 {} ({})",
                         audio_path.display(),
@@ -578,6 +678,11 @@ impl DownloadManager {
                     return;
                 }
                 Outcome::Interrupted(state) => {
+                    // 暂停退出途中用户已点了恢复（状态已被 resume 置为 Queued 且清掉 pause）：
+                    // 直接退出本 worker，把状态留给新 worker，绝不能改回 Paused。
+                    if state == TaskState::Paused && !ctl.pause.load(Ordering::SeqCst) {
+                        return;
+                    }
                     self.settle(id, state, state.label());
                     return;
                 }
@@ -620,7 +725,7 @@ impl DownloadManager {
                     self.emit_task("state", self.task_of(id));
 
                     // 刷新地址时带上当前登录态：会员曲目的直链只有登录后能拿到
-                    let creds = mgr_creds(&self);
+                    let creds = mgr_creds(self);
                     let fresh = jobs::refresh_streams(
                         &task.song.platform,
                         &task.song,
@@ -720,7 +825,14 @@ impl DownloadManager {
 
     fn settle(&self, id: &str, state: TaskState, msg: &str) {
         let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = table.set_state(id, state);
+        if !table.set_state(id, state) {
+            drop(table);
+            crate::logger::log(&format!(
+                "[dl:{id}] settle 到 {:?} 被拒绝（状态已变化），不改写消息",
+                state
+            ));
+            return;
+        }
         table.update(id, |t| {
             t.speed = 0.0;
             t.message = msg.to_string();
@@ -732,7 +844,11 @@ impl DownloadManager {
 
     fn finish_failed(&self, id: &str, msg: String) {
         let mut table = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = table.set_state(id, TaskState::Failed);
+        if !table.set_state(id, TaskState::Failed) {
+            drop(table);
+            crate::logger::log(&format!("[dl:{id}] 标记失败被拒绝（状态已变化）：{msg}"));
+            return;
+        }
         table.update(id, |t| {
             t.error = Some(msg.clone());
             t.message = msg.clone();
@@ -810,5 +926,84 @@ mod tests {
         let songs = m.songs_dir.lock().unwrap().clone();
         assert!(songs.ends_with("cache/songs") || songs.ends_with("cache\\songs"));
         assert!(!songs.to_string_lossy().contains("Aurora"));
+    }
+
+    fn dummy_remote() -> RemoteSong {
+        RemoteSong {
+            platform: "netease".into(),
+            platform_name: "网易云音乐".into(),
+            song_id: "t1".into(),
+            name: "测试歌".into(),
+            artist: "测试".into(),
+            album: String::new(),
+            duration: 1000,
+            streams: vec![crate::download::types::AudioStream {
+                url: "https://example.com/a.mp3".into(),
+                quality: Quality::High,
+                ext: "mp3".into(),
+                referer: String::new(),
+                ua: String::new(),
+            }],
+            lyric_text: String::new(),
+            cover_url: String::new(),
+            downloadable: true,
+            note: String::new(),
+            requested_quality: None,
+            available_quality: None,
+            source_ref: String::new(),
+        }
+    }
+
+    #[test]
+    fn cancelled_retry_queues_and_resets_refresh_count() {
+        let m = mgr();
+        let task = DownloadTask::new(dummy_remote(), 3, Quality::High);
+        let id = task.id.clone();
+        {
+            let mut table = m.tasks.lock().unwrap();
+            table.insert(task);
+            table.set_state(&id, TaskState::Downloading);
+            assert!(table.set_state(&id, TaskState::Cancelled));
+            table.update(&id, |t| {
+                t.refresh_count = 5;
+                t.attempt = 3;
+                t.progress = 42.0;
+            });
+        }
+        assert!(m.retry(&id));
+        let t = m.task_of(&id);
+        assert_eq!(t.state, TaskState::Queued);
+        assert_eq!(t.refresh_count, 0);
+        assert_eq!(t.attempt, 0);
+        assert_eq!(t.progress, 0.0);
+
+        // 已取消任务不能被 pause
+        let id2 = {
+            let mut table = m.tasks.lock().unwrap();
+            let mut t2 = DownloadTask::new(dummy_remote(), 3, Quality::High);
+            t2.id = "dl-other".into();
+            let k = t2.id.clone();
+            table.insert(t2);
+            table.set_state(&k, TaskState::Cancelled);
+            k
+        };
+        assert!(!m.pause(&id2));
+        assert!(!m.pause("no-such-task"));
+    }
+
+    #[test]
+    fn spawn_worker_does_not_duplicate_active_worker() {
+        let m = mgr();
+        let task = DownloadTask::new(dummy_remote(), 3, Quality::High);
+        let id = task.id.clone();
+        m.tasks.lock().unwrap().insert(task);
+        // 模拟该 id 已有存活 worker
+        m.active_workers.lock().unwrap().insert(id.clone());
+        assert!(!m.spawn_worker(id.clone()));
+        assert_eq!(
+            m.task_of(&id).state,
+            TaskState::Queued,
+            "已有存活 worker 时不得把状态改成 Preprocess"
+        );
     }
 }

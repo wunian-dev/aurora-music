@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { api } from "@/lib/api";
 import { applyAccent } from "@/lib/theme";
-import { LIBRARY_ID, ONLINE_ID, type Playlist, type Snapshot, type Song } from "@/lib/types";
+import { LIBRARY_ID, ONLINE_ID, type HealthDimension, type Playlist, type Snapshot, type Song } from "@/lib/types";
 import { usePlayer } from "./player";
 import { useSettings } from "./settings";
 import { toast } from "./toast";
@@ -36,30 +36,43 @@ interface AppState {
   attachLyric(songId: string, path: string): Promise<void>;
   /** 待处理的体检问题总数。0 = 侧边栏不显示红点。 */
   healthIssues: number;
+  /** 下载任务完成后的入库状态（供任务行显示真实去向） */
+  ingestStatus: Record<string, "ok" | "failed">;
+  noteIngestStatus(taskId: string, status: "ok" | "failed"): void;
   /** 启动后静默扫一次体检（不弹窗、不阻塞、失败静默） */
   refreshHealthPing(): Promise<void>;
   /**
-   * 「忽略本次提醒」：把当前问题总数记成已读（持久化到 settings.healthDismissedCount）。
-   * 红点消失；之后新增问题（总数 > 已读值）会重新亮起。
+   * 「忽略本次提醒」：把当前问题条目 id 集合记成已读（持久化到 settings.healthDismissedKeys）。
+   * 红点消失；之后出现未读条目（哪怕总数不变）会重新亮起。
    */
   dismissHealth(): void;
-  /** 把外部确认过的问题总数同步进红点状态（体检弹窗重新检查后调用） */
-  syncHealthIssues(total: number): void;
+  /** 把外部确认过的问题维度同步进红点状态（体检弹窗重新检查后调用） */
+  syncHealthIssues(dims: HealthDimension[]): void;
 }
 
-export const useApp = create<AppState>((set, get) => ({
-  songs: [],
-  playlists: [],
-  currentId: LIBRARY_ID,
-  dataDir: "",
-  ready: false,
-  busy: null,
-  healthIssues: 0,
+let initPromise: Promise<void> | null = null;
+let snapshotReqSeq = 0;
+let lastHealthKeys: string[] = [];
 
-  async init() {
+function collectHealthKeys(dims: HealthDimension[]): string[] {
+  const keys: string[] = [];
+  for (const d of dims) {
+    if (Array.isArray(d.ids)) {
+      for (const id of d.ids) keys.push(`${d.key}:${id}`);
+    } else {
+      for (const it of d.items ?? []) keys.push(`${d.key}:${it.id}`);
+    }
+  }
+  return keys;
+}
+
+function runAppInit(
+  set: (partial: Partial<AppState>) => void,
+  get: () => AppState
+): Promise<void> {
+  return (async () => {
     try {
-      // 🔴 Win11 上 WebView2 启动更快，get_snapshot 偶尔早于后端 app.manage(st)
-      //    到达 → "state not managed for field 'state'"，短重试即可自愈。
+      // Win11 上 WebView2 启动更快，get_snapshot 偶尔早于后端 app.manage(st)
       let snap: Snapshot | null = null;
       for (let i = 0; i < 6; i++) {
         try {
@@ -80,30 +93,24 @@ export const useApp = create<AppState>((set, get) => ({
       applyAccent(String(snap.settings.accent ?? "aurora"));
       set({ ready: true });
 
-      // 下载完成 / 下载入库后，后端会广播 library-changed。
-      // 主动拉一次快照：用户在下载面板点了「下载并导入」，
-      // 右侧列表要立刻出现新歌，而不是等下次重启。
+      // 只注册一次（init 本身已被 initPromise 幂等保护）；并发快照用序号防旧覆盖新
       void listen("library-changed", () => {
+        const seq = ++snapshotReqSeq;
         void api
           .snapshot()
-          .then((snap) => useApp.getState().applySnapshot(snap))
+          .then((snap) => {
+            if (seq === snapshotReqSeq) useApp.getState().applySnapshot(snap);
+          })
           .catch((e) => console.warn("刷新音乐库失败:", e));
-        // 曲库变了（补全/删除/导入）→ 重算体检红点，避免侧栏数字长期停在旧值
         void get().refreshHealthPing();
       });
 
-      // 启动后静默跑一次体检，有问题的维度会在侧边栏「体检」上亮红点。
-      // 放在 prepare 之前、且不 await —— 它慢（大曲库要读全部文件标签），
-      // 绝不能阻塞首屏。失败也不影响任何主流程。
       void get().refreshHealthPing();
 
       const lastId = String(snap.settings.lastSongId ?? "");
-      // 播放记忆：连同上一次播放进度一起恢复（只回填显示 + 待续播位置，
-      // 真正的 seek 在用户第一次点播放时由 playIndex 完成）
       const lastPos = Number(snap.settings.lastPosition ?? 0) || 0;
       if (lastId) await usePlayer.getState().prepare(lastId, lastPos);
 
-      // 后台增量扫描：清理缺失文件、补入新歌、补齐时长
       void (async () => {
         set({ busy: "正在同步音乐文件夹…" });
         try {
@@ -120,9 +127,30 @@ export const useApp = create<AppState>((set, get) => ({
     } catch (e) {
       set({ ready: true });
       toast.error(`初始化失败：${e}`);
+      initPromise = null;
     }
+  })();
+}
+
+export const useApp = create<AppState>((set, get) => ({
+  songs: [],
+  playlists: [],
+  currentId: LIBRARY_ID,
+  dataDir: "",
+  ready: false,
+  busy: null,
+  healthIssues: 0,
+  ingestStatus: {},
+  noteIngestStatus(taskId, status) {
+    set((s) => ({ ingestStatus: { ...s.ingestStatus, [taskId]: status } }));
   },
 
+  async init() {
+    // StrictMode 下 Effect 会执行两次：共享同一个 Promise，避免双重监听/重复扫描
+    if (initPromise) return initPromise;
+    initPromise = runAppInit(set, get);
+    return initPromise;
+  },
   applySnapshot(snap) {
     const player = usePlayer.getState();
     const currentSongId = player.current()?.id;
@@ -145,27 +173,32 @@ export const useApp = create<AppState>((set, get) => ({
       // `quality`（低码率/假无损）只提示不改文件，也算需要处理；
       // 但 `naming` 这类用户可能故意保留的，先一并计入 —— 红点只是入口提示，
       // 点进去能看到具体是什么。
+      get().syncHealthIssues(res.dims);
       const total = res.dims.reduce((n, d) => n + d.count, 0);
-      get().syncHealthIssues(total);
       if (total > 0) {
         console.log(`[health] 启动体检发现 ${total} 个待处理项`);
       }
     } catch (e) {
-      console.warn("[health] 启动体检失败（已忽略）", e);
+      console.warn("[health] 启动体检失败（保留当前红点状态）", e);
     }
   },
 
-  /** 红点口径：问题总数 > 已「忽略本次提醒」的数量 才亮（新问题会重新亮起） */
-  syncHealthIssues(total: number) {
-    const dismissed = Number(useSettings.getState().get<number>("healthDismissedCount", 0)) || 0;
-    const visible = total > dismissed ? total : 0;
+  /** 红点口径：存在未被「忽略本次提醒」的条目（按条目 id 差集判断，修好+新增同数也会亮） */
+  syncHealthIssues(dims: HealthDimension[]) {
+    lastHealthKeys = collectHealthKeys(dims);
+    const dismissedRaw = useSettings.getState().get<string[]>("healthDismissedKeys", []);
+    const dismissed = new Set(Array.isArray(dismissedRaw) ? dismissedRaw : []);
+    const unSeen = lastHealthKeys.filter((k) => !dismissed.has(k)).length;
+    const visible = lastHealthKeys.length === 0 ? 0 : unSeen;
     if (get().healthIssues !== visible) set({ healthIssues: visible });
   },
 
   dismissHealth() {
-    // 以当前红点对应的问题总数为已读值（持久化，重启仍保持熄灭）
-    const cur = get().healthIssues;
-    useSettings.getState().set("healthDismissedCount", cur);
+    if (lastHealthKeys.length === 0) {
+      set({ healthIssues: 0 });
+      return;
+    }
+    useSettings.getState().set("healthDismissedKeys", lastHealthKeys.slice().sort());
     set({ healthIssues: 0 });
   },
 
@@ -255,10 +288,12 @@ export const useApp = create<AppState>((set, get) => ({
 
   async removeSongs(ids) {
     const player = usePlayer.getState();
-    const currentRemoved = player.current() ? ids.includes(player.current()!.id) : false;
+    const cur = player.current();
+    const currentRemoved = Boolean(cur && ids.includes(cur.id));
+    // 先停正在播的待删曲目，再快照刷新队列（否则 setQueue 后 stop 会把新队列位置一起清乱）
+    if (currentRemoved) player.stop();
     const snap = await api.removeSongs(ids);
     get().applySnapshot(snap);
-    if (currentRemoved) usePlayer.getState().stop();
     toast.info(`已从音乐库移除 ${ids.length} 首`);
   },
 

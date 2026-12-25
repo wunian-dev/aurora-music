@@ -44,6 +44,12 @@ export function AccountPanel() {
   const [saving, setSaving] = useState(false);
   /** 正在展开手动填写的平台 */
   const [manual, setManual] = useState<string | null>(null);
+  // 切换平台时清空上一份草稿，防止把 A 平台的 Cookie/备注提交给 B 平台
+  const openManual = (platform: string) => {
+    setDraft({});
+    setAccount("");
+    setManual((cur) => (cur === platform ? cur : platform));
+  };
 
   const load = useCallback(async () => {
     try {
@@ -143,7 +149,7 @@ export function AccountPanel() {
             <div className="ml-auto flex items-center gap-1.5">
               {p.loggedIn ? (
                 <>
-                  <Button variant="ghost" size="xs" onClick={() => setManual(p.platform)}>
+                  <Button variant="ghost" size="xs" onClick={() => openManual(p.platform)}>
                     <KeyRound size={11} /> 更换
                   </Button>
                   <Button variant="danger" size="xs" onClick={() => void clear(p.platform)}>
@@ -151,7 +157,7 @@ export function AccountPanel() {
                   </Button>
                 </>
               ) : (
-                <Button variant="soft" size="xs" onClick={() => setManual(p.platform)}>
+                <Button variant="soft" size="xs" onClick={() => openManual(p.platform)}>
                   <KeyRound size={11} /> 登录
                 </Button>
               )}

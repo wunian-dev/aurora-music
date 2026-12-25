@@ -15,19 +15,19 @@ pub const REQUEST_TIMEOUT_MS: u64 = 20_000;
 
 /// 校验 `musicUrl` / `pic` 的返回值
 pub fn validate_url(resp: &Value) -> Result<String, String> {
-    let s = match resp {
-        Value::String(s) => s.clone(),
-        _ => return Err("failed".into()),
-    };
-    if s.chars().count() > 2048 {
-        return Err("failed".into());
+    let url = resp.as_str().ok_or_else(|| "返回结果不是 URL 字符串".to_string())?;
+    if url.is_empty() || url.len() > 2048 || url.chars().any(|c| c.is_control()) {
+        return Err("URL 为空、超长或含控制字符".into());
     }
-    if !(s.starts_with("http://") || s.starts_with("https://")) {
-        return Err("failed".into());
+    let u = reqwest::Url::parse(url).map_err(|e| format!("URL 解析失败: {e}"))?;
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return Err("URL 只允许 http/https".into());
     }
-    Ok(s)
+    if u.host_str().unwrap_or("").is_empty() || !u.username().is_empty() {
+        return Err("URL 缺少合法主机或含凭据".into());
+    }
+    Ok(url.to_string())
 }
-
 /// 校验 `lyric` 的返回值，按洛雪规则修剪
 pub fn validate_lyric(resp: &Value) -> Result<Value, String> {
     let obj = resp.as_object().ok_or_else(|| "failed".to_string())?;

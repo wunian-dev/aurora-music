@@ -39,7 +39,9 @@ export const useCelebration = create<CelebrationState>((set) => ({
   enqueue(item) {
     set((s) => {
       if (s.queue.some((q) => q.id === item.id)) return s;
-      return { queue: [...s.queue, { ...item, token: ++seq }].slice(-4) };
+      // 队列满 4 条时丢弃新进来的项，保留队首和更早排队的项（原来 slice(-4) 会把最旧待播挤掉）
+      if (s.queue.length >= 4) return s;
+      return { queue: [...s.queue, { ...item, token: ++seq }] };
     });
   },
   dequeue() {

@@ -158,6 +158,3 @@ export function applyAccent(key: string) {
   return theme;
 }
 
-export function accentTheme(key: string): AccentTheme {
-  return ACCENT_MAP[key] ?? ACCENTS[0];
-}

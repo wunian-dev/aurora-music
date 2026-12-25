@@ -5,9 +5,8 @@
  * iframe 用 `sandbox="allow-scripts"`（无 allow-same-origin）：
  * - 脚本看不到主窗口 DOM / localStorage / window 父对象；
  * - 只能通过 `postMessage` 跟父页面说话（事件名带随机前缀 token 防伪造）；
- * - `fetch` / `XHR` / `WebSocket` 对沙箱源是不可用的（opaque origin），
- *   脚本的网络只能走 `lx.request` → 父页面 → Rust `sources_http`
- *   （顺带解决跨域 + 统一 UA/Referer）。
+ * - 沙箱是 opaque origin：不能直接 fetch 跨源读取响应，但网络出口本身未被浏览器硬禁；
+ *   因此安全边界放在 `sources_http` 的 SSRF 拦截 + `media` 协议的 Origin/目录白名单。
  *
  * ## 与洛雪 preload.js 的对照
  * | 洛雪 | 这里 |
@@ -44,10 +43,8 @@ export interface RuntimeStatus {
   sources?: Record<string, { name?: string; actions: string[]; qualitys: string[] }>;
 }
 
-type Handler = (ev: MessageEvent) => void;
 
 let iframe: HTMLIFrameElement | null = null;
-let currentId: string | null = null;
 let scriptName = "";
 let token = "";
 const pendingByKey = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number }>();
@@ -56,6 +53,8 @@ let status: RuntimeStatus = { state: "idle" };
 let messageListener: ((ev: MessageEvent) => void) | null = null;
 let readyResolvers: { resolve: (s: Record<string, unknown>) => void; reject: (e: Error) => void } | null = null;
 let readyTimer = 0;
+let pingTimer = 0;
+let runGen = 0;
 
 function setStatus(s: RuntimeStatus) {
   status = s;
@@ -132,7 +131,14 @@ const BRIDGE_FN = `function (tk) {
     request: function (url, opts, cb) {
       var id = "http_" + cbSeq++;
       callbacks[id] = cb;
-      send("http", { id: id, url: String(url), opts: opts || {} });
+      var realOpts = opts || {};
+      if (realOpts && realOpts.body && typeof realOpts.body !== "string") {
+        var copy = {};
+        for (var k in realOpts) if (Object.prototype.hasOwnProperty.call(realOpts, k)) copy[k] = realOpts[k];
+        try { copy.body = { __lxB64: bytesToB64(bytesOf(realOpts.body)) }; } catch (e) {}
+        realOpts = copy;
+      }
+      send("http", { id: id, url: String(url), opts: realOpts });
       return function () {
         delete callbacks[id];
       };
@@ -151,83 +157,144 @@ const BRIDGE_FN = `function (tk) {
   var ret = function (v) {
     return Promise.resolve(v);
   };
+  function b64ToBytes(b64) {
+    var bin = atob(String(b64 || ""));
+    var u = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i) & 255;
+    return u;
+  }
+  function bytesToB64(u8) {
+    var bin = "";
+    for (var i = 0; i < u8.length; i += 32768) {
+      var chunk = [];
+      for (var j = i; j < i + 32768 && j < u8.length; j++) chunk.push(u8[j]);
+      bin += String.fromCharCode.apply(null, chunk);
+    }
+    return btoa(bin);
+  }
+  function utf8ToBytes(str) {
+    try { return new TextEncoder().encode(String(str)); }
+    catch (e) {
+      var s = unescape(encodeURIComponent(String(str)));
+      var u = new Uint8Array(s.length);
+      for (var i = 0; i < s.length; i++) u[i] = s.charCodeAt(i) & 255;
+      return u;
+    }
+  }
+  function hexToBytes(h) {
+    var clean = String(h || "").replace(/[^0-9a-fA-F]/g, "");
+    if (clean.length % 2) clean = "0" + clean;
+    var u = new Uint8Array(clean.length / 2);
+    for (var i = 0; i < u.length; i++) u[i] = parseInt(clean.substr(i * 2, 2), 16) & 255;
+    return u;
+  }
+  function bytesToStr(u8, enc) {
+    var e = String(enc || "utf8").toLowerCase();
+    if (e === "hex") {
+      var out = "";
+      for (var i = 0; i < u8.length; i++) out += (u8[i] & 255).toString(16).padStart(2, "0");
+      return out;
+    }
+    if (e === "base64") return bytesToB64(u8);
+    if (e === "binary" || e === "latin1") {
+      var bin = "";
+      for (var j = 0; j < u8.length; j++) bin += String.fromCharCode(u8[j] & 255);
+      return bin;
+    }
+    try { return new TextDecoder("utf-8").decode(u8); }
+    catch (err) {
+      try { return decodeURIComponent(escape(bytesToStr(u8, "latin1"))); } catch (e2) { return bytesToStr(u8, "latin1"); }
+    }
+  }
+  function bytesOf(v, inputEnc) {
+    if (v == null) return new Uint8Array(0);
+    if (v && v.__buf) {
+      if (v.bytes) return new Uint8Array(v.bytes);
+      return bytesOf(v.data, v.enc);
+    }
+    if (v instanceof ArrayBuffer) return new Uint8Array(v);
+    if (typeof ArrayBuffer.isView === "function" && ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    if (Array.isArray(v) || (typeof v !== "string" && typeof v.length === "number")) {
+      var arr = Array.prototype.slice.call(v);
+      var out = new Uint8Array(arr.length);
+      for (var j = 0; j < arr.length; j++) out[j] = Number(arr[j]) & 255;
+      return out;
+    }
+    return utf8ToBytes(String(v));
+  }
+  function makeBuf(u8) {
+    return {
+      __buf: true,
+      bytes: u8,
+      data: Array.prototype.slice.call(u8),
+      length: u8.length,
+      toString: function (enc) { return bytesToStr(u8, enc || "utf8"); },
+      slice: function (a, b) { return makeBuf(u8.slice(a, b)); },
+      subarray: function (a, b) { return makeBuf(u8.subarray(a, b)); },
+      writeUInt32BE: function (val, off) {
+        var o = off || 0;
+        u8[o] = (val >>> 24) & 255; u8[o + 1] = (val >>> 16) & 255;
+        u8[o + 2] = (val >>> 8) & 255; u8[o + 3] = val & 255;
+        this.data = Array.prototype.slice.call(u8);
+      },
+      readUInt32BE: function (off) {
+        var o = off || 0;
+        return ((u8[o] << 24) >>> 0) + (u8[o + 1] << 16) + (u8[o + 2] << 8) + u8[o + 3];
+      },
+    };
+  }
+  function bufFrom(d, enc) { return makeBuf(bytesOf(d, enc)); }
+  function cryptoArg(v) {
+    if (v && (v.__buf || (typeof v !== "string" && (Array.isArray(v) || (typeof ArrayBuffer !== "undefined" && (v instanceof ArrayBuffer || (ArrayBuffer.isView && ArrayBuffer.isView(v)))))))) {
+      return { __lxB64: bytesToB64(bytesOf(v)) };
+    }
+    return v == null ? "" : String(v);
+  }
+  function toStr(v, enc) {
+    if (v && v.__buf) return bytesToStr(bytesOf(v), enc || "utf8");
+    if (v && v.__lxB64) return bytesToStr(b64ToBytes(v.__lxB64), enc || "utf8");
+    if (v instanceof Uint8Array || Array.isArray(v)) return bytesToStr(bytesOf(v), enc || "utf8");
+    if (typeof v === "string" && !enc) return v;
+    if (typeof v === "string" && (enc === "hex" || enc === "base64")) return bytesToStr(utf8ToBytes(v), enc);
+    return v == null ? "" : String(v);
+  }
+
   lx.utils.crypto = {
-    md5: function (str) {
-      return utilCall("md5", [String(str)]);
-    },
+    md5: function (str) { return utilCall("md5", [cryptoArg(str)]); },
     aesEncrypt: function (buf, mode, key, iv) {
-      return utilCall("aesEncrypt", [toStr(buf), mode, toStr(key), toStr(iv)]);
+      return utilCall("aesEncrypt", [cryptoArg(buf), mode || "aes-128-cbc", cryptoArg(key), iv ? cryptoArg(iv) : ""]);
     },
-    rsaEncrypt: function (buf, key) {
-      return utilCall("rsaEncrypt", [toStr(buf), toStr(key)]);
-    },
-    randomBytes: function (n) {
-      return utilCall("randomBytes", [n]);
-    },
+    rsaEncrypt: function (buf, key) { return utilCall("rsaEncrypt", [cryptoArg(buf), toStr(key)]); },
+    randomBytes: function (n) { return utilCall("randomBytes", [n]); },
   };
   lx.utils.buffer = {
-    from: function (data, enc) {
-      return { __buf: true, data: data, enc: enc };
-    },
-    bufToString: function (buf, enc) {
-      return toStr(buf, enc);
-    },
+    from: bufFrom,
+    bufToString: function (buf, enc) { return toStr(buf, enc); },
   };
   lx.utils.zlib = {
-    inflate: function (buf) {
-      return utilCall("inflate", [toStr(buf)]);
-    },
+    inflate: function (buf) { return utilCall("inflate", [bytesToB64(bytesOf(buf))]); },
     deflate: function (buf) {
-      return utilCall("deflate", [toStr(buf)]);
+      return utilCall("deflate", [typeof buf === "string" ? buf : { __lxB64: bytesToB64(bytesOf(buf)) }]);
     },
   };
 
-  // Buffer 简版：把字符串/数组/base64 转成统一文本；Node Buffer 签名兼容
+  // 标准 Buffer 兼容桩（内部统一 Uint8Array 字节；hex/base64 对字节编码，不再对字符串逐字码转 hex）
   // @ts-ignore
-  function toStr(v, enc) {
-    // bufToString(buf, 'hex'|'base64'|'utf-8'|...) 的编码转换：
-    // 内部 Buffer 是 {__buf:true, data:<字符串|数组>}，这里按 enc 输出
-    var d = v;
-    if (v && typeof v === "object" && v.__buf) d = v.data;
-    if (typeof d === "string") {
-      if (enc === "hex") {
-        var out = "";
-        for (var i = 0; i < d.length; i++) out += d.charCodeAt(i).toString(16).padStart(2, "0");
-        return out;
-      }
-      if (enc === "base64") {
-        try { return btoa(unescape(encodeURIComponent(d))); } catch (e) { return d; }
-      }
-      return d;
-    }
-    if (Array.isArray(d) || (d && typeof d.length === "number" && typeof d !== "string")) {
-      var arr = Array.prototype.slice.call(d);
-      var str = "";
-      for (var j = 0; j < arr.length; j++) str += String.fromCharCode(arr[j] & 255);
-      if (enc === "hex") {
-        var hx = "";
-        for (var k = 0; k < arr.length; k++) hx += (arr[k] & 255).toString(16).padStart(2, "0");
-        return hx;
-      }
-      if (enc === "base64") {
-        try { return btoa(str); } catch (e) { return str; }
-      }
-      return str;
-    }
-    return String(v);
-  }
-  // @ts-ignore 暴露占位，避免脚本检测 Buffer 直接抛错
   if (!g.Buffer) {
     g.Buffer = {
-      from: function (d, enc) {
-        return { __buf: true, data: d, enc: enc };
-      },
-      alloc: function (n) {
-        return { __buf: true, data: new Array(n).fill(0) };
-      },
+      from: bufFrom,
+      alloc: function (n) { return makeBuf(new Uint8Array(Math.max(0, Number(n) || 0))); },
       concat: function (arr) {
-        return { __buf: true, data: arr.map(function (x) { return x && x.data; }).join("") };
+        var list = arr || [];
+        var total = 0;
+        var parts = [];
+        for (var i = 0; i < list.length; i++) { var u = bytesOf(list[i]); parts.push(u); total += u.length; }
+        var merged = new Uint8Array(total);
+        var off = 0;
+        for (var j = 0; j < parts.length; j++) { merged.set(parts[j], off); off += parts[j].length; }
+        return makeBuf(merged);
       },
+      isBuffer: function (v) { return Boolean(v && v.__buf); },
     };
   }
 
@@ -300,11 +367,19 @@ const BRIDGE_FN = `function (tk) {
         // 洛雪 request 的回调签名：(err, resp{statusCode,statusMessage,headers,body}, body)
         // Rust sources_http 返回 {statusCode, headers, bytes, raw} → 这里补上 body/statusMessage
         var r = msg.payload.resp || {};
+        var ct = "";
+        try {
+          var hd = r.headers || {};
+          ct = hd["content-type"] || hd["Content-Type"] || "";
+        } catch (e) {}
+        var isBinBody = /image|audio|video|octet-stream|zip|gzip|pdf/i.test(String(ct));
+        var bodyVal = isBinBody && r.rawBase64 ? makeBuf(b64ToBytes(r.rawBase64)) : (r.raw !== undefined ? r.raw : "");
         var norm = {
           statusCode: r.statusCode,
           statusMessage: "",
           headers: r.headers || {},
-          body: r.raw !== undefined ? r.raw : "",
+          body: bodyVal,
+          rawBase64: r.rawBase64 || "",
         };
         cb(null, norm, norm.body);
       }
@@ -315,7 +390,9 @@ const BRIDGE_FN = `function (tk) {
       if (!ucb) return;
       delete callbacks[msg.payload.id];
       if (msg.payload.err) ucb.reject(new Error(msg.payload.err));
-      else ucb.resolve(msg.payload.value);
+      else if (msg.payload.value && typeof msg.payload.value === "object" && msg.payload.value.__lxB64) {
+        ucb.resolve(makeBuf(b64ToBytes(msg.payload.value.__lxB64)));
+      } else ucb.resolve(msg.payload.value);
     }
   });
 
@@ -338,18 +415,21 @@ const BRIDGE_FN = `function (tk) {
  * 启动/切换自定义音源（单实例）。返回 inited 声明的 sources（与白名单求交后的）。
  */
 export async function start(id: string): Promise<RuntimeStatus> {
-  stop();
+  stop(); // stop 内部递增 runGen，使所有在飞旧 start 失效
+  const gen = runGen;
   setStatus({ state: "loading" });
-  currentId = id;
-  token = rand();
+  const myToken = rand();
+  token = myToken;
 
   let script: { name?: string; description?: string; version?: string; author?: string; homepage?: string; script?: string } | null = null;
   try {
     script = await api.sourcesScript(id);
   } catch (e) {
+    if (gen !== runGen) return currentStatus();
     setStatus({ state: "error", message: "读取音源脚本失败：" + String((e as Error).message || e) });
     return status;
   }
+  if (gen !== runGen) return currentStatus();
   if (!script || !script.script) {
     setStatus({ state: "error", message: "音源不存在" });
     return status;
@@ -366,10 +446,10 @@ export async function start(id: string): Promise<RuntimeStatus> {
   //    此时读 `contentDocument` 可能为 null（原实现因此误报「沙箱初始化失败」）。
   //    srcdoc 必须在 append 之前设好；不读 contentDocument，只靠 postMessage 通信。
   // 桥脚本里含 </script> 或 </ 序列会提前闭合标签 —— 这里没有，但加一层保险：
-  const bridgeCode = buildBridge(token);
-  (window as any).__srcSrcdocLen = bridgeCode.length;
-  // 探针：先回一条 raw，区分「脚本全被拦」vs「桥内部异常」
-  const probe = '<scr' + 'ipt>try{parent.postMessage({__lx:' + JSON.stringify(token) + ',type:"raw"},"*")}catch(e){parent.postMessage({__lx:' + JSON.stringify(token) + ',type:"rawerr",payload:String(e)},"*")}</scr' + 'ipt>';
+  const bridgeCode = buildBridge(myToken);
+  // 局部诊断计数（不再往主窗口 window 写 __src* 调试字段）
+  const diag = { pong: false, raw: false, rawErr: "", initErr: "", len: bridgeCode.length };
+  const probe = '<scr' + 'ipt>try{parent.postMessage({__lx:' + JSON.stringify(myToken) + ',type:"raw"},"*")}catch(e){parent.postMessage({__lx:' + JSON.stringify(myToken) + ',type:"rawerr",payload:String(e)},"*")}</scr' + 'ipt>';
   // 🔴 用 data: URL 的独立 html 文档（内联脚本，Chromium 实测可执行）。
   //    srcdoc / blob: URL 在部分 WebView2 + sandbox 下脚本不执行（pong=false）。
   const html = '<!doctype html><html><head><meta charset="utf-8"></head><body>' + probe + '<scr' + 'ipt>' + bridgeCode + '</scr' + 'ipt></body></html>';
@@ -387,26 +467,29 @@ export async function start(id: string): Promise<RuntimeStatus> {
   let iframeLoaded = false;
   let postedInit = false;
   readyTimer = window.setTimeout(() => {
-    if (readyResolvers) {
-      const diag = `loaded=${iframeLoaded} postedInit=${postedInit} pong=${(window as any).__srcPong === true} srcdocLen=${(window as any).__srcSrcdocLen ?? 0} raw=${(window as any).__srcRaw === true} rawErr=${(window as any).__srcRawErr || ''} err=${(window as any).__srcInitErr || ''} dev=${(import.meta as any).env?.DEV === true}`;
-      readyResolvers.reject(new Error(`音源初始化超时（15s）[${diag}]`));
+    if (readyResolvers && gen === runGen) {
+      const d = `loaded=${iframeLoaded} postedInit=${postedInit} pong=${diag.pong} scriptBytes=${diag.len} raw=${diag.raw} rawErr=${diag.rawErr} err=${diag.initErr} dev=${(import.meta as any).env?.DEV === true}`;
+      const r = readyResolvers;
       readyResolvers = null;
+      r.reject(new Error(`音源初始化超时（15s）[${d}]`));
     }
   }, 15000);
 
-  messageListener = (ev: MessageEvent) => {
+  const currentListener = (ev: MessageEvent) => {
     const msg = ev.data;
-    if (!msg || msg.__lx !== token || !iframe) return;
+    // 校验 token + 来源 WindowProxy 必须是本实例 iframe（防止旧 iframe 消息串到新实例）
+    if (!msg || msg.__lx !== myToken || iframe !== iframeEl) return;
+    if (ev.source && ev.source !== iframeEl.contentWindow) return;
     if (msg.type === "raw") {
-      (window as any).__srcRaw = true;
+      diag.raw = true;
       return;
     }
     if (msg.type === "rawerr") {
-      (window as any).__srcRawErr = String(msg.payload || "");
+      diag.rawErr = String(msg.payload || "").slice(0, 120);
       return;
     }
     if (msg.type === "pong") {
-      (window as any).__srcPong = true;
+      diag.pong = true;
       return;
     }
     if (msg.type === "inited") {
@@ -415,12 +498,13 @@ export async function start(id: string): Promise<RuntimeStatus> {
       const sources = (p && p.sources) || {};
       setStatus({ state: "ready", sources });
       void api.sourcesSetDeclared(sources).catch((e) => console.warn("[sources] 回传声明失败", e));
-      readyResolvers?.resolve(sources);
+      const r = readyResolvers;
       readyResolvers = null;
+      r?.resolve(sources);
       return;
     }
     if (msg.type === "initError") {
-      (window as any).__srcInitErr = String(msg.payload || "").slice(0, 120);
+      diag.initErr = String(msg.payload || "").slice(0, 120);
       window.clearTimeout(readyTimer);
       setStatus({ state: "error", message: String(msg.payload) });
       readyResolvers?.reject(new Error(String(msg.payload)));
@@ -437,22 +521,24 @@ export async function start(id: string): Promise<RuntimeStatus> {
     }
     if (msg.type === "http") {
       const { id: hid, url, opts } = msg.payload || {};
+      const targetWin = iframeEl.contentWindow;
       void api
         .sourcesHttp(url, opts || {})
         .then((resp) => {
-          postToIframe({ __lx: token, type: "httpResult", payload: { id: hid, resp } });
+          targetWin?.postMessage({ __lx: myToken, type: "httpResult", payload: { id: hid, resp } }, "*");
         })
         .catch((e) => {
-          postToIframe({ __lx: token, type: "httpResult", payload: { id: hid, err: String(e) } });
+          targetWin?.postMessage({ __lx: myToken, type: "httpResult", payload: { id: hid, err: String(e) } }, "*");
         });
       return;
     }
     if (msg.type === "util") {
       const { id: uid, op, args } = msg.payload || {};
+      const targetWin = iframeEl.contentWindow;
       void api
         .sourcesCrypto(op, args || [])
-        .then((value) => postToIframe({ __lx: token, type: "utilResult", payload: { id: uid, value } }))
-        .catch((e) => postToIframe({ __lx: token, type: "utilResult", payload: { id: uid, err: String(e) } }));
+        .then((value) => targetWin?.postMessage({ __lx: myToken, type: "utilResult", payload: { id: uid, value } }, "*"))
+        .catch((e) => targetWin?.postMessage({ __lx: myToken, type: "utilResult", payload: { id: uid, err: String(e) } }, "*"));
       return;
     }
     if (msg.type === "response") {
@@ -465,6 +551,7 @@ export async function start(id: string): Promise<RuntimeStatus> {
       else pending.reject(new Error(message || "脚本取链失败"));
     }
   };
+  messageListener = currentListener;
   window.addEventListener("message", messageListener);
 
   // 等 iframe 载入 srcdoc 后发 init（带原始脚本）
@@ -473,20 +560,26 @@ export async function start(id: string): Promise<RuntimeStatus> {
       iframeLoaded = true;
       resolve();
     }, { once: true });
+    // 兜底：load 因异常未触发时 3s 也放行尝试 postMessage（超时仍由 readyTimer 15s 把关）
+    window.setTimeout(resolve, 3000);
   });
+  if (gen !== runGen || iframe !== iframeEl) return currentStatus();
   // 初始化前的未捕获错误 → 判初始化失败（与洛雪一致）。
   // 沙箱 iframe 的 error 事件跨源拿不到，改在 bridge 里挂 window.onerror 发 initError。
 
   // 初始化前错误：iframe 内的 window.onerror 通过 message 捕获（见 bridge 外）
   postedInit = true;
   // 先 ping：iframe 内的桥收到后回 pong（诊断用，无副作用）
-  postToIframe({ __lx: token, type: "ping" });
+  postToIframe({ __lx: myToken, type: "ping" });
   // 1.5s 后再 ping 一次（桥若加载慢，第二次能回）
-  window.setTimeout(() => {
-    if (status.state === "loading") postToIframe({ __lx: token, type: "ping" });
+  window.clearTimeout(pingTimer);
+  pingTimer = window.setTimeout(() => {
+    if (gen === runGen && iframe === iframeEl && status.state === "loading") {
+      postToIframe({ __lx: myToken, type: "ping" });
+    }
   }, 1500);
   postToIframe({
-    __lx: token,
+    __lx: myToken,
     type: "init",
     payload: {
       name: script.name,
@@ -501,9 +594,10 @@ export async function start(id: string): Promise<RuntimeStatus> {
   try {
     await ready;
   } catch (e) {
+    if (gen !== runGen) return currentStatus();
     setStatus({ state: "error", message: String((e as Error).message || e) });
   }
-  return status;
+  return gen === runGen ? status : currentStatus();
 }
 
 function postToIframe(msg: unknown) {
@@ -512,6 +606,14 @@ function postToIframe(msg: unknown) {
 
 /** 停用/销毁当前音源（单实例） */
 export function stop() {
+  runGen += 1;
+  window.clearTimeout(pingTimer);
+  pingTimer = 0;
+  if (readyResolvers) {
+    const r = readyResolvers;
+    readyResolvers = null;
+    try { r.reject(new Error("Cancel request")); } catch { /* ignore */ }
+  }
   if (messageListener) {
     window.removeEventListener("message", messageListener);
     messageListener = null;
@@ -524,19 +626,9 @@ export function stop() {
   pendingByKey.clear();
   iframe?.remove();
   iframe = null;
-  currentId = null;
   scriptName = "";
   token = "";
   setStatus({ state: "idle" });
-}
-
-export function activeRuntimeId(): string | null {
-  return currentId;
-}
-
-/** 当前启用的音源是否已就绪，以及它声明的音源/音质 */
-export function declaredSources(): RuntimeStatus["sources"] {
-  return status.state === "ready" ? status.sources ?? {} : {};
 }
 
 /**
@@ -569,61 +661,6 @@ export function sendRequest(req: ScriptRequest, timeoutMs = 20000): Promise<Scri
 
 // ---------------------------------------------------------------- 音频质量映射
 
-/** 内部 Quality → 洛雪音质串（降级链用） */
-export function qualityToLx(q: string): "flac" | "320k" | "128k" {
-  switch (q) {
-    case "master":
-    case "lossless":
-      return "flac";
-    case "high":
-      return "320k";
-    default:
-      return "128k";
-  }
-}
-
-/** 洛雪音质串 → 内部 Quality */
-export function lxToQuality(q: string): "master" | "lossless" | "high" | "standard" {
-  switch (q) {
-    case "flac24bit":
-      return "master";
-    case "flac":
-      return "lossless";
-    case "320k":
-      return "high";
-    default:
-      return "standard";
-  }
-}
-
-/** 平台 key（内部）→ 洛雪 source key */
-export function platformToLxSource(platform: string): string | null {
-  switch (platform) {
-    case "netease":
-      return "wy";
-    case "kugou":
-      return "kg";
-    case "qqmusic":
-      return "tx";
-    default:
-      return null;
-  }
-}
-
-/** 洛雪 source key → 平台 key（内部） */
-export function lxSourceToPlatform(src: string): string | null {
-  switch (src) {
-    case "wy":
-      return "netease";
-    case "kg":
-      return "kugou";
-    case "tx":
-      return "qqmusic";
-    default:
-      return null;
-  }
-}
-
 // ---------------------------------------------------------------- 运行时引导（全局只做一次）
 
 let startedBoot = false;
@@ -640,8 +677,11 @@ export async function bootSourcesRuntime(): Promise<void> {
   if (startedBoot) return;
   startedBoot = true;
 
-  // 轮询桥
+  // 轮询桥（串行防重入：上一轮 IPC 未回来时跳过本轮 tick）
+  let pollBusy = false;
   window.setInterval(async () => {
+    if (pollBusy) return;
+    pollBusy = true;
     try {
       const polled = await api.sourcesBridgePoll();
       if (!polled) return;
@@ -663,6 +703,8 @@ export async function bootSourcesRuntime(): Promise<void> {
       void run();
     } catch {
       // 轮询失败静默（下次再试），不打断前端
+    } finally {
+      pollBusy = false;
     }
   }, 50);
 

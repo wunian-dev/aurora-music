@@ -45,18 +45,6 @@ pub fn effective_ua(custom: &str) -> String {
     }
 }
 
-/// 从规则读移动端 UA
-pub fn ua_mobile() -> String {
-    let v = crate::download::rules::with_rules(|r| {
-        crate::download::rules::network_field(r, "userAgentMobile")
-    });
-    if v.is_empty() {
-        UA_MOBILE.to_string()
-    } else {
-        v
-    }
-}
-
 /// 网络失败分类：只有「可能自己好」的才值得重试。
 #[derive(Debug, Clone)]
 pub enum NetError {
@@ -121,21 +109,14 @@ pub struct TransferOutcome {
     pub content_type: String,
 }
 
-/// 流式下载到 `tmp_path`，带断点续传。
-///
-/// - `tmp_path` 已存在且非空 → 带 `Range: bytes=N-` 续传
-/// - 服务端返回 206 → 追加写
-/// - 服务端返回 200（不认 Range）→ 截断文件从头写，`resumed=false`
-/// - `on_progress(已写入总量, 总量估计)` 每块都回调；总量为 0 表示未知
-pub fn download_to_file(
-    client: &Client,
-    url: &str,
-    referer: &str,
-    tmp_path: &Path,
-    mut on_progress: impl FnMut(u64, u64),
-    mut cancelled: impl FnMut() -> bool,
-) -> Result<TransferOutcome, NetError> {
-    download_to_file_with_ua(client, url, referer, "", tmp_path, on_progress, cancelled)
+/// 解析 `Content-Range: bytes start-end/total`（total 可为 `*`）。
+fn parse_content_range(v: &str) -> Option<(u64, Option<u64>)> {
+    let s = v.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = s.split_once('/')?;
+    let (start_str, _) = range_part.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let total = total_part.trim().parse::<u64>().ok().filter(|t| *t > 0);
+    Some((start, total))
 }
 
 pub fn download_to_file_with_ua(
@@ -147,38 +128,80 @@ pub fn download_to_file_with_ua(
     mut on_progress: impl FnMut(u64, u64),
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<TransferOutcome, NetError> {
-    let offset = std::fs::metadata(tmp_path).map(|m| m.len()).unwrap_or(0);
+    let orig_offset = std::fs::metadata(tmp_path).map(|m| m.len()).unwrap_or(0);
+    let send_req = |range_from: Option<u64>| -> Result<Response, NetError> {
+        let mut req = client.get(url).header("User-Agent", effective_ua(ua));
+        if !referer.is_empty() {
+            req = req.header("Referer", referer);
+        }
+        if let Some(off) = range_from.filter(|o| *o > 0) {
+            req = req.header("Range", format!("bytes={off}-"));
+        }
+        req.send()
+            .map_err(|e| NetError::Transient(format!("请求失败: {e}")))
+    };
 
-    let mut req = client.get(url).header("User-Agent", effective_ua(ua));
-    if !referer.is_empty() {
-        req = req.header("Referer", referer);
-    }
-    if offset > 0 {
-        req = req.header("Range", format!("bytes={offset}-"));
-    }
+    let mut offset = orig_offset;
+    let mut resp: Response = send_req(if offset > 0 { Some(offset) } else { None })?;
 
-    let mut resp: Response = req
-        .send()
-        .map_err(|e| NetError::Transient(format!("请求失败: {e}")))?;
+    // 416：本地偏移超出服务端文件长度 → 丢掉旧 .part 从头下
+    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
+        drop(resp);
+        offset = 0;
+        resp = send_req(None)?;
+    }
 
     if let Some(err) = classify(resp.status()) {
         return Err(err);
     }
-    let resumed = resp.status() == StatusCode::PARTIAL_CONTENT;
+
+    let mut resumed = resp.status() == StatusCode::PARTIAL_CONTENT && offset > 0;
+    if resumed {
+        // 🔴 校验 206 的起点必须正好等于本地偏移，且能读得出起点：
+        //    否则直接把响应体 append 到旧 .part 后面就会拼出损坏文件。
+        let start_ok = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range)
+            .map(|(s, _)| s == offset)
+            .unwrap_or(false);
+        if !start_ok {
+            resp = send_req(None)?;
+            if let Some(err) = classify(resp.status()) {
+                return Err(err);
+            }
+            resumed = false;
+            offset = 0;
+        }
+    }
+
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let range_total = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range)
+        .and_then(|(_, t)| t);
 
-    // 总大小：206 的 Content-Length 是「剩余部分」
+    // 总大小：优先 Content-Range 的完整长度，其次 content_length 推算；chunked 未知时为 0
     let remaining = resp.content_length().unwrap_or(0);
-    let total = if resumed {
-        offset + remaining
-    } else {
-        remaining
-    };
+    let total = range_total.unwrap_or_else(|| {
+        if resumed {
+            if remaining > 0 {
+                offset + remaining
+            } else {
+                0
+            }
+        } else {
+            remaining
+        }
+    });
 
     let start = if resumed { offset } else { 0 };
     let mut file = if resumed {
@@ -201,10 +224,9 @@ pub fn download_to_file_with_ua(
     loop {
         if cancelled() {
             let _ = file.flush();
-            return Err(NetError::Transient("已取消".into()));
+            return Err(NetError::Transient("传输已中断（暂停/取消）".into()));
         }
-        let reader = &mut resp;
-        let n = match reader.read(&mut buf) {
+        let n = match resp.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 file.write_all(&buf[..n])
@@ -216,9 +238,6 @@ pub fn download_to_file_with_ua(
                 return Err(NetError::Transient(format!("下载中断: {e}")));
             }
         };
-        if n == 0 {
-            break;
-        }
         written += n as u64;
         on_progress(written, total.max(written));
     }
@@ -343,6 +362,87 @@ mod tests {
         assert_eq!(sniff_image_mime("image/png; charset=x", "a"), "image/png");
         assert_eq!(sniff_image_mime("", "https://a/b.webp"), "image/webp");
         assert_eq!(sniff_image_mime("", "https://a/b"), "image/jpeg");
+    }
+
+    #[test]
+    fn parses_content_range_forms() {
+        assert_eq!(parse_content_range("bytes 10-99/100"), Some((10, Some(100))));
+        assert_eq!(parse_content_range("bytes 5-9/*"), Some((5, None)));
+        assert_eq!(parse_content_range("garbage"), None);
+    }
+
+    fn spawn_http_server(responses: Vec<(u16, &'static str, Vec<u8>)>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (code, extra_headers, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let reason = if code == 200 { "OK" } else { "ERR" };
+                let head = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://{addr}/test.bin")
+    }
+
+    fn test_client() -> Client {
+        Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn content_range_mismatch_restarts_from_zero() {
+        let dir = std::env::temp_dir().join(format!("aurora_http_range_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("x.part");
+        std::fs::write(&tmp, b"JUNK").unwrap(); // offset = 4
+
+        // 第一次回 206 但 Content-Range 起点是 0（不等于 4）→ 客户端必须放弃追加，重发不带 Range 的请求
+        let url = spawn_http_server(vec![
+            (206, "Content-Range: bytes 0-5/20\r\n", b"012345".to_vec()),
+            (200, "", b"0123456789".to_vec()),
+        ]);
+        let out = download_to_file_with_ua(&test_client(), &url, "", "", &tmp, |_, _| {}, || false)
+            .expect("重下应成功");
+        assert!(!out.resumed);
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"0123456789");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_416_recovers_full_download() {
+        let dir = std::env::temp_dir().join(format!("aurora_http_416_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("x.part");
+        std::fs::write(&tmp, b"TOO-LONG-PART").unwrap();
+
+        let url = spawn_http_server(vec![
+            (416, "", Vec::new()),
+            (200, "", b"fresh-body".to_vec()),
+        ]);
+        let out = download_to_file_with_ua(&test_client(), &url, "", "", &tmp, |_, _| {}, || false)
+            .expect("416 后重下应成功");
+        assert!(!out.resumed);
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"fresh-body");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

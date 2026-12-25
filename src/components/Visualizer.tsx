@@ -1,9 +1,8 @@
 import { useEffect, useRef } from "react";
 import { Activity, SlidersHorizontal } from "lucide-react";
-import { engine, EFFECT_MAP } from "@/lib/audio";
+import { EFFECT_MAP } from "@/lib/audio";
 import { native } from "@/lib/native";
-import { bandEdges, bandMagnitudes, followLevel, scaleBands } from "@/lib/spectrum";
-import { usePlayer } from "@/store/player";
+import { isEqEnabledFor, usePlayer } from "@/store/player";
 import { useSettings } from "@/store/settings";
 import { cn } from "@/lib/utils";
 
@@ -31,7 +30,7 @@ const MODES: { key: SpectrumMode; label: string }[] = [
 const FX_DEFAULT = { breath: true };
 
 /**
- * 实时频谱：数据来自 AnalyserNode（真实 PCM），
+ * 实时频谱：数据来自原生 Rust 引擎推送的 `player:spectrum`（真实 PCM 计算），
  * 用 canvas 手绘 —— 每帧只画一次，不受 React 渲染节奏影响。
  *
  * 卡片底部的「切换」是音效面板的**唯一图形入口**（顶部那颗音效药丸只做展示）。
@@ -47,8 +46,9 @@ export function VisualizerCard({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const playing = usePlayer((s) => s.playing);
   const effect = usePlayer((s) => s.effect);
+  const activeCustomPreset = usePlayer((s) => s.activeCustomPreset);
   const gains = usePlayer((s) => s.gains);
-  const effectName = EFFECT_MAP[effect]?.name ?? "标准";
+  const effectName = activeCustomPreset ?? (EFFECT_MAP[effect]?.name ?? "标准");
   const playingRef = useRef(playing);
   playingRef.current = playing;
   // 频谱特效（2026-12-24 起不再提供设置开关，恒为默认开启）
@@ -56,8 +56,8 @@ export function VisualizerCard({
 
   // 展示形态（持久化在 settings.spectrumMode，缺省 bars）：
   // 用 settings 做源 → 320ms 尾随防抖写盘 + 关窗前 flush，重启/重开都记住上次形态。
-  const settings = useSettings();
-  const savedMode = settings.get<string>("spectrumMode", "bars");
+  const savedModeVal = useSettings((s) => s.values.spectrumMode);
+  const savedMode = typeof savedModeVal === "string" ? savedModeVal : "bars";
   const mode: SpectrumMode = MODES.some((m) => m.key === savedMode)
     ? (savedMode as SpectrumMode)
     : "bars";
@@ -78,6 +78,9 @@ export function VisualizerCard({
     let decay = 0;
 
     const scaled = new Float32Array(BARS);
+    const disp = new Float32Array(BARS);
+    const frozenBuf = new Float32Array(BARS);
+    let prevNow = 0;
     // 原生引擎每 ~33ms 推一帧，先缓存，绘制帧按 60fps 跑
     let latestBands: Float32Array | null = null;
     const unsubSpectrum = native.onSpectrum((frame) => {
@@ -144,7 +147,8 @@ export function VisualizerCard({
       if (w <= 0 || h <= 0) return;
 
       const now = performance.now();
-      const dt = 16.7; // 近似帧间隔，用于冻结衰减的时间推进
+      const dt = prevNow ? Math.min(100, Math.max(1, now - prevNow)) : 16.7;
+      prevNow = now;
 
       ctx2d.clearRect(0, 0, w, h);
 
@@ -162,8 +166,8 @@ export function VisualizerCard({
 
       // ---- 暂停瞬间：锁存最后一帧频段（freeze 开时用），开始慢衰减 ----
       if (lastPlaying && !playing) {
-        frozen = new Float32Array(BARS);
-        for (let i = 0; i < BARS; i++) frozen[i] = values[i];
+        frozenBuf.set(values);
+        frozen = frozenBuf;
         decay = 0;
       }
       if (playing) {
@@ -175,9 +179,9 @@ export function VisualizerCard({
       let energy = 0;
       const t = now / 1000;
 
-      // 4 · 更平滑的插值：上升 0.4、下降 0.14
-      const rising = 0.4;
-      const falling = 0.14;
+      // 4 · 帧率无关平滑：以 60fps 的 0.4/0.14 为基准按实际 dt 折算（120/144Hz 不快进）
+      const rising = 1 - Math.pow(1 - 0.4, dt / 16.7);
+      const falling = 1 - Math.pow(1 - 0.14, dt / 16.7);
       for (let i = 0; i < BARS; i++) {
         const target = playing ? scaled[i] : 0;
         const k = target > values[i] ? rising : falling;
@@ -197,8 +201,7 @@ export function VisualizerCard({
         : 1;
 
 
-      // 统一算出这一帧的展示值（0..1）
-      const disp = new Float32Array(BARS);
+      // 统一算出这一帧的展示值（0..1，复用预分配数组）
       displayValues(playing, t, disp);
 
       const m = modeRef.current;
@@ -442,7 +445,7 @@ export function VisualizerCard({
               <button
                 key={mo.key}
                 type="button"
-                onClick={() => settings.set("spectrumMode", mo.key)}
+                onClick={() => useSettings.getState().set("spectrumMode", mo.key)}
                 className={cn(
                   "rounded-full px-2 py-0.5 text-[10px] font-semibold transition-colors",
                   mode === mo.key
@@ -475,7 +478,10 @@ export function VisualizerCard({
               <span
                 key={i}
                 className="w-[3px] rounded-full bg-accent/45"
-                style={{ height: Math.max(3, 3 + Math.abs(g) * 1.5) }}
+                style={{
+                  height: isEqEnabledFor(effect, gains) ? Math.max(3, 3 + Math.abs(g) * 1.5) : 3,
+                  opacity: isEqEnabledFor(effect, gains) ? 1 : 0.3,
+                }}
               />
             ))}
           </div>

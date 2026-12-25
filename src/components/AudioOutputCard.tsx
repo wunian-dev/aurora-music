@@ -117,10 +117,9 @@ export function AudioOutputCard() {
     setBusy(true);
     settings.set("exclusiveOutput", next);
     try {
-      // 开关独占会让引擎重开设备，这里补上采样率，
-      // 否则已开的「跟随」会被这次重开重置成 48k
-      const srcRate = await srcRateIfMatching(matchRate);
-      const st = await api.nativeStart(device || null, matchRate, srcRate, next);
+      // 走 native 门面（内部更新 exclusiveEngaged / lastOptions，且后端命令等切换完成才返回真实状态），
+      // 不再直调 api.nativeStart 绕过门面造成双路径状态分叉。
+      const st = await native.setExclusive(next);
       setStatus(st);
     } catch (e) {
       // 🔴 必须留痕。原来这里是空 catch，失败时：
@@ -135,14 +134,23 @@ export function AudioOutputCard() {
   };
 
   const pickDevice = async (name: string) => {
+    const prevDevice = device;
     settings.set("outputDevice", name);
     setBusy(true);
     try {
       const srcRate = await srcRateIfMatching(matchRate);
-      const st = await api.nativeStart(name || null, matchRate, srcRate, wantExclusive);
+      // 经 native.start 走门面，保证 lastOptions 同步更新，看门狗重建不会回到旧设备
+      const st = await native.start({
+        device: name || null,
+        matchSourceRate: matchRate,
+        sourceRate: srcRate,
+        exclusive: wantExclusive,
+      });
       setStatus(st);
-    } catch {
-      /* 保留旧选择 */
+    } catch (e) {
+      settings.set("outputDevice", prevDevice);
+      console.error("[output] 切换输出设备失败，已回滚设置", e);
+      toast.error(`切换输出设备失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -158,8 +166,17 @@ export function AudioOutputCard() {
       // 只能回落到 48k → 采样率根本没变 → 用户打开「跟随」却仍显示
       // 「无重采样 未达成」。
       const srcRate = await srcRateIfMatching(next);
-      const st = await api.nativeStart(device || null, next, srcRate, wantExclusive);
+      const st = await native.start({
+        device: device || null,
+        matchSourceRate: next,
+        sourceRate: srcRate,
+        exclusive: wantExclusive,
+      });
       setStatus(st);
+    } catch (e) {
+      settings.set("matchSourceRate", !next);
+      console.error("[output] 跟随采样率切换失败，已回滚设置", e);
+      toast.error(`切换跟随采样率失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -194,8 +211,7 @@ export function AudioOutputCard() {
           </p>
           <p className="truncate text-[10px] leading-snug text-ink-3">
             {perfect
-              ? // 只有真的旁路才说旁路：EQ 开着也能"完美"（采样率一致时），
-                // 这时写成"EQ 旁路"就是骗人 —— 之前截图里就是这么错的
+              ? // 只有真的旁路才说旁路；bit_perfect 为 true 时 EQ 与动态链必然都已旁路
                 [
                   "独占",
                   "无重采样",
@@ -287,6 +303,7 @@ export function AudioOutputCard() {
               label={d.name}
               active={device === d.name}
               busy={busy}
+              capable={d.exclusive_capable}
               onClick={() => pickDevice(d.name)}
             />
           ))}

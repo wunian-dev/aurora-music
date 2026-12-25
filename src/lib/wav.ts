@@ -26,7 +26,7 @@ export function encodePcm16(buffer: AudioBuffer, startSec: number, endSec: numbe
       let s = channels[c][idx];
       if (s > 1) s = 1;
       else if (s < -1) s = -1;
-      const v = Math.round(s * 32767);
+      const v = Math.round(s < 0 ? s * 32768 : s * 32767);
       out[o++] = v & 0xff;
       out[o++] = (v >> 8) & 0xff;
     }

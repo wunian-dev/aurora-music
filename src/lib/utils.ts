@@ -48,11 +48,6 @@ export function lockedAudioPlatform(path: string): string | null {
 }
 
 /** 该扩展名是否是已知的加密格式（用于生成提示文案） */
-export function isLockedAudioExt(ext: string): boolean {
-  const e = ext.toLowerCase().replace(/^\./, "");
-  return LOCKED_FORMATS.some((f) => f.exts.includes(e));
-}
-
 /**
  * 把一批路径里的加密文件挑出来，生成一句人话提示。
  *

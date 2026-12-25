@@ -50,20 +50,21 @@ export function DeleteLocalDialog({ targets, onClose }: Props) {
       ];
       const tail = notes.length > 0 ? `（${notes.join("；")}）` : "";
 
+      const parts: string[] = [];
       if (res.trashed > 0) {
         const onlineCount = targets.filter((t) => t.online).length;
         const label = onlineCount === targets.length ? "首在线缓存已清除" : "个文件已移入回收站";
-        toast.success(
-          `${res.trashed} ${label}` +
-            (res.skipped > 0 ? `，${res.skipped} 个未删除` : "") +
-            tail
-        );
-      } else if (res.missing > 0) {
-        toast.info(`${res.missing} 首文件已不存在，仅清理了音乐库记录`);
-      } else if (res.skipped > 0) {
-        const reason = res.items.find((i) => !i.ok)?.reason ?? "";
-        toast.error(`未删除：${reason || "回收站操作失败"}`);
+        parts.push(`${res.trashed} ${label}`);
       }
+      if (res.missing > 0) parts.push(`${res.missing} 首文件已不存在（仅清理记录）`);
+      if (res.skipped > 0) {
+        const reason = res.items.find((i) => !i.ok && i.reason)?.reason ?? "";
+        parts.push(`${res.skipped} 个未删除${reason ? `（${reason}）` : ""}`);
+      }
+      const summary = parts.join("，") + tail || "没有可处理的项目";
+      if (res.trashed > 0 && res.skipped === 0) toast.success(summary);
+      else if (res.trashed > 0 || res.missing > 0) toast.info(summary);
+      else toast.error(summary);
       onClose();
     } catch (e) {
       toast.error(`删除失败：${e}`);

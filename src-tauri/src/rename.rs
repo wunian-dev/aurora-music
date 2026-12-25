@@ -66,6 +66,9 @@ pub struct RenameOutcome {
     pub skipped: usize,
     /// 失败条目（id + 原因）
     pub failed: Vec<(String, String)>,
+    /// **实际**在磁盘上改名成功的条目：(原路径, 实际新路径)。
+    /// 数据库索引、标签回写、撤销记录都必须只依据它，绝不能按提交计划猜。
+    pub moved: Vec<(String, String)>,
 }
 
 /// 一次批量改名的撤销记录，存在设置里（`renameUndo`）。
@@ -166,10 +169,10 @@ fn normalize_title(title: &str) -> String {
     // 🔴 括号去掉（保留里面文字，但不再是括号备注）。
     //    以前这里把【X】转成 (X)，结果 `naming_gap` 一看到 () 就报
     //    「带括号备注」→ 改完名还被报，用户反馈「改名后还是命名不规范」。
-    t = t.replace('【', " ").replace('】', " ");
-    t = t.replace('[', " ").replace(']', " ");
-    t = t.replace('（', " ").replace('）', " ");
-    t = t.replace('(', " ").replace(')', " ");
+    t = t.replace(['【', '】'], " ");
+    t = t.replace(['[', ']'], " ");
+    t = t.replace(['（', '）'], " ");
+    t = t.replace(['(', ')'], " ");
 
     // 下划线 → 空格（一个或多个都当分隔符）
     t = t.replace('_', " ");
@@ -290,13 +293,52 @@ pub fn plan_rename(songs: &[Song], ids: &[String], tpl: NameTemplate) -> Vec<Ren
 /// 执行改名。只处理 `status == "ok"` 的条目。
 ///
 /// 返回执行结果与撤销记录（调用方负责把撤销记录写进设置）。
+/// 校验手改后的文件名是否合法（纯文件名、无 Windows 保留名/尾点/非法字符、扩展名不变）。
+fn validate_target_name(new_name: &str, old_path: &Path) -> Result<(), String> {
+    if new_name.trim().is_empty() {
+        return Err("新文件名不能为空".into());
+    }
+    if new_name != new_name.trim()
+        || new_name.ends_with('.')
+        || new_name.contains('\\')
+        || new_name.contains('/')
+        || new_name.chars().any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) < 0x20)
+    {
+        return Err("文件名含非法字符、首尾空白或结尾点".into());
+    }
+    let stem = Path::new(new_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if stem.is_empty() {
+        return Err("主文件名不能为空".into());
+    }
+    let first_label = stem.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(first_label.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (first_label.len() == 4
+            && (first_label.starts_with("COM") || first_label.starts_with("LPT"))
+            && first_label.as_bytes()[3].is_ascii_digit()
+            && first_label.as_bytes()[3] != b'0');
+    if reserved {
+        return Err("文件名使用 Windows 保留名称（如 CON/NUL/COM1）".into());
+    }
+    let old_ext = old_path.extension().map(|s| s.to_string_lossy().to_ascii_lowercase());
+    let new_ext = Path::new(new_name).extension().map(|s| s.to_string_lossy().to_ascii_lowercase());
+    if old_ext != new_ext {
+        return Err("扩展名必须与原名一致".into());
+    }
+    Ok(())
+}
+
 pub fn apply_rename(items: &[RenamePlanItem]) -> (RenameOutcome, Option<RenameUndo>) {
     let mut outcome = RenameOutcome {
         renamed: 0,
         skipped: 0,
         failed: Vec::new(),
+        moved: Vec::new(),
     };
     let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut batch_targets: HashSet<String> = HashSet::new();
 
     for it in items {
         if it.status != "ok" {
@@ -304,10 +346,35 @@ pub fn apply_rename(items: &[RenamePlanItem]) -> (RenameOutcome, Option<RenameUn
             continue;
         }
         let from = PathBuf::from(&it.old_path);
-        let to = PathBuf::from(&it.new_path);
+        // 🔴 目标路径只由「源文件所在目录 + 校验过的新文件名」在服务端推导，
+        // 绝不直接信任前端传来的 new_path（可能是旧模板路径或含目录穿越）。
+        if let Err(msg) = validate_target_name(&it.new_name, &from) {
+            outcome.failed.push((it.id.clone(), msg));
+            continue;
+        }
+        let to = from.with_file_name(&it.new_name);
+        let from_str = from.to_string_lossy().to_string();
+        let to_str = to.to_string_lossy().to_string();
 
-        // 二次确认：预演与执行之间可能有人手动建了同名文件
-        if to.exists() {
+        if from_str == to_str {
+            outcome.skipped += 1;
+            continue;
+        }
+        let target_key = if cfg!(windows) {
+            to_str.to_lowercase()
+        } else {
+            to_str.clone()
+        };
+        if !batch_targets.insert(target_key) {
+            outcome
+                .failed
+                .push((it.id.clone(), "本批次内目标路径重名，已跳过".into()));
+            continue;
+        }
+
+        // 仅大小写变化的改名（Windows NTFS 支持）不能把自身误判成「目标已存在」
+        let case_only = cfg!(windows) && from_str.eq_ignore_ascii_case(&to_str);
+        if to.exists() && !case_only {
             outcome
                 .failed
                 .push((it.id.clone(), "目标文件已存在，已跳过".into()));
@@ -323,7 +390,8 @@ pub fn apply_rename(items: &[RenamePlanItem]) -> (RenameOutcome, Option<RenameUn
         match std::fs::rename(&from, &to) {
             Ok(()) => {
                 outcome.renamed += 1;
-                pairs.push((it.new_path.clone(), it.old_path.clone()));
+                outcome.moved.push((from_str.clone(), to_str.clone()));
+                pairs.push((to_str.clone(), from_str.clone()));
                 crate::logger::log(&format!("重命名: {} → {}", it.old_name, it.new_name));
 
                 // 🔴 同步改名歌词文件。
@@ -411,7 +479,7 @@ pub fn undo_rename(undo: &RenameUndo) -> (usize, Vec<String>) {
             errors.push(format!("源文件不在了：{current}"));
             continue;
         }
-        if to.exists() {
+        if to.exists() && !(cfg!(windows) && current.eq_ignore_ascii_case(original)) {
             errors.push(format!("原名已被占用，跳过：{original}"));
             continue;
         }
@@ -581,7 +649,7 @@ mod tests {
         std::fs::write(&lrc, "[00:01.00]原始歌词").unwrap();
         std::fs::write(&bak, "[00:01.00]更早的歌词").unwrap();
 
-        let mut items = vec![RenamePlanItem {
+        let items = vec![RenamePlanItem {
             id: "1".into(),
             old_name: "五年 - 此生必驾318_英语版.mp3".into(),
             new_name: "五年 - 此生必驾318 英语版.mp3".into(),
@@ -590,7 +658,7 @@ mod tests {
             status: "ok".into(),
             message: String::new(),
         }];
-        let (outcome, _) = apply_rename(&mut items);
+        let (outcome, _) = apply_rename(&items);
         assert_eq!(outcome.renamed, 1);
 
         let new_audio = tmp.join("五年 - 此生必驾318 英语版.mp3");
@@ -623,5 +691,90 @@ mod tests {
         let b = song("2", "夜行", "五年", "C:/x/b.mp3");
         let p = plan_rename(&[a, b], &["1".into(), "2".into()], NameTemplate::ArtistTitle);
         assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn manual_new_name_wins_over_stale_new_path() {
+        let dir = std::env::temp_dir().join(format!("aurora_rename_manual_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("旧名.mp3");
+        std::fs::write(&from, b"abc").unwrap();
+        let items = vec![RenamePlanItem {
+            id: "1".into(),
+            old_name: "旧名.mp3".into(),
+            new_name: "用户手改.mp3".into(),
+            old_path: from.to_string_lossy().to_string(),
+            // 模拟前端漏更新 newPath 的情况：服务端必须以 new_name 为准推导
+            new_path: dir.join("旧模板名.mp3").to_string_lossy().to_string(),
+            status: "ok".into(),
+            message: String::new(),
+        }];
+        let (outcome, undo) = apply_rename(&items);
+        assert_eq!(outcome.renamed, 1);
+        assert_eq!(outcome.failed.len(), 0);
+        assert!(dir.join("用户手改.mp3").is_file());
+        assert!(!dir.join("旧模板名.mp3").exists());
+        assert_eq!(outcome.moved.len(), 1);
+        assert!(undo.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_items_never_enter_moved_or_touch_disk() {
+        let dir = std::env::temp_dir().join(format!("aurora_rename_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("源.mp3");
+        let occupied = dir.join("已被占用.mp3");
+        std::fs::write(&from, b"abc").unwrap();
+        std::fs::write(&occupied, b"KEEP").unwrap();
+        let items = vec![RenamePlanItem {
+            id: "1".into(),
+            old_name: "源.mp3".into(),
+            new_name: "已被占用.mp3".into(),
+            old_path: from.to_string_lossy().to_string(),
+            new_path: occupied.to_string_lossy().to_string(),
+            status: "ok".into(),
+            message: String::new(),
+        }];
+        let (outcome, undo) = apply_rename(&items);
+        assert_eq!(outcome.renamed, 0);
+        assert!(outcome.moved.is_empty());
+        assert_eq!(outcome.failed.len(), 1);
+        assert!(undo.is_none());
+        assert!(from.is_file());
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"KEEP");
+
+        // 扩展名篡改与保留名同样拒绝
+        for bad in ["新名.flac", "CON.mp3", "a/b.mp3"] {
+            assert!(validate_target_name(bad, &from).is_err(), "应拒绝 {bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_only_rename_works_on_windows() {
+        let dir = std::env::temp_dir().join(format!("aurora_rename_case_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("lowercase.mp3");
+        std::fs::write(&from, b"abc").unwrap();
+        let items = vec![RenamePlanItem {
+            id: "1".into(),
+            old_name: "lowercase.mp3".into(),
+            new_name: "LowerCase.mp3".into(),
+            old_path: from.to_string_lossy().to_string(),
+            new_path: from.to_string_lossy().to_string(),
+            status: "ok".into(),
+            message: String::new(),
+        }];
+        let (outcome, _) = apply_rename(&items);
+        assert_eq!(outcome.renamed, 1);
+        assert_eq!(outcome.moved.len(), 1);
+        let rd = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+        assert_eq!(rd.file_name().to_string_lossy(), "LowerCase.mp3");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

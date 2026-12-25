@@ -24,6 +24,48 @@ use crate::download::types::{CoverArt, TrackMeta};
 /// 封面图上限：内嵌图再大也就 2MB 左右，超过基本是误放的扫描件
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 
+/// 全项目统一的标签写入参数：**MP3 强制写 ID3v2.3**。
+///
+/// 原因：Windows 资源管理器 / Windows Media Player 的 MP3 缩略图处理器对 ID3v2.4 标签
+/// 兼容性很差（lofty 默认 `use_id3v23 = false` 会把所有碰过的 MP3 转成 v2.4，导致内嵌了
+/// 正常封面、资源管理器也只显示通用图标；而 FLAC 走 Vorbis PICTURE 不受此限制）。
+/// v2.3 是 Mp3tag / Picard 等对 Windows 兼容性默认采用的版本。其它容器（FLAC/OGG/WAV/M4A）
+/// 不受该选项影响，仍按各自容器原生格式写。
+pub fn tag_write_options() -> WriteOptions {
+    WriteOptions::new().use_id3v23(true)
+}
+
+/// 统一兼容保存：MP3 写 ID3v2.3，并绕开 lofty 0.22.4 的封面描述空值 bug。
+///
+/// lofty 写 v2.3 会把 Picture 描述编码 UTF8→UTF16（首字节 0x01），但当 `description`
+/// 为 `None` 时 `as_bytes` 仍只写单个 0x00 字节，既非 BOM 也非双字节终止符，导致重读
+/// 报 `UTF-16 string has an invalid byte order mark`、Windows 读 APIC 也会错位。
+/// 保存前把所有标签里 `description == None` 的图片补成 `Some("")`，让它按对应编码
+/// 规范写出带 BOM 的终止序列（UTF16 为 `FF FE 00 00`），包括原本就有的未改动封面。
+fn save_tagged(tagged: &mut lofty::file::TaggedFile, p: &Path, err_prefix: &str) -> Result<(), String> {
+    let mut types = Vec::new();
+    for t in tagged.tags() {
+        let tt = t.tag_type();
+        if !types.contains(&tt) {
+            types.push(tt);
+        }
+    }
+    for tt in types {
+        if let Some(tag) = tagged.tag_mut(tt) {
+            let pics = tag.pictures().to_vec();
+            for (i, mut pic) in pics.into_iter().enumerate() {
+                if pic.description().is_none() {
+                    pic.set_description(Some(String::new()));
+                    tag.set_picture(i, pic);
+                }
+            }
+        }
+    }
+    tagged
+        .save_to_path(p, tag_write_options())
+        .map_err(|e| format!("{err_prefix}: {e}"))
+}
+
 fn clean(s: Option<String>) -> Option<String> {
     s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
@@ -130,6 +172,8 @@ fn sniff_bytes(b: &[u8]) -> String {
         "image/gif"
     } else if b.starts_with(b"BM") {
         "image/bmp"
+    } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        "image/webp"
     } else {
         "image/jpeg"
     }
@@ -230,9 +274,7 @@ pub fn write_tags(path: &str, payload: &TagPayload<'_>) -> Result<(bool, bool), 
         }
     }
 
-    tagged
-        .save_to_path(p, WriteOptions::default())
-        .map_err(|e| format!("写标签失败: {e}"))?;
+    save_tagged(&mut tagged, p, "写标签失败")?;
     Ok((true, cover_ok))
 }
 
@@ -276,9 +318,7 @@ pub fn write_cover_only(path: &str, cover: &CoverArt) -> Result<(), String> {
         None,
         bytes,
     ));
-    tagged
-        .save_to_path(p, WriteOptions::default())
-        .map_err(|e| format!("写封面失败: {e}"))?;
+    save_tagged(&mut tagged, p, "写封面失败")?;
     Ok(())
 }
 
@@ -360,8 +400,8 @@ pub fn write_edit_to_file(
             if bytes.len() > MAX_COVER_BYTES {
                 return Err("封面超过 8MB 上限".into());
             }
-            // 按内容嗅探图片类型（不靠文件名，像素数据最可靠）
-            let mime = http::sniff_image_mime("", "cover");
+            // 按图片字节魔数嗅探真实格式（裁切器输出的 PNG 不能标成 JPEG）
+            let mime = sniff_bytes(&bytes);
             let mime_ty = if mime.starts_with("image/") {
                 MimeType::from_str_or_jpeg(&mime)
             } else {
@@ -377,9 +417,7 @@ pub fn write_edit_to_file(
         }
     }
 
-    tagged
-        .save_to_path(p, WriteOptions::default())
-        .map_err(|e| format!("写标签失败: {e}"))?;
+    save_tagged(&mut tagged, p, "写标签失败")?;
     Ok(())
 }
 
@@ -391,7 +429,7 @@ pub fn cover_from_file(path: &str) -> Option<CoverArt> {
         return None;
     }
     Some(CoverArt {
-        mime: http::sniff_image_mime("", path),
+        mime: sniff_bytes(&bytes),
         data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
     })
 }
@@ -491,5 +529,74 @@ mod tests {
             assert_eq!(meta.track_no, Some(3));
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sniff_webp_magic_recognized() {
+        assert_eq!(sniff_bytes(b"RIFF\x24\x00\x00\x00WEBPVP8 "), "image/webp");
+    }
+
+    /// 用仓库内真实 MP3 副本走「编辑保存」完整路径：写标签 → 读回 → 清封面 → 清空标题
+    #[test]
+    fn write_edit_to_file_mp3_roundtrip_and_cover_mime() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../public/boot/boot-theme-1.mp3");
+        let bytes = std::fs::read(fixture).expect("读取仓库内测试 MP3 成功");
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("aurora_edit_mp3_{}_{seq}.mp3", std::process::id()));
+        std::fs::write(&tmp, &bytes).unwrap();
+        let path = tmp.to_string_lossy().to_string();
+
+        // 构造最小合法 PNG 头字节（lofty 按像素字节存封面，只校验长度与 MIME）
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(b"aurora-fake-png-payload-1234567890");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        write_edit_to_file(&path, Some("七剑战歌"), Some("川井憲次"), Some("武侠专辑"), Some(Some(&b64)))
+            .expect("MP3 写标签成功");
+
+        let meta = read_track_meta(&path).expect("读回 meta");
+        assert_eq!(meta.title.as_deref(), Some("七剑战歌"));
+        assert_eq!(meta.artist.as_deref(), Some("川井憲次"));
+        assert_eq!(meta.album.as_deref(), Some("武侠专辑"));
+
+        let tagged = Probe::open(&tmp).unwrap().read().unwrap();
+        let pic = tagged.primary_tag().unwrap().pictures().first().expect("内嵌封面存在").clone();
+        assert_eq!(pic.mime_type(), Some(&MimeType::Png), "PNG 封面必须标为 image/png 而非 jpeg");
+
+        // 只改 artist 并清封面：title/album 不受影响
+        write_edit_to_file(&path, None, Some("新歌手"), None, Some(None)).unwrap();
+        let meta2 = read_track_meta(&path).unwrap();
+        assert_eq!(meta2.title.as_deref(), Some("七剑战歌"));
+        assert_eq!(meta2.artist.as_deref(), Some("新歌手"));
+        assert_eq!(meta2.album.as_deref(), Some("武侠专辑"));
+        assert!(read_cover(&path).is_none(), "清封面后读封面应为空");
+
+        // 清空标题：标签里移除 title（此后启动同步会按规则回退文件名）
+        write_edit_to_file(&path, Some(""), None, None, None).unwrap();
+        assert_eq!(read_track_meta(&path).unwrap().title, None);
+
+        let _ = std::fs::remove_file(&tmp);
+
+        // 编辑写标签后，MP3 文件头必须是 ID3v2.3（version byte == 3），供资源管理器识别封面
+        // 重新复制一份干净样本，分别验证三条写标签路径的输出文件头版本
+        std::fs::write(&tmp, &bytes).unwrap();
+        write_edit_to_file(&path, Some("版本验证"), Some("歌手"), None, Some(Some(&b64))).unwrap();
+        let after = std::fs::read(&tmp).unwrap();
+        assert_eq!(&after[0..3], b"ID3", "写后应有 ID3v2 头");
+        assert_eq!(after[3], 3, "编辑写标签必须保存为 ID3v2.3（3），而不是默认 ID3v2.4");
+
+        // 下载写标签路径 write_tags 与封面专用路径 write_cover_only 同样走 v2.3 且能重读
+        write_tags(&path, &TagPayload { title: "t", artist: "a", album: "", track_no: None, cover: None }).unwrap();
+        assert_eq!(std::fs::read(&tmp).unwrap()[3], 3, "write_tags 也必须写 v2.3");
+        assert_eq!(read_track_meta(&path).unwrap().title.as_deref(), Some("t"));
+
+        let cov = CoverArt {
+            mime: "image/jpeg".into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xff\xe0jpegdata"),
+        };
+        write_cover_only(&path, &cov).unwrap();
+        assert_eq!(std::fs::read(&tmp).unwrap()[3], 3, "write_cover_only 也必须写 v2.3");
+        assert!(read_cover(&path).is_some(), "write_cover_only 后封面可读");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

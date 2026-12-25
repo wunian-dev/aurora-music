@@ -103,8 +103,6 @@ struct EnhancedLine {
     text: String,
     /// 每个字的时间（毫秒，行内相对）。长度 == text 的 char 数
     word_ms: Vec<u64>,
-    /// 这一行里出现过逐字标签吗（用来区分增强/普通）
-    enhanced: bool,
 }
 
 /// 解析 `<mm:ss.xx>` 逐字标签。
@@ -147,7 +145,6 @@ fn split_enhanced(text: &str, line_start_ms: u64) -> EnhancedLine {
         // 否则普通 LRC 会得到一个「全 0」的 word_times，
         // 界面拿它当有效数据，逐字进度就全乱了。
         word_ms: if enhanced { word_ms } else { Vec::new() },
-        enhanced,
     }
 }
 

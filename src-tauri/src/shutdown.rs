@@ -24,7 +24,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// 所有退出入口共享的门闩。置位后不可撤销。
 static QUIT_GATE: AtomicBool = AtomicBool::new(false);
@@ -94,26 +94,73 @@ pub fn request_quit(app: &AppHandle, reason: &str) {
     app.exit(0);
 }
 
-/// 强杀兜底：只在 setup 里装一次。
+/// 前端「收到关窗/退出请求 → 正在 flush」的去重锁（防止多个看门狗重复刷事件）。
+static CLOSE_FLUSH_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// 统一「先发 `app-close-requested` 让前端 flush → 前端自己调 `quit_app` → 5s 未响应才兜底」。
 ///
-/// 和之前"先排 200ms 强杀线程再清理"的区别 —— 那是**主路径**，清理还没
-/// 做完就被杀了；这里是**最后手段**，正常退出时根本不会触发。
-/// 宽限 1.5 秒：足够 `RunEvent::Exit` 跑完清理 + Tauri 自己收尾。
-pub fn arm_watchdog(app: &AppHandle) {
+/// 旧实现固定 sleep 800ms 后无条件 `request_quit`，前端 flush 稍慢就会被抢跑，
+/// 把刚写一半的设置/成就抛在后面。现在：前端正常响应时秒退；5s 内真没发起退出才兜底。
+pub fn request_flush_then_quit(app: &AppHandle, source: &'static str) {
+    if quitting() {
+        return;
+    }
+    if CLOSE_FLUSH_INFLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let _ = app.emit("app-close-requested", ());
+        log(&format!("[退出] 已通知前端 flush 写盘（{source}），等待前端调 quit"));
+    }
     let h = app.clone();
     let _ = std::thread::Builder::new()
-        .name("aurora-exit-watchdog".into())
+        .name(format!("aurora-{source}-quit-watch"))
         .spawn(move || {
+            for _ in 0..50 {
+                if quitting() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if quitting() {
+                return;
+            }
+            log(&format!("[退出] 前端 5s 内未发起退出（{source}），走看门狗兜底"));
+            request_quit(&h, "前端写盘超时兜底");
+        });
+}
+
+/// 强杀兜底：只在 setup 里装一次。
+///
+/// 只在退出门闩已置位后生效，且**绝不在后台写盘队列仍有任务时强杀**：
+/// - 先给优雅退出 10s 自然收尾；
+/// - 10s 后若写盘队列仍在忙，继续等它排空（最长 40s 硬上限）再强杀。
+pub fn arm_watchdog(app: &AppHandle) {
+    let _ = app;
+    let _ = std::thread::Builder::new()
+        .name("aurora-exit-watchdog".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(200));
+            if !quitting() {
+                continue;
+            }
+            let start = std::time::Instant::now();
             loop {
                 std::thread::sleep(Duration::from_millis(200));
-                if !quitting() {
-                    continue;
+                let elapsed = start.elapsed();
+                let busy = crate::state::save_queue_busy();
+                if elapsed >= Duration::from_millis(10_000) && !busy {
+                    break;
                 }
-                // 门闩已置位：给优雅退出 1.5 秒，还没走掉就强杀。
-                std::thread::sleep(Duration::from_millis(1500));
-                log("退出宽限期已过，强制结束进程");
-                std::process::exit(0);
+                if elapsed >= Duration::from_secs(40) {
+                    log(&format!(
+                        "退出等待超过 40s（写盘仍在进行={busy}），强制结束进程"
+                    ));
+                    std::process::exit(0);
+                }
             }
+            log("退出宽限期已过且写盘队列已排空，强制结束残留进程");
+            std::process::exit(0);
         });
 }
 

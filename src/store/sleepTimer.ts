@@ -33,6 +33,8 @@ interface SleepState {
 }
 
 let timer: number | null = null;
+/** 「播完当前歌」模式锁定的曲目 id：手动切到别的歌时自动取消旧曲定时 */
+let endSongId = "";
 
 function clearTimer() {
   if (timer !== null) {
@@ -67,6 +69,7 @@ export const useSleepTimer = create<SleepState>((set, get) => ({
   },
 
   setEndOfTrack() {
+    endSongId = usePlayer.getState().current()?.id ?? "";
     set({ mode: "end", endAt: 0, remainMs: 0 });
     ensureTimer();
     toast.info("睡眠定时：当前歌曲播完后暂停");
@@ -93,11 +96,15 @@ export const useSleepTimer = create<SleepState>((set, get) => ({
         set({ remainMs: remain });
       }
     } else if (mode === "end") {
-      // 播完当前歌：由 player 的 handleEnded 调 consumeEndOfTrack() 触发
-      // 这里只做兜底（若用户手动停止播放则取消定时）
+      // 播完当前歌：由 player 的 handleEnded 调 consumeEndOfTrack() 触发。
+      // 手动暂停时保留定时（用户恢复播放后仍希望播完就睡）；
+      // 曲目被移除/显式停止或切到别的歌时取消该定时。
       const p = usePlayer.getState();
-      if (!p.playing && !p.playingId) {
+      const curId = p.current()?.id ?? "";
+      const switched = Boolean(endSongId && curId && endSongId !== curId);
+      if (switched || (!p.playing && !p.playingId)) {
         clearTimer();
+        endSongId = "";
         set({ mode: "off", endAt: 0, remainMs: 0 });
       }
     }
@@ -107,6 +114,7 @@ export const useSleepTimer = create<SleepState>((set, get) => ({
     const { mode } = get();
     if (mode !== "end") return false;
     clearTimer();
+    endSongId = "";
     set({ mode: "off", endAt: 0, remainMs: 0 });
     return true;
   },

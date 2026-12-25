@@ -20,6 +20,7 @@ import type {
   UserSourceState,
   EndpointList,
   DiagnoseResult,
+  UpdateCacheSnapshot,
   UpdateCheck,
   TrackMeta,
   DeleteReport,
@@ -33,7 +34,6 @@ import type {
   HealthOverview,
   RenamePlanItem,
   RenameApplyResult,
-  RenameOutcome,
   RenameTemplate,
 } from "./types";
 
@@ -81,7 +81,6 @@ export async function mediaUrl(path: string): Promise<string> {
 
 export const api = {
   snapshot: () => invoke<Snapshot>("get_snapshot"),
-  settings: () => invoke<Record<string, unknown>>("get_settings"),
   setSetting: (key: string, value: unknown) =>
     invoke<void>("set_setting", { key, value }),
 
@@ -105,7 +104,7 @@ export const api = {
   nativePlayFile: (path: string) => invoke<void>("native_play_file", { path }),
   nativePlay: () => invoke<void>("native_play"),
   nativePause: () => invoke<void>("native_pause"),
-  nativeSeek: (ms: number) => invoke<void>("native_seek", { ms }),
+  nativeSeek: (ms: number) => invoke<boolean>("native_seek", { ms }),
   nativeSetVolume: (volume: number) => invoke<void>("native_set_volume", { volume }),
   nativeDurationOf: (path: string) =>
     invoke<number | null>("native_duration_of", { path }),
@@ -115,7 +114,6 @@ export const api = {
     invoke<[number, number, boolean] | null>("native_position"),
   nativeSetEq: (enabled: boolean, gains: number[]) =>
     invoke<void>("native_set_eq", { enabled, gains }),
-  nativeEqState: () => invoke<[boolean, number[]]>("native_eq_state"),
   nativeSetSpectrum: (enabled: boolean) =>
     invoke<void>("native_set_spectrum", { enabled }),
   nativeStop: () => invoke<void>("native_stop"),
@@ -139,7 +137,6 @@ export const api = {
   nativeDevices: () => invoke<DeviceInfo[]>("native_devices"),
   nativeSetExclusive: (on: boolean) =>
     invoke<NativeStatus>("native_set_exclusive", { on }),
-  nativeIsEqBypassed: () => invoke<boolean>("native_is_eq_bypassed"),
   nativeLog: (msg: string) => invoke<void>("native_log", { msg }),
   nativeSetDynamics: (stages: Record<string, unknown>) =>
     invoke<void>("native_set_dynamics", { stages }),
@@ -245,13 +242,11 @@ export const api = {
   openDataDir: () => invoke<void>("open_data_dir"),
 
   openLyricsWindow: () => invoke<void>("open_lyrics_window"),
-  closeLyricsWindow: () => invoke<void>("close_lyrics_window"),
   toggleLyricsWindow: () => invoke<boolean>("toggle_lyrics_window"),
   /** 歌词窗口**实际**是否可见（不查缓存 —— 用户可能手动关窗） */
   lyricsWindowVisible: () => invoke<boolean>("lyrics_window_visible"),
   openMiniWindow: () => invoke<void>("open_mini_window"),
   closeMiniWindow: () => invoke<void>("close_mini_window"),
-  toggleMiniWindow: () => invoke<boolean>("toggle_mini_window"),
   miniWindowVisible: () => invoke<boolean>("mini_window_visible"),
   /** 迷你条拖动开始（暂停 watcher 重定位，走系统原生拖动） */
   miniBeginDrag: () => invoke<void>("mini_begin_drag"),
@@ -282,8 +277,6 @@ export const api = {
       probeKeyword: opts?.probeKeyword ?? null,
     }),
   snifferRulesReset: () => invoke<boolean>("sniffer_rules_reset"),
-  snifferRulesTest: (platform: string, probe: string) =>
-    invoke<string>("sniffer_rules_test", { platform, probe }),
 
   // ---- 听歌成就（独立 achievements.json，不污染设置）----
   achievementsGet: () =>
@@ -297,9 +290,12 @@ export const api = {
   updateCheck: () => invoke<UpdateCheck>("update_check"),
   /** 当前软件版本号 */
   appVersion: () => invoke<string>("app_version"),
+  /** 读取更新说明本地缓存快照（纯本地内存/快照读取，绝不发起网络请求） */
+  getUpdateNotesCache: () => invoke<UpdateCacheSnapshot>("get_update_notes_cache"),
   /** 软件内下载新版本安装包（只下载不安装） */
   updateDownload: (url: string, fileName?: string, sha256?: string) =>
     invoke<{ path: string; fileName: string; size: number; source?: string }>("update_download", { url, fileName, sha256 }),
+  updateCancelDownload: () => invoke<void>("update_cancel_download"),
   /** 启动已下载的新版本安装程序（等价双击，非静默） */
   updateInstall: (path: string) => invoke<void>("update_install", { path }),
 
@@ -327,7 +323,6 @@ export const api = {
     ),
   onlineClearCache: () => invoke<{ removed: number; removedSongs: number }>("online_clear_cache"),
   onlineCacheStats: () => invoke<{ bytes: number; files: number; limit: number }>("online_cache_stats"),
-  onlineRemove: (songId: string) => invoke<Snapshot>("online_remove", { songId }),
   /** 在线歌再次播放时补全封面/歌词（只对在线歌生效） */
   onlineRepair: (songId: string) =>
     invoke<{ ok: boolean; cover: boolean; lyric: boolean; lrcPath?: string }>("online_repair", { songId }),
@@ -352,8 +347,6 @@ export const api = {
     invoke<PlatformCapability[]>("download_platforms"),
   downloadIngest: (taskId: string) =>
     invoke<Snapshot>("download_ingest", { taskId }),
-  downloadQualities: () =>
-    invoke<[Quality, string][]>("download_quality_list"),
 
   /** 用系统浏览器打开链接（Tauri 里 window.open 会被拦，必须走后端） */
   openExternal: (url: string) => invoke<void>("open_external", { url }),
@@ -403,13 +396,18 @@ export const api = {
     ),
   /** 运行时：脚本 lx.request 的 Rust 端执行 */
   sourcesHttp: (url: string, opts: Record<string, unknown>) =>
-    invoke<{ statusCode: number; headers: Record<string, string>; bytes: number; raw: string }>("sources_http", { url, opts }),
+    invoke<{
+      statusCode: number;
+      headers: Record<string, string>;
+      bytes: number;
+      raw: string;
+      rawBase64?: string;
+    }>("sources_http", { url, opts }),
   /** 运行时：脚本 lx.utils.* 的 Rust 端执行 */
   sourcesCrypto: (op: string, args: unknown[]) => invoke<unknown>("sources_crypto", { op, args }),
   /** 运行时：inited 后回传声明（白名单求交后） */
   sourcesSetDeclared: (sources: unknown) => invoke<void>("sources_set_declared", { sources }),
   /** 运行时：状态查询 */
-  sourcesRuntimeStatus: () => invoke<{ activeId: string | null; declared: unknown; pending: boolean; timeoutMs: number }>("sources_runtime_status"),
   /** 运行时桥：轮询待处理请求 */
   sourcesBridgePoll: () => invoke<[number, string] | null>("sources_bridge_poll"),
   /** 运行时桥：回填结果 */

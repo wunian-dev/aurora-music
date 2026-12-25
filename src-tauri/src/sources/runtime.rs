@@ -51,10 +51,12 @@ pub struct ScriptResult {
 }
 
 /// 等待前端桥取走/回填的请求（可多个并行：并发搜索会同时触发多次取链）
+type BridgeReply = (bool, String);
+
 struct BridgeSlot {
     id: u64,
     req_json: String,
-    resp: Option<Sender<(bool, String)>>,
+    resp: Option<Sender<BridgeReply>>,
     /// 是否已被前端取走（防止同一请求被重复派发）
     taken: bool,
 }
@@ -95,7 +97,7 @@ pub fn has_pending() -> bool {
 /// 返回 `(slot_id, req_json)`。
 pub fn poll_request() -> Option<(u64, String)> {
     let mut g = SLOTS.lock().ok()?;
-    let slot = g.iter_mut().find(|s| !s.resp.is_none() && !s.taken)?;
+    let slot = g.iter_mut().find(|s| s.resp.is_some() && !s.taken)?;
     slot.taken = true;
     Some((slot.id, slot.req_json.clone()))
 }
@@ -141,7 +143,7 @@ pub fn call(req: ScriptRequest) -> Result<ScriptResult, String> {
         "info": req.info,
     })
     .to_string();
-    let (tx, rx): (Sender<(bool, String)>, Receiver<(bool, String)>) = channel();
+    let (tx, rx): (Sender<BridgeReply>, Receiver<BridgeReply>) = channel();
     let slot_id = {
         let mut g = SLOTS.lock().map_err(|_| "音源运行时锁异常".to_string())?;
         let id = NEXT_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -162,21 +164,28 @@ pub fn call(req: ScriptRequest) -> Result<ScriptResult, String> {
                 action: v.get("action").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 data: v.get("data").cloned().unwrap_or(Value::Null),
             };
+            // 只记来源/动作/字节数：不把带签名 token 的播放 URL 写进日志文件
             log(&format!(
-                "[sources] 脚本返回 source={} action={} data={}",
+                "[sources] 脚本返回 source={} action={} bytes={}",
                 out.source,
                 out.action,
-                out.data.to_string().chars().take(120).collect::<String>()
+                out.data.to_string().len()
             ));
             Ok(out)
         }
         Ok((false, msg)) => Err(if msg.is_empty() { "脚本取链失败".to_string() } else { msg }),
-        Err(_) => {
-            // 超时/取消：移除自己这个 slot
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // 超时：移除自己这个 slot，并返回可与「脚本主动取消」区分的错误
             if let Ok(mut g) = SLOTS.lock() {
                 g.retain(|s| s.id != slot_id);
             }
-            Err("Cancel request".into())
+            Err("音源请求超时（20s）".into())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Ok(mut g) = SLOTS.lock() {
+                g.retain(|s| s.id != slot_id);
+            }
+            Err("音源桥通道已断开".into())
         }
     }
 }

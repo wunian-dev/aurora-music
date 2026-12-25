@@ -2,19 +2,21 @@ import { useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   Download,
+  ExternalLink,
   History,
   Keyboard,
   ListMusic,
   Play,
+  RotateCw,
   Search,
   Sparkles,
   Subtitles,
   Volume2,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import type { UpdateCheck } from "@/lib/types";
-import { useSettings } from "@/store/settings";
+import { useUpdateCache } from "@/store/updateCache";
 import { Dialog } from "./ui/Dialog";
+import { ReleaseNotesMarkdown } from "./ReleaseNotesMarkdown";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -51,7 +53,7 @@ const SECTIONS: Section[] = [
     icon: <Volume2 size={13} strokeWidth={2.2} />,
     items: [
       { k: "独占 / 共享输出", v: "设置 → 音频输出。独占绕开系统混音器，样本直送设备；共享模式经过系统混音器。" },
-      { k: "比特完美四条件", v: "独占 + 无重采样 + 位深匹配 + 无音效处理（EQ 全部旁路）。设置页会逐条打勾说明。" },
+      { k: "比特完美四条件", v: "WASAPI 独占已生效 + 源采样率等于输出采样率 + EQ 旁路 + 动态链全关（音量与设备输出位深不参与判定）。设置页会逐条打勾说明。" },
       { k: "跟随歌曲采样率", v: "默认关闭（恒定 48k，切歌不断音）。打开后 44.1k 的曲子以 44.1k 直出，代价是每首重开设备、约 0.3~0.5 秒静音。" },
       { k: "6 段参数 EQ + 动态链", v: "侧栏「音效」或频谱卡片「切换」打开；预设、自定义预设、导出/导入 JSON。" },
       { k: "缩放播放速度", v: "播放栏右侧的播放模式/速度入口（仅共享模式生效）。" },
@@ -141,75 +143,29 @@ export function AboutDialog({ open, onClose, anchor }: Props) {
   /** 折叠态集合：默认全部展开 */
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
 
-  // ---- 版本更新内容（方案 B，2026-12-24）----
-  // 两块数据：
-  //   1) 「当前版本」说明：settings.lastUpdateNotes（升级/检测时写入的本地缓存，
-  //      离线也能看到自己这版更新了什么）
-  //   2) 「待升级版本」说明：实时 update_check 的 notesFull（有新版本才显示）
-  const [update, setUpdate] = useState<UpdateCheck | null>(null);
-  /** 当前版本说明：缓存内容 + 缓存时的版本号（用于标题显示 vX） */
-  const settings = useSettings();
-  const cachedNotes = useMemo(() => {
-    const raw = settings.get<unknown>("lastUpdateNotes", null);
-    if (raw && typeof raw === "object") {
-      const o = raw as { version?: unknown; notes?: unknown };
-      return {
-        version: typeof o.version === "string" ? o.version : "",
-        notes: typeof o.notes === "string" ? o.notes : "",
-      };
-    }
-    return { version: "", notes: "" };
-  }, [settings.values]);
-  /** 当前版本号（appVersion），用于判断缓存是不是本版本的 */
-  const [current, setCurrent] = useState("");
+  // ---- 版本更新内容（纯本地缓存常驻，2026-12-25 定案）----
+  // 打开弹窗**只读本地缓存**，绝不发起说明拉取或版本检测网络请求。
+  // 数据唯一来源：`useUpdateCache`（后端 `update-notes-cache.json` + 本地内置快照补空桶），
+  // 后台节流检测或手动「检查更新」检测到新版本时先落盘再广播 `update-cache-changed` 自动推送进来。
+  const currentVersion = useUpdateCache((s) => s.currentVersion);
+  const currentNotes = useUpdateCache((s) => s.currentNotes);
+  const currentPublished = useUpdateCache((s) => s.currentPublished);
+  const currentUrl = useUpdateCache((s) => s.currentUrl);
+  const pendingUpdate = useUpdateCache((s) => s.pendingUpdate);
+  const checking = useUpdateCache((s) => s.checking);
+  const refreshLocal = useUpdateCache((s) => s.refreshLocal);
+  const runManualCheck = useUpdateCache((s) => s.runManualCheck);
 
   useEffect(() => {
-    if (!open) return;
-    let alive = true;
-    void api
-      .appVersion()
-      .then((v) => {
-        if (alive) setCurrent(v);
-      })
-      .catch(() => {});
-    void api
-      .updateCheck()
-      .then((r) => {
-        if (!alive) return;
-        setUpdate(r);
-        // 有新版本：把它的完整说明存进本地缓存，升级后仍可看（方案 B）
-        if (r.check === "update") {
-          const notes = (r.notesFull ?? r.notes ?? "").trim();
-          if (notes) {
-            const prev = settings.get<unknown>("lastUpdateNotes", null);
-            // 只更新「待升级版本」；不要用旧版本说明盖掉当前版本
-            const prevObj = prev && typeof prev === "object" ? (prev as { version?: string; notes?: string }) : null;
-            const sameTarget = prevObj && prevObj.version === r.latest;
-            if (!sameTarget) {
-              settings.set("lastUpdateNotes", { version: r.latest, notes });
-            }
-          }
-        }
-      })
-      .catch(() => {
-        /* 检查失败不打扰：待升级说明区不显示（当前版本说明仍来自本地缓存） */
-      });
-    return () => {
-      alive = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+    if (open) void refreshLocal();
+  }, [open, refreshLocal]);
 
-  /** 待升级版本的更新说明（有新版本且 notesFull / notes 非空） */
+  /** 待升级版本的更新说明（来自本地缓存中的 lastKnownLatest，离线也能展示） */
   const hasUpdateNotes =
-    update?.check === "update" &&
-    ((update.notesFull ?? update.notes ?? "").trim().length > 0);
-
-  /** 当前版本的更新说明（本地缓存，版本号须与当前版本一致才显示） */
-  const currentVersionNotes =
-    cachedNotes.version && current && cachedNotes.version === current
-      ? cachedNotes.notes.trim()
-      : "";
+    !!pendingUpdate &&
+    pendingUpdate.check === "update" &&
+    ((pendingUpdate.notesFull ?? pendingUpdate.notes ?? "").trim().length > 0);
+  const currentVersionNotes = currentNotes.trim();
 
   const q = query.trim().toLowerCase();
 
@@ -296,48 +252,82 @@ export function AboutDialog({ open, onClose, anchor }: Props) {
 
       {/* 内容区 */}
       <div className="scroll-thin mt-3 min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
-        {/* 版本更新内容区（方案 B）：
-            · 待升级版本：实时 update_check 的 notesFull（有新版本才显示）
-            · 当前版本：settings.lastUpdateNotes 本地缓存（升级后仍能看到自己这版更新了什么） */}
-        {hasUpdateNotes && update?.check === "update" && (
+        {/* 版本更新内容区（全部读自本地缓存）：
+            · 待升级版本：本地缓存的 lastKnownLatest + 对应桶完整说明（有缓存才显示）
+            · 当前版本：常驻显示当前版本桶（或本地内置快照兜底），Markdown 层级排版 */}
+        {hasUpdateNotes && pendingUpdate?.check === "update" && (
           <section className="rounded-[12px] border border-white/60 bg-white/45">
             <div className="flex items-center gap-2 px-3 py-2">
               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent-deep">
                 <Sparkles size={13} strokeWidth={2.2} />
               </span>
               <span className="flex-1 text-[13px] font-semibold text-ink">
-                新版本 v{update.latest}
+                新版本 v{pendingUpdate.latest}
                 <span className="ml-1.5 text-[10.5px] font-medium text-ink-3">
-                  待升级 · 当前 v{update.current}
+                  待升级 · 当前 v{pendingUpdate.current}
                 </span>
               </span>
-              {update.published && (
+              {pendingUpdate.published && (
                 <span className="text-[10.5px] font-medium text-ink-3">
-                  {update.published.slice(0, 10)}
+                  {pendingUpdate.published.slice(0, 10)}
                 </span>
               )}
             </div>
-            <pre className="max-h-[240px] overflow-y-auto whitespace-pre-wrap break-words px-3 pb-3 text-[12px] leading-relaxed text-ink-2">
-              {(update.notesFull ?? update.notes ?? "").trim()}
-            </pre>
+            <div className="scroll-thin max-h-[260px] overflow-y-auto px-3 pb-3">
+              <ReleaseNotesMarkdown
+                text={(pendingUpdate.notesFull ?? pendingUpdate.notes ?? "").trim()}
+              />
+            </div>
           </section>
         )}
-        {currentVersionNotes && (
+        {currentVersion && (
           <section className="rounded-[12px] border border-white/60 bg-white/45">
             <div className="flex items-center gap-2 px-3 py-2">
               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent-deep">
                 <History size={13} strokeWidth={2.2} />
               </span>
               <span className="flex-1 text-[13px] font-semibold text-ink">
-                当前版本 v{cachedNotes.version}
+                当前版本 v{currentVersion}
                 <span className="ml-1.5 text-[10.5px] font-medium text-ink-3">
-                  更新内容
+                  更新内容（常驻）
                 </span>
               </span>
+              {currentPublished && (
+                <span className="text-[10.5px] font-medium text-ink-3">
+                  {currentPublished.slice(0, 10)}
+                </span>
+              )}
+              {currentUrl && (
+                <button
+                  type="button"
+                  title="在浏览器打开本版本发版页"
+                  onClick={() => {
+                    void api.openExternal(currentUrl).catch(() => {});
+                  }}
+                  className="rounded-[7px] p-1 text-ink-3 transition hover:bg-white/70 hover:text-ink"
+                >
+                  <ExternalLink size={12} />
+                </button>
+              )}
+              <button
+                type="button"
+                title="手动联网检查新版本（平时打开此弹窗只读本地缓存，不联网）"
+                disabled={checking}
+                onClick={() => void runManualCheck()}
+                className="rounded-[7px] p-1 text-ink-3 transition hover:bg-white/70 hover:text-ink disabled:opacity-50"
+              >
+                <RotateCw size={12} className={checking ? "animate-spin" : ""} />
+              </button>
             </div>
-            <pre className="max-h-[240px] overflow-y-auto whitespace-pre-wrap break-words px-3 pb-3 text-[12px] leading-relaxed text-ink-2">
-              {currentVersionNotes}
-            </pre>
+            {currentVersionNotes ? (
+              <div className="scroll-thin max-h-[280px] overflow-y-auto px-3 pb-3">
+                <ReleaseNotesMarkdown text={currentVersionNotes} />
+              </div>
+            ) : (
+              <p className="px-3 pb-3 text-[12px] leading-relaxed text-ink-3">
+                本地暂未缓存本版本更新说明，可点右上角按钮手动联网检查一次。
+              </p>
+            )}
           </section>
         )}
         {filtered.length === 0 ? (

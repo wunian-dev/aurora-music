@@ -11,9 +11,9 @@
  */
 import { create } from "zustand";
 import { api } from "@/lib/api";
+import { toast } from "@/store/toast";
 import { celebrateUnlock } from "@/store/achievementCelebration";
 import {
-  EMPTY_DATA,
   applyPlaySample,
   evaluateUnlocks,
   markSeen as markSeenInPlace,
@@ -25,7 +25,19 @@ import {
 } from "@/lib/achievements";
 
 function freshData(): AchievementData {
-  return { ...EMPTY_DATA, counters: { dayMs: {}, daySongs: {}, songPlays: {}, songMs: {} } };
+  // 不能 {...EMPTY_DATA} 浅拷贝：会把 EMPTY_DATA 的 unlocked/hidden/seen 引用共享出去并原地污染
+  return {
+    listeningMs: 0,
+    uniqueSongs: [],
+    streakDays: 0,
+    longestStreakDays: 0,
+    lastDay: "",
+    nightMs: 0,
+    unlocked: {},
+    hidden: {},
+    seen: {},
+    counters: { dayMs: {}, daySongs: {}, songPlays: {}, songMs: {} },
+  };
 }
 
 interface AchievementsState {
@@ -72,8 +84,14 @@ export const useAchievements = create<AchievementsState>((set, get) => ({
     try {
       await api.achievementsReset();
     } catch (e) {
-      console.warn("[achievements] 重置失败", e);
+      // 后端失败时绝不清内存（否则随后的自动落盘会把空数据写回磁盘）
+      logErr("[achievements] 重置失败，保留原成就数据", e);
+      toast.error(`重置成就失败：${e instanceof Error ? e.message : String(e)}`);
+      return;
     }
+    lastTickAt = 0;
+    lastPos = null;
+    lastTickSongId = "";
     set({ data: freshData(), lastUnlock: null, tick: get().tick + 1 });
   },
 
@@ -93,8 +111,15 @@ export const useAchievements = create<AchievementsState>((set, get) => ({
 // ---------------------------------------------------------------- 实时采集（外部入口）
 
 let lastTickAt = 0;
+let lastPos: number | null = null;
+let lastTickSongId = "";
 let saveTimer = 0;
 let uiTimer = 0;
+
+function logErr(msg: string, e: unknown) {
+  console.warn(msg, e);
+  void api.nativeLog(`${msg}: ${String((e as Error)?.message || e)}`).catch(() => {});
+}
 
 function getData(): AchievementData {
   return useAchievements.getState().data;
@@ -115,15 +140,24 @@ function scheduleSave(immediate = false) {
   }, 20_000);
 }
 
-function flush() {
+let flushChain: Promise<unknown> = Promise.resolve();
+
+function flush(): Promise<void> {
   try {
     // 🔴 没成功加载过就绝不写盘：空数据写回去会把历史成就覆盖掉
-    if (!useAchievements.getState().loaded) return;
-    void api
-      .achievementsSet(getData() as unknown as Record<string, unknown>)
-      .catch((e) => console.warn("[achievements] 保存失败", e));
+    if (!useAchievements.getState().loaded) return Promise.resolve();
+    // 传**深拷贝快照**并串成 Promise 链：避免并发两次写盘中旧快照后落盘覆盖新快照
+    const snap = JSON.parse(JSON.stringify(getData())) as Record<string, unknown>;
+    flushChain = flushChain
+      .catch(() => undefined)
+      .then(() => api.achievementsSet(snap))
+      .catch((e) => {
+        console.warn("[achievements] 保存失败", e);
+      });
+    return flushChain as Promise<void>;
   } catch (e) {
     console.warn("[achievements] 保存异常", e);
+    return Promise.resolve();
   }
 }
 
@@ -181,12 +215,25 @@ export function noteSongStart(songId: string) {
  * 引擎 tick：每 100ms 一次。只在真实播放时累计（A 方案）。
  * 注意：`playing` 由调用方传入（已考虑切歌/拖动屏蔽窗口）。
  */
-export function noteTick(playing: boolean, songId: string) {
+export function noteTick(playing: boolean, songId: string, positionMs?: number) {
   try {
     const now = performance.now();
-    const deltaMs = lastTickAt ? now - lastTickAt : 0;
+    const pos = typeof positionMs === "number" && Number.isFinite(positionMs) ? positionMs : null;
+    const rawDelta = lastTickAt ? now - lastTickAt : 0;
+    // 严格校验位置连续性：切歌/seek 跳变时不把跨度计入播放时长，只重锚采样基准
+    if (pos !== null && lastPos !== null && lastTickSongId === songId && lastTickSongId !== "") {
+      const adv = pos - lastPos;
+      if (adv < -500 || adv > Math.max(2000, rawDelta * 4)) {
+        lastTickAt = now;
+        lastPos = pos;
+        return;
+      }
+    }
     lastTickAt = now;
-    if (!playing || deltaMs <= 0) return;
+    lastPos = pos;
+    lastTickSongId = songId;
+    if (!playing || rawDelta <= 0) return;
+    const deltaMs = rawDelta;
 
     const st = useAchievements.getState();
     if (!st.loaded) return;
@@ -204,20 +251,22 @@ export function noteTick(playing: boolean, songId: string) {
       scheduleSave();
     }
   } catch (e) {
-    console.warn("[achievements] noteTick 异常", e);
+    logErr("[achievements] noteTick 异常", e);
   }
 }
 
 /** 切歌/暂停/停止时调用：重置采样时钟，避免把停顿间隔算成播放时长 */
 export function notePause() {
-  lastTickAt = performance.now();
+  lastTickAt = 0;
+  lastPos = null;
+  lastTickSongId = "";
 }
 
 /** 退出前尽力落盘（player.ts 的 exit flush 可调用；失败也只记日志） */
-export function flushAchievementsNow() {
+export function flushAchievementsNow(): Promise<void> {
   window.clearTimeout(saveTimer);
   saveTimer = 0;
-  flush();
+  return flush();
 }
 
 /** 面板读快照（供 UI 使用；返回浅拷贝，避免直接改到内部对象） */

@@ -30,7 +30,8 @@ export function Switch({
         "disabled:opacity-45 disabled:pointer-events-none",
         checked
           ? "bg-[linear-gradient(180deg,var(--accent),var(--accent-deep))]"
-          : "bg-[rgba(120,126,180,0.28)]"
+          : "bg-[rgba(120,126,180,0.28)]",
+        className
       )}
     >
       <motion.span

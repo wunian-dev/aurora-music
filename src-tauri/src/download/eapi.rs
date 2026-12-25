@@ -170,8 +170,7 @@ fn default_json(v: &serde_json::Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::String(s) => {
             // 复用 serde 的字符串转义（含 \u 转义、控制字符），再加引号
-            let escaped = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
-            escaped
+            serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
         }
         Value::Array(arr) => {
             let inner: Vec<String> = arr.iter().map(default_json).collect();

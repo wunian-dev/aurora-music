@@ -203,10 +203,6 @@ export function TrophyArt({
 }
 
 /** 段位稀有度 → 材质 */
-export function tierName(t: TrophyTier): string {
-  return t === "silver" ? "银奖杯" : t === "gold" ? "金奖杯" : "铂金奖杯";
-}
-
 const PAL_LIGHT: Record<TrophyTier, string> = {
   silver: "from-[#F4F7FB] to-[#C3CCDB]",
   gold: "from-[#FFF3C4] to-[#D9A321]",

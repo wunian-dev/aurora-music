@@ -14,7 +14,7 @@ import {
   Trash2,
   Type,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type { EnrichWant, HealthDimension, HealthDimKey, HealthIssue, HealthOverview, Song } from "@/lib/types";
 import { useApp } from "@/store/app";
@@ -63,14 +63,19 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
   const [renaming, setRenaming] = useState<string[] | null>(null);
   /** 「重下高音质」进行中（防止重复点击） */
   const [redownloading, setRedownloading] = useState(false);
+  const overviewSeq = useRef(0);
+  const detailSeq = useRef(0);
 
   const runOverview = useCallback(async () => {
+    const seq = ++overviewSeq.current;
+    const dSeq = ++detailSeq.current;
     setLoadingOverview(true);
     try {
       const res = await api.healthScan();
+      if (seq !== overviewSeq.current) return;
       setOverview(res);
       // 同步红点状态：问题数 > 已忽略数量才亮（体检里看到的与红点口径一致）
-      useApp.getState().syncHealthIssues(res.dims.reduce((n, d) => n + d.count, 0));
+      useApp.getState().syncHealthIssues(res.dims);
       // 默认打开第一个已有明细的维度（重复曲目后端会直接带回明细），
       // 否则打开第一个有问题的维度并现算
       const withItems = res.dims.find((d) => d.items.length > 0);
@@ -86,33 +91,36 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
           setLoadingDetail(true);
           void api
             .healthDetail(firstBad.key)
-            .then(setDetail)
-            .catch((e) => toast.error(`读取明细失败：${e}`))
-            .finally(() => setLoadingDetail(false));
+            .then((d) => { if (dSeq === detailSeq.current) setDetail(d); })
+            .catch((e) => { if (dSeq === detailSeq.current) toast.error(`读取明细失败：${e}`); })
+            .finally(() => { if (dSeq === detailSeq.current) setLoadingDetail(false); });
         } else {
           setActive(null);
           setDetail(null);
         }
       }
     } catch (e) {
-      toast.error(`体检失败：${e}`);
+      if (seq === overviewSeq.current) toast.error(`体检失败：${e}`);
     } finally {
-      setLoadingOverview(false);
+      if (seq === overviewSeq.current) setLoadingOverview(false);
     }
   }, []);
 
   const loadDetail = async (key: HealthDimKey) => {
+    const seq = ++detailSeq.current;
     setActive(key);
     setSelected(new Set());
     setLoadingDetail(true);
     try {
       const res = await api.healthDetail(key);
+      if (seq !== detailSeq.current) return;
       setDetail(res);
     } catch (e) {
+      if (seq !== detailSeq.current) return;
       toast.error(`读取明细失败：${e}`);
       setDetail(null);
     } finally {
-      setLoadingDetail(false);
+      if (seq === detailSeq.current) setLoadingDetail(false);
     }
   };
 
@@ -122,7 +130,7 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
     setActive(null);
     setDetail(null);
     setSelected(new Set());
-    setRenaming(ids => (ids === null ? null : null));
+    setRenaming(null);
     void runOverview();
   }, [open, runOverview]);
 
@@ -244,6 +252,7 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
       .filter((s): s is (typeof all)[number] => Boolean(s));
     let queued = 0;
     let failed = 0;
+    let firstErr = "";
     setRedownloading(true);
     try {
       for (const song of songs) {
@@ -270,13 +279,14 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
           queued += 1;
         } catch (e) {
           failed += 1;
-          console.warn(`[重下高音质] ${song.title} 失败`, e);
+          if (!firstErr) firstErr = `${song.title}：${String((e as Error)?.message || e).slice(0, 90)}`;
+          void api.nativeLog(`[重下高音质] ${song.title} 失败: ${String(e)}`).catch(() => {});
         }
       }
       if (queued > 0) {
         toast.success(`已加入下载队列 ${queued} 首（完成后自动替换旧低码率文件）`);
       }
-      if (failed > 0) toast.error(`${failed} 首没能加入队列（详见日志）`);
+      if (failed > 0) toast.error(`${failed} 首没能加入队列${firstErr ? `（${firstErr}）` : ""}`);
     } finally {
       setRedownloading(false);
     }

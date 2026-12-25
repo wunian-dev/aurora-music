@@ -1,8 +1,8 @@
 import { AlertTriangle, ArrowRight, Check, Loader2, RotateCcw, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { useApp } from "@/store/app";
-import type { RenameOutcome, RenamePlanItem, RenameTemplate } from "@/lib/types";
+import type { RenamePlanItem, RenameTemplate } from "@/lib/types";
 import { toast } from "@/store/toast";
 import { Button } from "./ui/Button";
 import { cn } from "@/lib/utils";
@@ -114,43 +114,62 @@ export function RenamePanel({
     if (!plan) return [];
     const seen = new Set<string>();
     return plan.map((p) => {
-      // 扩展名固定：永远取模板算出来的那个（与原名一致），用户改不到
-      const { ext } = splitExt(p.newName);
-      // 输入框里的值是**主名**，没手改过就用后端建议的主名
+      // 扩展名固定：永远取原文件名的扩展名（不受 suggested 模板影响）
+      const ext = splitExt(p.oldName).ext;
       const suggestedStem = splitExt(p.newName).stem;
       const stem = (edits[p.id] ?? suggestedStem).trim();
       const name = stem + ext;
+      // 必须同步重算 newPath：后端与前端都以 newPath 指向的目标为准
+      const newPath =
+        p.oldPath.slice(0, Math.max(0, p.oldPath.length - p.oldName.length)) + name;
       const edited = edits[p.id] !== undefined;
 
       // 源文件缺失的行保持原判据，不参与重算
       if (p.status === "missing") {
-        return { ...p, newName: p.newName, message: p.message };
+        return { ...p, newPath: p.oldPath, newName: p.oldName, message: p.message };
       }
       if (!stem) {
-        return { ...p, newName: name, status: "invalid" as const, message: "歌名不能为空" };
+        return { ...p, newName: name, newPath, status: "invalid" as const, message: "歌名不能为空" };
       }
-      if (/[\\/:*?"<>|]/.test(stem)) {
+      if (/[\\/:*?"<>|]/.test(stem) || stem.endsWith(".")) {
         return {
           ...p,
           newName: name,
+          newPath,
           status: "invalid" as const,
-          message: '不能包含 \\ / : * ? " < > |',
+          message: '不能包含 \\ / : * ? " < > | 或以点结尾',
         };
       }
-      if (name === p.oldName) {
-        return { ...p, newName: name, status: "unchanged" as const, message: "与原名相同，将跳过" };
+      const firstLabel = stem.split(".")[0].toUpperCase();
+      if (
+        ["CON", "PRN", "AUX", "NUL"].includes(firstLabel) ||
+        /^(COM|LPT)[1-9]$/.test(firstLabel)
+      ) {
+        return {
+          ...p,
+          newName: name,
+          newPath,
+          status: "invalid" as const,
+          message: "不能使用 Windows 保留名称（CON/NUL/COM1 等）",
+        };
       }
-      const key = name.toLowerCase();
-      if (seen.has(key)) {
-        return { ...p, newName: name, status: "conflict" as const, message: "与另一首的目标名相同" };
-      }
+      // 批内冲突按「完整目标路径」判：不同目录下的同名文件互不冲突。
+      // unchanged 也登记进 seen，避免手改行撞上与原名相同的未改行。
+      const key = newPath.toLowerCase();
+      const dup = seen.has(key);
       seen.add(key);
+      if (name === p.oldName) {
+        return { ...p, newName: name, newPath, status: "unchanged" as const, message: "与原名相同，将跳过" };
+      }
+      if (dup) {
+        return { ...p, newName: name, newPath, status: "conflict" as const, message: "与另一首的目标路径相同" };
+      }
 
       // 后端已判磁盘冲突、且用户没动过 → 保留结论
       if (p.status === "conflict" && !edited) {
-        return { ...p, newName: name };
+        return { ...p, newName: name, newPath };
       }
-      return { ...p, newName: name, status: "ok" as const, message: "" };
+      return { ...p, newName: name, newPath, status: "ok" as const, message: "" };
     });
   }, [plan, edits]);
 

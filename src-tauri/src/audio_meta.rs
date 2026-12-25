@@ -331,7 +331,7 @@ fn mp4_find_box(f: &mut File, start: u64, end: u64, wanted: &[&[u8; 4]]) -> Opti
                 return Some(found);
             }
         }
-        pos = pos + size;
+        pos += size;
     }
     None
 }
@@ -437,15 +437,6 @@ pub fn is_locked_audio(path: &str) -> bool {
     )
 }
 
-pub fn is_lyric_file(path: &str) -> bool {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    ext == "lrc" || ext == "srt"
-}
-
 /// 读取时长；解析失败返回 0
 pub fn read_duration_ms(path: &str) -> u64 {
     let p = Path::new(path);
@@ -457,10 +448,7 @@ pub fn read_duration_ms(path: &str) -> u64 {
         Err(_) => return 0,
     };
     let mut head = [0u8; 16];
-    let n = match File::open(p).and_then(|mut f| f.read(&mut head)) {
-        Ok(n) => n,
-        Err(_) => 0,
-    };
+    let n = File::open(p).and_then(|mut f| f.read(&mut head)).unwrap_or_default();
     if n < 4 {
         return 0;
     }
@@ -528,7 +516,7 @@ pub fn split_artist_title_with(stem: &str, aliases: &[String]) -> (String, Strin
         if let Some(prefix) = text.strip_suffix(alias) {
             // 去掉署名和紧挨着的分隔符
             let title = prefix
-                .trim_end_matches(|c: char| matches!(c, '-' | '–' | '—' | '_' | '·' | ' '))
+                .trim_end_matches(['-', '–', '—', '_', '·', ' '])
                 .trim();
             if !title.is_empty() && title != alias {
                 return (alias.to_string(), title.to_string());
@@ -585,6 +573,81 @@ pub fn split_artist_title_with(stem: &str, aliases: &[String]) -> (String, Strin
     (String::new(), text.to_string())
 }
 
+fn norm_side(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(['.', '·', ' '])
+        .to_lowercase()
+}
+
+/// 按「内嵌标签优先，没有标签项再按文件名解析兜底」合并出 `(artist, title)`。
+///
+/// 规则（2026-12-25 用户拍板）：
+/// - `tag_title` / `tag_artist` 非空时优先用对应标签值；
+/// - 标签缺一项时，若 `A - B` 分隔符两侧中的某一侧能与标签已给的 title 或 artist 对上，
+///   先用这个已知项定方向（`A - 已知歌手` → 歌名取 A，`已知歌名 - B` → 歌手取 B），
+///   对不上或没有分隔符再退回 `split_artist_title` 的通用解析。
+pub fn resolve_names_with_tags(
+    stem: &str,
+    tag_title: Option<&str>,
+    tag_artist: Option<&str>,
+) -> (String, String) {
+    let tag_t = tag_title.map(str::trim).filter(|s| !s.is_empty());
+    let tag_a = tag_artist.map(str::trim).filter(|s| !s.is_empty());
+    let (fallback_artist, fallback_title) = split_artist_title(stem);
+
+    let pair = [" - ", " – ", " — "]
+        .iter()
+        .find_map(|sep| stem.split_once(sep))
+        .map(|(a, b)| (a.trim(), b.trim()))
+        .filter(|(l, r)| !l.is_empty() && !r.is_empty());
+
+    let title = if let Some(t) = tag_t {
+        t.to_string()
+    } else if let Some((l, r)) = pair {
+        if let Some(ta) = tag_a {
+            let nta = norm_side(ta);
+            if norm_side(r) == nta {
+                l.to_string()
+            } else if norm_side(l) == nta {
+                r.to_string()
+            } else if fallback_title.trim().is_empty() {
+                stem.trim().to_string()
+            } else {
+                fallback_title
+            }
+        } else if fallback_title.trim().is_empty() {
+            stem.trim().to_string()
+        } else {
+            fallback_title
+        }
+    } else if fallback_title.trim().is_empty() {
+        stem.trim().to_string()
+    } else {
+        fallback_title
+    };
+
+    let artist = if let Some(a) = tag_a {
+        a.to_string()
+    } else if let Some((l, r)) = pair {
+        if let Some(tt) = tag_t {
+            let ntt = norm_side(tt);
+            if norm_side(l) == ntt {
+                r.to_string()
+            } else if norm_side(r) == ntt {
+                l.to_string()
+            } else {
+                fallback_artist
+            }
+        } else {
+            fallback_artist
+        }
+    } else {
+        fallback_artist
+    };
+
+    (artist, title)
+}
+
 /// 与音频同名/同目录的歌词文件
 pub fn find_matching_lrc(audio_path: &str) -> Option<String> {
     let p = Path::new(audio_path);
@@ -597,6 +660,16 @@ pub fn find_matching_lrc(audio_path: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+pub fn is_lyric_file(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    ext == "lrc" || ext == "srt"
 }
 
 #[cfg(test)]
@@ -652,6 +725,56 @@ mod tests {
         assert_eq!(
             split_artist_title("被遗忘的时光 - 蔡琴"),
             ("蔡琴".to_string(), "被遗忘的时光".to_string())
+        );
+    }
+
+    #[test]
+    fn tags_first_then_filename_fallback_per_field() {
+        // 1) 标签齐全 → 标签赢（即使用户文件名是 `歌名 - 歌手` 且长度启发式会判反）
+        assert_eq!(
+            resolve_names_with_tags("七剑战歌 - 川井憲次", Some("七剑战歌"), Some("川井憲次")),
+            ("川井憲次".to_string(), "七剑战歌".to_string())
+        );
+        assert_eq!(
+            resolve_names_with_tags("Last Reunion - Peter Roe", Some("Last Reunion"), Some("Peter Roe")),
+            ("Peter Roe".to_string(), "Last Reunion".to_string())
+        );
+        // 2) 标签与文件名歌名不同 → 用户拍板「标签优先」，标签赢
+        assert_eq!(
+            resolve_names_with_tags("云上孤吟-五年", Some("弦上征途"), Some("五年")),
+            ("五年".to_string(), "弦上征途".to_string())
+        );
+        // 3) 标签缺 artist（含空白字符串）→ 歌名取标签、歌手按文件名解析兜底
+        assert_eq!(
+            resolve_names_with_tags("借漫天的雪 - 瓦特", Some("借漫天的雪(翻唱)"), Some("   ")),
+            ("瓦特".to_string(), "借漫天的雪(翻唱)".to_string())
+        );
+        assert_eq!(
+            resolve_names_with_tags("Last Reunion - Peter Roe", None, Some("Peter Roe")),
+            ("Peter Roe".to_string(), "Last Reunion".to_string())
+        );
+        // 反向：标签只有歌名时，按「已知歌名 - 另一側」定歌手，不被长度规则误导
+        assert_eq!(
+            resolve_names_with_tags("七剑战歌 - 川井憲次", Some("七剑战歌"), None),
+            ("川井憲次".to_string(), "七剑战歌".to_string())
+        );
+        assert_eq!(
+            resolve_names_with_tags("Children of the Dark - Mono Inc", None, Some("Mono Inc.")),
+            ("Mono Inc.".to_string(), "Children of the Dark".to_string())
+        );
+        // 4) 标签全空/读取失败 → 完整退回文件名解析
+        assert_eq!(
+            resolve_names_with_tags("Moon River - Frank Sinatra", None, None),
+            split_artist_title("Moon River - Frank Sinatra")
+        );
+        // 5) 哈希文件名无分隔符：有标签用标签；无标签歌名兜底为 stem 且歌手为空
+        assert_eq!(
+            resolve_names_with_tags("90dc1c64001", Some("海屿你"), Some("林希泽")),
+            ("林希泽".to_string(), "海屿你".to_string())
+        );
+        assert_eq!(
+            resolve_names_with_tags("90dc1c64001", None, None),
+            (String::new(), "90dc1c64001".to_string())
         );
     }
 

@@ -212,6 +212,8 @@ pub struct AppState {
     pub dir: PathBuf,
     library: Mutex<LibraryData>,
     settings: Mutex<Map<String, Value>>,
+    /// 串行化「读-改-写 settings」全流程，防止并发 set_setting 用旧快照覆盖新值
+    settings_io: Mutex<()>,
     /// 下载队列（独立模块，不碰音频管线）
     pub downloads: std::sync::Arc<crate::download::DownloadManager>,
     /// 音源账号凭据（系统凭据管理器 + 内存缓存）
@@ -253,13 +255,16 @@ impl AppState {
         let _ = fs::create_dir_all(&dir);
 
         let lib_path = dir.join("library.json");
-        let mut data = match read_json(&lib_path) {
-            Some(v) => serde_json::from_value::<LibraryData>(v).unwrap_or_default(),
-            None => LibraryData::default(),
-        };
+        let lib_existed = lib_path.exists();
+        let (lib_opt, lib_corrupt_unrecovered) =
+            read_with_backup::<LibraryData>(&lib_path, |v| {
+                serde_json::from_value::<LibraryData>(v.clone()).ok()
+            });
+        let mut data = lib_opt.unwrap_or_default();
 
-        // 首次启动：尝试接管旧版数据
-        if data.songs.is_empty() && data.playlists.is_empty() && !lib_path.exists() {
+        // 首次启动：尝试接管旧版数据（主文件损坏且未恢复时绝不把迁移/空库盖回去）
+        if data.songs.is_empty() && data.playlists.is_empty() && !lib_existed && !lib_corrupt_unrecovered
+        {
             if let Some(migrated) = migrate_legacy(&dir) {
                 data = migrated;
             }
@@ -274,10 +279,10 @@ impl AppState {
             data.current_id = LIBRARY_ID.to_string();
         }
 
-        let mut settings = match read_json(&dir.join("settings.json")) {
-            Some(Value::Object(m)) => m,
-            _ => Map::new(),
-        };
+        let settings_path = dir.join("settings.json");
+        let (settings_opt, settings_corrupt_unrecovered) =
+            read_with_backup::<Map<String, Value>>(&settings_path, |v| v.as_object().cloned());
+        let mut settings = settings_opt.unwrap_or_default();
         if !settings.contains_key("volume") {
             settings.insert("volume".into(), Value::from(72));
         }
@@ -336,11 +341,21 @@ impl AppState {
             dir,
             library: Mutex::new(data),
             settings: Mutex::new(settings),
+            settings_io: Mutex::new(()),
             downloads,
             credentials,
         };
-        state.save_library();
-        state.save_settings();
+        // 🔴 主文件损坏且 .bak 也救不回来时，绝不在启动时把「默认空库/默认设置」写回去。
+        if !lib_corrupt_unrecovered {
+            state.save_library();
+        } else {
+            crate::logger::log("[持久化] library.json 与 .bak 均损坏，已保留原文件且跳过启动覆盖");
+        }
+        if !settings_corrupt_unrecovered {
+            state.save_settings();
+        } else {
+            crate::logger::log("[持久化] settings.json 与 .bak 均损坏，已保留原文件且跳过启动覆盖");
+        }
         state
     }
 
@@ -383,20 +398,31 @@ impl AppState {
         let path = self.library_path();
         save_queue().push(move || {
             if let Ok(text) = serde_json::to_string_pretty(&data) {
-                write_atomic(&path, text.as_bytes());
+                if let Err(e) = write_json_with_backup(&path, text.as_bytes()) {
+                    crate::logger::log(&format!("[save] library.json 写盘失败: {e}"));
+                }
             }
         });
     }
 
-    /// 同步落盘：退出前必须用它，否则后台队列可能还没写完就进程结束了。
+    /// 同步落盘：交给同一个写盘队列执行并等它完成，
+    /// 避免与后台 worker 并发写同一目标文件造成版本回退。
     pub fn save_library_blocking(&self) {
         let data = {
             let guard = self.library.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
         };
-        if let Ok(text) = serde_json::to_string_pretty(&data) {
-            write_atomic(&self.library_path(), text.as_bytes());
-        }
+        let path = self.library_path();
+        save_queue().run_and_wait(
+            move || {
+                if let Ok(text) = serde_json::to_string_pretty(&data) {
+                    if let Err(e) = write_json_with_backup(&path, text.as_bytes()) {
+                        crate::logger::log(&format!("[save] 同步写 library.json 失败: {e}"));
+                    }
+                }
+            },
+            std::time::Duration::from_secs(15),
+        );
     }
     /// 等后台写盘队列排空（退出时调用）
     pub fn flush_saves() {
@@ -437,19 +463,57 @@ impl AppState {
     }
 
     pub fn set_setting(&self, key: &str, value: Value) {
-        {
-            let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(key.to_string(), value);
+        if let Err(e) = self.set_setting_checked(key, value) {
+            crate::logger::log(&format!("[save] set_setting({key}) 失败: {e}"));
         }
-        self.save_settings();
+    }
+
+    pub fn set_setting_checked(&self, key: &str, value: Value) -> Result<(), String> {
+        let _io_guard = self.settings_io.lock().unwrap_or_else(|e| e.into_inner());
+        let text = {
+            let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.get(key) == Some(&value) {
+                // 同值不写盘（省去主线程/后台无意义的 fsync）
+                return Ok(());
+            }
+            guard.insert(key.to_string(), value);
+            serde_json::to_string_pretty(&Value::Object(guard.clone()))
+                .map_err(|e| format!("序列化失败: {e}"))?
+        };
+        write_json_with_backup(&self.dir.join("settings.json"), text.as_bytes())
+            .map_err(|e| format!("写入 settings.json 失败: {e}"))
+    }
+
+    /// 批量删除已废弃的设置键（一次性落盘，用于旧缓存键迁移后的清理）。
+    pub fn remove_settings(&self, keys: &[&str]) {
+        let _io_guard = self.settings_io.lock().unwrap_or_else(|e| e.into_inner());
+        let text = {
+            let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut removed = false;
+            for k in keys {
+                if guard.remove(*k).is_some() {
+                    removed = true;
+                }
+            }
+            if !removed {
+                return;
+            }
+            serde_json::to_string_pretty(&Value::Object(guard.clone())).unwrap_or_default()
+        };
+        if let Err(e) = write_json_with_backup(&self.dir.join("settings.json"), text.as_bytes()) {
+            crate::logger::log(&format!("[save] 清理废弃设置键失败: {e}"));
+        }
     }
 
     pub fn save_settings(&self) {
+        let _io_guard = self.settings_io.lock().unwrap_or_else(|e| e.into_inner());
         let text = {
             let guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
             serde_json::to_string_pretty(&Value::Object(guard.clone())).unwrap_or_default()
         };
-        write_atomic(&self.dir.join("settings.json"), text.as_bytes());
+        if let Err(e) = write_json_with_backup(&self.dir.join("settings.json"), text.as_bytes()) {
+            crate::logger::log(&format!("[save] settings.json 写盘失败: {e}"));
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -481,7 +545,7 @@ static QUEUE_PENDING: AtomicU64 = AtomicU64::new(0);
 
 struct SaveQueue {
     tx: Sender<Box<dyn FnOnce() + Send>>,
-    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    _handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SaveQueue {
@@ -492,36 +556,62 @@ impl SaveQueue {
             .spawn(move || {
                 for job in rx {
                     job();
-                    // 由 SaveQueue 静态实例递减；这里先用全局计数
-                    QUEUE_PENDING.fetch_sub(1, Ordering::Relaxed);
+                    // 在 job() **执行完之后**递减：QUEUE_PENDING > 0 即代表还有未完成的写盘
+                    QUEUE_PENDING.fetch_sub(1, Ordering::SeqCst);
                 }
             })
             .ok();
         Self {
             tx,
-            handle: Mutex::new(handle),
+            _handle: handle,
         }
     }
     fn push(&self, job: impl FnOnce() + Send + 'static) {
-        QUEUE_PENDING.fetch_add(1, Ordering::Relaxed);
-        // 发送失败只可能是线程挂了；退化成同步写，不能丢数据
-        if self.tx.send(Box::new(job)).is_err() {
-            QUEUE_PENDING.fetch_sub(1, Ordering::Relaxed);
-            crate::logger::log("[save] 后台写盘线程不可用，本次放弃异步");
+        QUEUE_PENDING.fetch_add(1, Ordering::SeqCst);
+        if let Err(mpsc::SendError(b)) = self.tx.send(Box::new(job)) {
+            // 兑现「退化成同步写」的承诺：绝不把任务直接丢掉
+            crate::logger::log("[save] 后台写盘线程不可用，退化为同步写");
+            b();
+            QUEUE_PENDING.fetch_sub(1, Ordering::SeqCst);
         }
     }
-    /// 等队列排空。**有上限**：退出看门狗只给 1.5 秒，
-    /// 这里最多等到 1.2 秒，超时就放弃（避免被强杀时连日志都没写）。
-    /// 可重复调用：排空后再调会立刻返回。
-    fn flush(&self) {
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_millis(1200) {
-            if QUEUE_PENDING.load(Ordering::Relaxed) == 0 {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+
+    /// 把任务排到队列尾部并等它真正执行完（FIFO 屏障）。
+    fn run_and_wait(&self, job: impl FnOnce() + Send + 'static, timeout: std::time::Duration) {
+        let (tx_done, rx_done) = mpsc::channel();
+        QUEUE_PENDING.fetch_add(1, Ordering::SeqCst);
+        let wrapped: Box<dyn FnOnce() + Send> = Box::new(move || {
+            job();
+            let _ = tx_done.send(());
+        });
+        if let Err(mpsc::SendError(b)) = self.tx.send(wrapped) {
+            crate::logger::log("[save] 队列不可用，run_and_wait 退化为同步执行");
+            b();
+            QUEUE_PENDING.fetch_sub(1, Ordering::SeqCst);
+            return;
         }
-        crate::logger::log("[save] 退出时仍有未写完的任务，已放弃等待");
+        if rx_done.recv_timeout(timeout).is_err() {
+            crate::logger::log("[save] 等待写盘完成超时");
+        }
+    }
+
+    /// 屏障等待：排在所有已入队写盘任务之后执行，收到应答即代表此前任务全部落盘。
+    fn flush(&self) {
+        let (tx_done, rx_done) = mpsc::channel();
+        let barrier: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = tx_done.send(());
+        });
+        if let Err(mpsc::SendError(b)) = self.tx.send(barrier) {
+            crate::logger::log("[save] 退出 flush 时队列不可用，同步排空剩余写盘");
+            b();
+            return;
+        }
+        if rx_done
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .is_err()
+        {
+            crate::logger::log("[save] 退出等待写盘队列超时（20s）");
+        }
     }
 }
 
@@ -530,22 +620,128 @@ fn save_queue() -> &'static SaveQueue {
     Q.get_or_init(SaveQueue::new)
 }
 
-pub fn write_atomic(path: &Path, bytes: &[u8]) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+/// 当前是否还有已入队但尚未执行完的写盘任务（退出强杀看门狗据此避让写盘窗口）。
+pub fn save_queue_busy() -> bool {
+    QUEUE_PENDING.load(Ordering::SeqCst) > 0
+}
+
+/// 写前 `.bak`：只有旧主文件存在且**是合法 JSON** 时才更新 `.bak`，
+/// 绝不用损坏文件覆盖最后一份好备份。
+pub fn write_json_with_backup(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let old_bytes = fs::read(path).ok().filter(|b| {
+        serde_json::from_slice::<Value>(b).is_ok()
+    });
+    if let Some(ob) = old_bytes {
+        if let Err(e) = write_atomic(&bak_path(path), &ob) {
+            crate::logger::log(&format!(
+                "[save] 更新备份 {} 失败（继续写主文件）: {e}",
+                bak_path(path).display()
+            ));
+        }
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let write_ok = (|| {
-        let mut f = fs::File::create(&tmp)?;
+    write_atomic(path, bytes)
+}
+
+fn bak_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "data".into());
+    path.with_file_name(format!("{name}.bak"))
+}
+
+fn preserve_corrupt_file(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "data".into());
+    let dest = path.with_file_name(format!("{name}.corrupt-{}", now_ts()));
+    match fs::copy(path, &dest) {
+        Ok(_) => crate::logger::log(&format!(
+            "[持久化] 已把损坏原文件另存为 {}（未删除）",
+            dest.display()
+        )),
+        Err(e) => crate::logger::log(&format!("[持久化] 另存损坏文件失败 {}: {e}", path.display())),
+    }
+}
+
+/// 读 JSON：主文件损坏/结构不符 → 尝试 `.bak`；两者都不行 → 保留损坏副本并标记未恢复。
+pub(crate) fn read_with_backup<T>(
+    path: &Path,
+    parse: impl Fn(&Value) -> Option<T>,
+) -> (Option<T>, bool) {
+    if let Some(v) = read_json(path).and_then(|v| parse(&v)) {
+        return (Some(v), false);
+    }
+    if !path.exists() {
+        return (None, false);
+    }
+    crate::logger::log(&format!("[持久化] 主文件损坏: {}", path.display()));
+    let bak = bak_path(path);
+    if let Some(bv) = read_json(&bak).and_then(|v| parse(&v)) {
+        crate::logger::log(&format!(
+            "[持久化] 已从备份 {} 恢复 {}",
+            bak.display(),
+            path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+        ));
+        preserve_corrupt_file(path);
+        return (Some(bv), false);
+    }
+    preserve_corrupt_file(path);
+    (None, true)
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 原子写：写独立命名的 `.tmp`（同目录）→ fsync → rename 覆盖。
+///
+/// - 返回 `Result`：create/write/sync/rename 任一步失败都如实返回 Err，
+///   绝不吞掉 rename 失败报假成功；
+/// - tmp 名带进程内自增序号：多线程并发写同一路径不会互相截断同一 tmp。
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "data".into());
+    let tmp = dir.join(format!(
+        ".{fname}.{}.{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()
-    })()
-    .is_ok();
-    if write_ok {
-        let _ = fs::rename(&tmp, path);
-    } else {
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
+
+    // Windows 上杀毒/索引器短暂占用目标文件会导致 rename 暂时失败：做有界重试
+    let mut last_err = None;
+    for attempt in 0..6u64 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 /// 旧版 PySide6 数据迁移（%APPDATA%/PersonalMusicPlayer/music_data.json）
@@ -644,9 +840,9 @@ mod tests {    use super::*;
         let dir = std::env::temp_dir().join(format!("aurora_atomic_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("x.json");
-        write_atomic(&path, b"first");
+        write_atomic(&path, b"first").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
-        write_atomic(&path, b"second-longer-content");
+        write_atomic(&path, b"second-longer-content").unwrap();
         let got = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, "second-longer-content");
@@ -714,5 +910,98 @@ mod tests {    use super::*;
         assert_eq!(d.songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["a1", "b1", "o1"]);
         // 重复 id 原位映射到保留 id，且去重
         assert_eq!(d.playlists[0].song_ids, vec!["a1", "b1"]);
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_never_corrupt_or_leave_tmp() {
+        let dir = std::env::temp_dir().join(format!("aurora_conc_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.json");
+        std::thread::scope(|s| {
+            for i in 0..8u32 {
+                let p = path.clone();
+                s.spawn(move || {
+                    for j in 0..10u32 {
+                        let payload = format!("{{\"w\":{i},\"n\":{j}}}");
+                        write_atomic(&p, payload.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(serde_json::from_str::<Value>(&final_text).is_ok());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留 tmp 文件: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_library_without_bak_is_never_overwritten_on_startup() {
+        let dir = std::env::temp_dir().join(format!("aurora_corrupt_nobak_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("library.json"), b"{broken-json").unwrap();
+        std::fs::write(dir.join("settings.json"), b"{also-broken").unwrap();
+
+        let st = AppState::load(dir.clone());
+        assert_eq!(st.read(|d| d.songs.len()), 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("library.json")).unwrap(),
+            "{broken-json",
+            "主文件损坏且无备份时，启动不得用默认空库覆盖原文件"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json")).unwrap(),
+            "{also-broken"
+        );
+        // 另存的损坏副本应存在，便于人工恢复
+        let has_corrupt_copy = std::fs::read_dir(&dir).unwrap().any(|e| {
+            e.ok().map(|e| e.file_name().to_string_lossy().contains(".corrupt-")).unwrap_or(false)
+        });
+        assert!(has_corrupt_copy, "应另存 .corrupt-<时间戳> 副本");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_library_recovers_from_valid_bak() {
+        let dir = std::env::temp_dir().join(format!("aurora_corrupt_bak_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = AppState::load(dir.clone());
+        // 第一次写入 1 首歌，再写第 2 次触发 .bak 更新
+        st.save_library_blocking();
+        st.write(|d| {
+            d.songs.push(Song {
+                id: "keep1".into(),
+                filepath: "C:/music/keep.mp3".into(),
+                title: "Keep".into(),
+                ..Default::default()
+            });
+        });
+        st.save_library_blocking();
+        st.write(|d| {
+            d.songs.push(Song {
+                id: "newer".into(),
+                filepath: "C:/music/newer.mp3".into(),
+                title: "Newer".into(),
+                ..Default::default()
+            });
+        });
+        st.save_library_blocking();
+        assert_eq!(std::fs::read_to_string(dir.join("library.json.bak")).unwrap().matches("keep1").count(), 1);
+
+        // 手动写坏主文件 → 重新 load 应从 .bak 恢复到 1 首（keep1）并修复主文件
+        std::fs::write(dir.join("library.json"), b"TRUNCATED").unwrap();
+        let st2 = AppState::load(dir.clone());
+        assert_eq!(st2.read(|d| d.songs.len()), 1);
+        st2.save_library_blocking();
+        let restored_on_disk = std::fs::read_to_string(dir.join("library.json")).unwrap();
+        assert!(restored_on_disk.contains("keep1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

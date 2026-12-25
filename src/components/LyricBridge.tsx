@@ -16,7 +16,17 @@ export function LyricBridge() {
   const lyrics = usePlayer((s) => s.lyrics);
   const song = usePlayer((s) => s.current());
   const songId = song?.id ?? "";
-  const coverCache = useRef<{ id: string; url: string }>({ id: "", url: "" });
+  const coverCache = useRef<Map<string, string>>(new Map());
+  const miniVisibleRef = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    const sync = () => {
+      void api.miniWindowVisible().then((v) => { if (alive) miniVisibleRef.current = v; }).catch(() => {});
+    };
+    sync();
+    const t = window.setInterval(sync, 1500);
+    return () => { alive = false; window.clearInterval(t); };
+  }, []);
 
   const pushAll = () => {
     const p = usePlayer.getState();
@@ -40,10 +50,8 @@ export function LyricBridge() {
     const p = usePlayer.getState();
     const cur = p.current();
     const id = cur?.id ?? "";
-    let coverDataUrl = "";
-    if (coverCache.current.id === id) {
-      coverDataUrl = coverCache.current.url;
-    } else if (cur?.filepath) {
+    let coverDataUrl = id ? (coverCache.current.get(id) ?? "") : "";
+    if (!coverDataUrl && cur?.filepath) {
       try {
         const art = await api.trackCover(cur.filepath);
         if (art?.dataBase64) {
@@ -52,9 +60,16 @@ export function LyricBridge() {
       } catch {
         // 封面读取失败不阻塞歌词显示
       }
-      coverCache.current = { id, url: coverDataUrl };
-    } else {
-      coverCache.current = { id, url: "" };
+      // 只有读到非空封面才缓存（负缓存会永久挡住后来补全的封面）
+      if (coverDataUrl) {
+        if (coverCache.current.size > 120) {
+          const oldest = coverCache.current.keys().next().value;
+          if (oldest !== undefined) coverCache.current.delete(oldest);
+        }
+        coverCache.current.set(id, coverDataUrl);
+      }
+      // await 期间已切歌：不能把旧封面和当前歌混着推给迷你条
+      if ((usePlayer.getState().current()?.id ?? "") !== id) return;
     }
     void emitTo("mini", "mini-lines", {
       lines: p.lyrics,
@@ -95,7 +110,7 @@ export function LyricBridge() {
       const p = usePlayer.getState();
       const action = e.payload?.action;
       // 迷你条上一首始终直接跳歌，不受主界面「>3s 先重播」阈值影响
-      if (action === "prev") p.prev(true);
+      if (action === "prev") p.prev();
       else if (action === "toggle") p.toggle();
       else if (action === "next") p.next();
     }).then(keep);
@@ -130,10 +145,12 @@ export function LyricBridge() {
       // 暂停 / 刚切歌时 lyricIndex 可能是 -1，直接带当前行文本；
       // 迷你条不依赖 index 自己取行，也避免 mini-lines 漏发时空白
       const idx = p.lyricIndex >= 0 ? p.lyricIndex : 0;
-      void emitTo("mini", "mini-tick", {
-        ...payload,
-        line: p.lyrics[idx]?.text ?? "",
-      }).catch(() => {});
+      if (miniVisibleRef.current) {
+        void emitTo("mini", "mini-tick", {
+          ...payload,
+          line: p.lyrics[idx]?.text,
+        }).catch(() => {});
+      }
     }, 80);
     return () => window.clearInterval(timer);
   }, []);

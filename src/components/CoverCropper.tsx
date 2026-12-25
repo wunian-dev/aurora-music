@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "./ui/Button";
-import { cn } from "@/lib/utils";
 
 /**
  * 封面裁切器 —— 用户选了本地图片后，在这块画布上拖动/缩放裁切框，
@@ -190,23 +189,22 @@ export function CoverCropper({ src, onConfirm, onCancel }: Props) {
             : d.corner === "tr"
               ? Math.max(dx, -dy)
               : Math.max(-dx, dy);
-      const side = Math.max(20, Math.min(d.ow + grow, disp.w, disp.h));
-      // 固定对角点：br 固定左上 (ox,oy)；tl 固定右下；tr 固定左下；bl 固定右上
-      let nx = d.ox;
-      let ny = d.oy;
+      // 固定对角锚点 (ax, ay)，按锚点到画布边界的最大可容纳边长夹 side：
+      // 不先 clamp x/y 再夹回坐标（那会让对角锚点漂移）
+      let ax = d.ox, ay = d.oy, maxSide = Math.min(disp.w - ax, disp.h - ay);
       if (d.corner === "tl") {
-        nx = d.ox + d.ow - side;
-        ny = d.oy + d.oh - side;
+        ax = d.ox + d.ow; ay = d.oy + d.oh;
+        maxSide = Math.min(ax, ay);
       } else if (d.corner === "tr") {
-        nx = d.ox;
-        ny = d.oy + d.oh - side;
+        ax = d.ox; ay = d.oy + d.oh;
+        maxSide = Math.min(disp.w - ax, ay);
       } else if (d.corner === "bl") {
-        nx = d.ox + d.ow - side;
-        ny = d.oy;
+        ax = d.ox + d.ow; ay = d.oy;
+        maxSide = Math.min(ax, disp.h - ay);
       }
-      // 夹回画布内
-      nx = clamp(nx, 0, disp.w - side);
-      ny = clamp(ny, 0, disp.h - side);
+      const side = Math.max(20, Math.min(d.ow + grow, maxSide));
+      const nx = d.corner === "tl" || d.corner === "bl" ? ax - side : ax;
+      const ny = d.corner === "tl" || d.corner === "tr" ? ay - side : ay;
       setCrop({ x: nx, y: ny, w: side, h: side });
     }
   };

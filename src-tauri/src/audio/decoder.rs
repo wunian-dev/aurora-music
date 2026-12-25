@@ -1,3 +1,4 @@
+#![allow(clippy::type_complexity)] // 跨线程原子/回调类型签名
 //! 解码线程：把文件解成 f32，过 EQ/音量，喂给环形缓冲。
 //!
 //! 这一层负责所有「慢」的事：打开文件、探测格式、重采样、DSP、FFT。
@@ -39,20 +40,26 @@ pub const RING_FRAMES: usize = 48_000;
 pub const RING_CAPACITY: usize = RING_FRAMES * 8;
 
 /// 解码线程的输入命令
+#[allow(clippy::large_enum_variant)] // 命令枚举低频构造，无需为 SwapProducer 额外 Box
 pub enum DecoderCommand {
     /// 装载并立即播放。
     /// 分成 Load + Resume 两个命令会有竞态：中间态 playing 可能还是 false，
     /// 解码循环空转一轮就错过第一批数据。
     LoadAndPlay(PathBuf),
     Load(PathBuf),
+    /// 装载但保持暂停（用于异率重建期间用户点了暂停：曲目照常装好，不自动出声）。
+    LoadPaused(PathBuf),
     Pause,
     Resume,
     Seek(u64),
-    SetVolume(f32),
     /// 换输出线程时把新 ring 的 producer 交给**现有**解码线程。
-    /// 切独占只换输出端，解码线程 / 曲目 / 位置 / EQ 状态全部保留，
-    /// 不再走「销毁重建 + restore 旧位置 + seek」那条会连跳的路。
-    SwapProducer(Producer<f32>),
+    /// 必须同时带上新流**实际**采样率与声道数（可能与请求值不同），
+    /// 解码端据此更新 `out_rate` / `out_channels`、重建重采样器并重锚位置时钟。
+    SwapProducer {
+        producer: Producer<f32>,
+        out_rate: u32,
+        out_channels: usize,
+    },
     Shutdown,
 }
 
@@ -147,22 +154,11 @@ impl DecodeState {
 pub struct DecoderHandle {
     pub cmd_tx: mpsc::Sender<DecoderCommand>,
     pub state: Arc<DecodeState>,
-    /// 是否已播到自然结尾（EOF + ring 播空）
-    pub ended: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     ack: mpsc::Receiver<()>,
 }
 
 impl DecoderHandle {
-    pub fn ended(&self) -> bool {
-        self.ended.load(Ordering::Acquire)
-    }
-
-    /// 读一次就清（供前端"播完"事件消费）
-    pub fn take_ended(&self) -> bool {
-        self.ended.swap(false, Ordering::AcqRel)
-    }
-
     pub fn stop(&mut self) {
         let _ = self.cmd_tx.send(DecoderCommand::Shutdown);
         let _ = self.ack.recv_timeout(std::time::Duration::from_secs(2));
@@ -176,11 +172,6 @@ impl Drop for DecoderHandle {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-pub struct DecoderSpawn {
-    pub producer: Producer<f32>,
-    pub state: Arc<DecodeState>,
 }
 
 /// 🔴 供 UI 高频轮询用的**无锁状态快照**。
@@ -212,7 +203,7 @@ pub fn set_global_volume(v: f32) {
     let c = v.clamp(0.0, 1.0);
     GLOBAL_VOLUME.store((c * 10_000.0).round() as u32, Ordering::Relaxed);
 }
-/// "已播完"标志的无锁快照（消费式 AtomicBool swap，与 DecoderHandle.ended 同一份）。
+/// "已播完"标志的无锁快照（消费式 AtomicBool swap，与全局消费式快照同一份）。
 static LIVE_ENDED: std::sync::OnceLock<std::sync::RwLock<Option<Arc<AtomicBool>>>> =
     std::sync::OnceLock::new();
 
@@ -259,6 +250,7 @@ pub fn clear_live_state() {
 }
 
 /// 起一个解码线程，返回解码侧的生产者
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // 解码线程启动参数与回调，集中构造一次
 pub fn spawn_decoder(
     producer: Producer<f32>,
     out_rate: u32,
@@ -331,7 +323,6 @@ pub fn spawn_decoder(
     DecoderHandle {
         cmd_tx,
         state,
-        ended,
         join: Some(join),
         ack,
     }
@@ -352,6 +343,7 @@ pub fn spawn_decoder(
 /// ```
 /// 16bit 音频理论 SNR 96dB，线性插值在 4.8kHz 以上只剩 29dB，
 /// 等于把音质从 CD 级降到电话级 —— 听感就是「吐词不清」。
+#[allow(clippy::large_enum_variant)] // Passthrough 与 FFT 缓冲变体尺寸差异，按实例构造频次低
 enum Resampler {
     /// 采样率一致：零拷贝直通（比特完美路径走这里）
     Passthrough,
@@ -612,65 +604,23 @@ impl DecodeLoop {
                         self.state.playing.store(true, Ordering::Release);
                     }
                     DecoderCommand::Load(p) => self.load(&p),
+                    DecoderCommand::LoadPaused(p) => self.load_paused(&p),
                     DecoderCommand::Pause => {
                         self.state.playing.store(false, Ordering::Release);
                         // 硬暂停：输出端立刻静音，不再消费 ring。
                         // 不等 ring 播完（那要一整秒），暂停要"按下就停"。
                         self.flags.paused.store(true, Ordering::Release);
                     }
-                    DecoderCommand::Resume => {
-                        if !self.drained {
-                            self.flags.paused.store(false, Ordering::Release);
-                            self.state.playing.store(true, Ordering::Release);
-                        }
-                    }
+                    DecoderCommand::Resume => self.resume(),
                     DecoderCommand::Seek(ms) => self.seek(ms),
-                    DecoderCommand::SwapProducer(new_producer) => {
-                        // 输出端换了（切独占/设备切换）。旧 ring 的 consumer
-                        // 随旧输出线程一起没了，继续 push 会静默丢弃样本。
-                        //
-                        // 🔴 位置必须**显式续上**，这是 2026-12-12 修的一个老 bug：
-                        //
-                        //   旧代码是
-                        //       self.frames_at_base = frames_out.load();
-                        //       self.state.reset_clock(self.base_ms, ...);
-                        //   —— 只换了基准帧，**没换 base_ms**。
-                        //   而位置 = base_ms + (frames_out - frames_at_base)/rate，
-                        //   两者不配套的结果就是位置基准被挪到「切换这一刻」，
-                        //   整首歌从头播。
-                        //
-                        //   血泪实证（日志 947~949s）：播到 195650ms 时开独占，
-                        //   `swap_output` 打印「保解码线程，位置/曲目不变」并返回 Ok，
-                        //   但下一拍位置变成 1330ms —— 正好是切换后又解了 1.3 秒。
-                        //   44.1k / 48k 一样，跟随采样率开关也一样，因为根本与采样率无关。
-                        //
-                        //   旧注释还写着「位置时钟全不动」，与实际行为相反，
-                        //   这也是它一直没被发现的原因。
-                        //
-                        // 🔴 顺序至关重要：**先**用旧 base_ms + 旧 frames_at_base 算出
-                        //   当前位置，**再**改任何基准字段。反过来算就是 0。
-                        //
-                        // 🔴 `flags` 是 Arc 共享的，新旧输出用同一个 frames_out，
-                        //   新流接着累加而**不会归零** —— 所以「切换瞬间的 frames_out」
-                        //   是一个合法的新基准，不需要假设它是 0。
-                        let frames_now = self.flags.frames_out.load(Ordering::Acquire);
-                        let played = frames_now.saturating_sub(self.frames_at_base);
-                        let cur_ms =
-                            self.base_ms + played * 1000 / self.out_rate.max(1) as u64;
-
-                        self.producer = new_producer;
-                        // 新 ring 从空开始写，已写帧数归零（与位置计算无关，
-                        // 只用于 ring 水位诊断）
-                        self.written_frames = 0;
-                        // 用**同一个** frames_now 做基准，保证 cur_ms 与 frames_at_base 同源
-                        self.rebase_at(cur_ms, frames_now);
-
-                        crate::logger::log(&format!(
-                            "解码线程：已换 ring producer（输出切换）· 位置续在 {cur_ms}ms"
-                        ));
+                    DecoderCommand::SwapProducer {
+                        producer,
+                        out_rate,
+                        out_channels,
+                    } => {
+                        self.swap_producer(producer, out_rate, out_channels);
                     }
                     // 兼容旧路径：仍走命令时写进共享原子量（正常拖动已改走 native_set_volume 直写）
-                    DecoderCommand::SetVolume(v) => self.state.set_volume_f32(v),
                     DecoderCommand::Shutdown => {
                         shutdown = true;
                         break;
@@ -842,11 +792,14 @@ impl DecodeLoop {
             .process(&mut self.pending, self.out_channels, rate, &self.eq_shared);
         self.dynamics
             .process(&mut self.pending, self.out_channels, rate, &self.dyn_params);
+        if self.eq_shared.is_enabled() || self.dyn_params.any_active() {
+            crate::audio::limiter::apply_soft_limiter(&mut self.pending);
+        }
 
         let ch = self.out_channels.max(1);
         let mut written = 0usize;
         while written * ch < self.pending.len() {
-            let Ok(mut chunk) = self.producer.write_chunk_uninit(self.pending.len() - written * ch)
+            let Ok(chunk) = self.producer.write_chunk_uninit(self.pending.len() - written * ch)
             else {
                 break;
             };
@@ -967,16 +920,7 @@ impl DecodeLoop {
                     0
                 };
                 self.state.duration_ms.store(dur_ms, Ordering::Release);
-                if f.src_rate != self.out_rate {
-                    match Resampler::new(f.src_rate, self.out_rate, f.src_channels) {
-                        Ok(r) => self.resampler = Some(r),
-                        Err(e) => {
-                            // 构造失败不能静默：否则会按错误采样率直通，速度全错
-                            crate::logger::log(&format!("[重采样] {e}，本曲按源采样率直通"));
-                            self.resampler = None;
-                        }
-                    }
-                }
+                self.resampler = build_resampler(f.src_rate, self.out_rate, f.src_channels);
                 *self.state.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 crate::logger::log(&format!(
                     "解码装载: {} · {}Hz {}ch · {} 帧",
@@ -995,16 +939,57 @@ impl DecodeLoop {
         }
     }
 
+    /// 装载文件但保持暂停（异率重建期间用户点了暂停时使用）。
+    /// `load()` 会无条件置 playing=true / paused=false，这里显式压回暂停态。
+    fn load_paused(&mut self, path: &Path) {
+        self.load(path);
+        self.flags.paused.store(true, Ordering::Release);
+        self.state.playing.store(false, Ordering::Release);
+    }
+
+    /// 恢复播放：普通暂停解除静音；若已自然播完（`drained=true`），从头重新起播。
+    /// 旧实现在 `drained` 时静默忽略 Resume，导致「顺序播完最后一首 / 手动停在该曲末尾后，
+    /// 再按播放键完全没反应」（前端 `toggle` 在引擎就绪时走的是 `play()` 而非重新 `playFile`）。
+    fn resume(&mut self) {
+        if self.drained {
+            if self.file.is_some() {
+                crate::logger::log("已自然播完（drained），收到 Resume 从头重新起播");
+                self.seek(0);
+            }
+            return;
+        }
+        self.flags.paused.store(false, Ordering::Release);
+        self.state.playing.store(true, Ordering::Release);
+    }
+
     fn seek(&mut self, ms: u64) {
         self.drained = false;
-        let Some(file) = self.file.as_mut() else {
+        if self.file.is_none() {
             // 还没装载文件：先把位置记住，等 Load 之后从这儿开始
             let now_frames = self.flags.frames_out.load(Ordering::Acquire);
             self.base_ms = ms;
             self.frames_at_base = now_frames;
             self.state.reset_clock(ms, now_frames, self.out_rate);
             return;
-        };
+        }
+        let target = self.seek_reader(ms).unwrap_or(ms);
+        // 先排空（同步等，见 flush_ring），**再**设基准。
+        self.flush_ring();
+        self.rebase(target);
+        self.written_frames = 0;
+
+        crate::logger::log(&format!("seek → {target}ms (请求 {ms}ms)"));
+        // seek 相当于重新开始播
+        self.flags.paused.store(false, Ordering::Release);
+        self.state.playing.store(true, Ordering::Release);
+        self.ended.store(false, Ordering::Release);
+    }
+
+    /// 只移动解码器读头并清 DSP/重采样历史，**不改** ring、位置时钟或暂停/播放标志。
+    /// 返回解码器实际落点毫秒数。
+    fn seek_reader(&mut self, ms: u64) -> Option<u64> {
+        self.drained = false;
+        let file = self.file.as_mut()?;
         let track_id = file.track_id;
         let src_rate = file.src_rate;
 
@@ -1039,33 +1024,73 @@ impl DecodeLoop {
             });
         }
 
-        // 位置基准 = 用户点的位置。reader 落点若偏前，多出来的部分会在
-        // 解码时先被推出去，位置会从 base 往前爬一点点 —— 比"跳回原处"好。
         let target = landed.unwrap_or(ms);
-
         self.eq.reset_states();
         self.dynamics.reset();
         self.spectrum.discard_pending();
-        // 🔴 重采样器也要清：它内部压着最多一个 chunk（1024 帧）的
-        // 输入 + 滤波器历史。不清的话 seek 后会先冒出旧位置的音频，
-        // 听起来就是「拖了进度条但先听到拖动前的声音」。
         if let Some(rs) = self.resampler.as_mut() {
             rs.reset();
         }
-        // 先排空（同步等，见 flush_ring），**再**设基准。
-        // 顺序颠倒的话，排空期间 written_frames 已被清、但 ring 还没空，
-        // refresh_position 会算出 0，位置就会跳回开头。
-        self.flush_ring();
-        // 排空之后才锚基准：此刻 frames_out 是"旧位置的最后一帧"，
-        // 从这里往后数才是新位置的头
-        self.rebase(target);
-        self.written_frames = 0;
+        Some(target)
+    }
 
-        crate::logger::log(&format!("seek → {target}ms (请求 {ms}ms, landed={landed:?})"));
-        // seek 相当于重新开始播
-        self.flags.paused.store(false, Ordering::Release);
-        self.state.playing.store(true, Ordering::Release);
-        self.ended.store(false, Ordering::Release);
+    /// 切换输出流后换 producer，并按新流**实际**格式更新解码端。
+    ///
+    /// 必须处理的四件事（缺一不可）：
+    /// 1. **先算位置再换参数**：用旧 `out_rate` 与旧基准算出当前实际听到的毫秒数 `cur_ms`；
+    /// 2. **更新采样率与声道数**：`self.out_rate` / `self.out_channels` 同步成新流实际值，
+    ///    否则声道映射与 `exclusive` 每帧 pop 数不一致会错帧，采样率不一致会变速变调；
+    /// 3. **重建重采样器与动态链**：按新 `out_rate` 重新建 resampler、按新 rate 重建动态链，
+    ///    并把解码读头 seek 回 `cur_ms`（旧 ring 里预读未播的样本随旧流作废，不 seek 会跳掉这段）；
+    /// 4. **保持暂停状态**：切换期间用户若处于暂停，不能把 `flags.paused` 清掉或强行 `playing=true`。
+    fn swap_producer(
+        &mut self,
+        new_producer: Producer<f32>,
+        out_rate: u32,
+        out_channels: usize,
+    ) {
+        let was_paused = self.flags.paused.load(Ordering::Acquire);
+        let frames_before = self.flags.frames_out.load(Ordering::Acquire);
+        let played = frames_before.saturating_sub(self.frames_at_base);
+        let mut cur_ms = self.base_ms + played * 1000 / self.out_rate.max(1) as u64;
+        let dur = self.state.duration_ms.load(Ordering::Relaxed);
+        if dur > 0 {
+            cur_ms = cur_ms.min(dur);
+        }
+
+        let old_rate = self.out_rate;
+        let old_ch = self.out_channels;
+        self.producer = new_producer;
+        self.pending.clear();
+        self.written_frames = 0;
+        self.out_rate = out_rate.max(1);
+        self.out_channels = out_channels.clamp(1, 8);
+        // 重采样与动态链都按新输出采样率重建（混响梳状延迟长度也随 rate 变）
+        self.dynamics = DynamicsProcessor::new(self.out_rate as f32);
+        self.eq.reset_states();
+        self.spectrum.reset();
+
+        if self.file.is_some() {
+            let target = self.seek_reader(cur_ms).unwrap_or(cur_ms);
+            if let Some(f) = self.file.as_ref() {
+                self.resampler = build_resampler(f.src_rate, self.out_rate, f.src_channels);
+            }
+            cur_ms = target;
+        }
+
+        // 在新 ring 即将开始写入前读取最新 frames_out 做基准，保证时钟与首批新样本对齐
+        let frames_now = self.flags.frames_out.load(Ordering::Acquire);
+        self.rebase_at(cur_ms, frames_now);
+
+        if was_paused {
+            self.flags.paused.store(true, Ordering::Release);
+            self.state.playing.store(false, Ordering::Release);
+        }
+
+        crate::logger::log(&format!(
+            "解码线程：已换 ring producer（{old_rate}Hz {old_ch}ch → {}Hz {}ch）· 位置续在 {cur_ms}ms · 暂停保持={was_paused}",
+            self.out_rate, self.out_channels
+        ));
     }
 
     /// 解一个数据包，处理后写进环形缓冲。返回 false 表示文件结束。
@@ -1134,6 +1159,10 @@ impl DecodeLoop {
         // 动态处理链紧跟在 EQ 之后：EQ 只改频响，这一级才改动态
         self.dynamics
             .process(&mut self.pending, self.out_channels, rate, &self.dyn_params);
+        // 末端软限幅兜底瞬态尖峰；标准旁路（EQ关 + 动态链全关）完全跳过，保持比特完美
+        if self.eq_shared.is_enabled() || self.dyn_params.any_active() {
+            crate::audio::limiter::apply_soft_limiter(&mut self.pending);
+        }
 
         // —— 频谱拿的是 EQ 之后的样本
         let queued_samples =
@@ -1154,7 +1183,7 @@ impl DecodeLoop {
         let mut frames_written = 0usize;
         while frames_written * ch < self.pending.len() {
             let remain = self.pending.len() - frames_written * ch;
-            let Ok(mut chunk) = self.producer.write_chunk_uninit(remain) else {
+            let Ok(chunk) = self.producer.write_chunk_uninit(remain) else {
                 break;
             };
             let n = chunk.fill_from_iter(self.pending[frames_written * ch..].iter().copied());
@@ -1201,6 +1230,20 @@ impl DecodeLoop {
     }
 }
 
+/// 按源率/输出率创建重采样器：相等则 None（直通）；创建失败记日志并回退直通。
+fn build_resampler(src_rate: u32, out_rate: u32, src_channels: usize) -> Option<Resampler> {
+    if src_rate == 0 || out_rate == 0 || src_rate == out_rate {
+        return None;
+    }
+    match Resampler::new(src_rate, out_rate, src_channels) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            crate::logger::log(&format!("[重采样] {e}，本曲按源采样率直通"));
+            None
+        }
+    }
+}
+
 fn open_file(path: &Path) -> Result<LoadedFile, String> {
     let file = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -1209,7 +1252,7 @@ fn open_file(path: &Path) -> Result<LoadedFile, String> {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
-    let mut reader = symphonia::default::get_probe()
+    let reader = symphonia::default::get_probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .map_err(|e| format!("无法识别音频格式: {e}"))?;
 
@@ -1261,8 +1304,6 @@ pub fn ring_pair() -> (Producer<f32>, Consumer<f32>) {
     RingBuffer::<f32>::new(RING_CAPACITY)
 }
 
-/// 只读容器头拿到时长（毫秒），不解码任何音频。
-/// 界面用它在 `song.duration == 0` 时兜底，否则进度条的分母是 0，拖不动。
 // ---------------------------------------------------------------- 能量包络
 //
 // 用途：给「长音涟漪」判断哪个字在拖长音。
@@ -1599,10 +1640,10 @@ mod resampler_tests {
             assert!(to > from + 4_000, "{src}→{dst}: 输出太短（{}）", out.len());
             let (mut ss, mut cc, mut sc_) = (0f64, 0f64, 0f64);
             let (mut xs, mut xc) = (0f64, 0f64);
-            for i in from..to {
+            for (i, &sample) in out.iter().enumerate().take(to).skip(from) {
                 let ph = 2.0 * std::f64::consts::PI * f_out * i as f64;
                 let (s_, c_) = (ph.sin(), ph.cos());
-                let x = out[i] as f64;
+                let x = sample as f64;
                 ss += s_ * s_;
                 cc += c_ * c_;
                 sc_ += s_ * c_;
@@ -1615,10 +1656,10 @@ mod resampler_tests {
                 (xc * ss - xs * sc_) / det,
             );
             let (mut sig, mut err) = (0f64, 0f64);
-            for i in from..to {
+            for (i, &sample) in out.iter().enumerate().take(to).skip(from) {
                 let ph = 2.0 * std::f64::consts::PI * f_out * i as f64;
                 let fit = a * ph.sin() + b * ph.cos();
-                let x = out[i] as f64;
+                let x = sample as f64;
                 sig += fit * fit;
                 err += (x - fit) * (x - fit);
             }
@@ -1726,6 +1767,9 @@ mod swap_producer_tests {
     //! 于是位置 = 0 + (frames_out − 新基准)/rate = 从 0 重新算。
     //! 下面用「位置公式」直接验证修复前后的差异，不依赖音频设备。
 
+    use super::*;
+    use std::sync::atomic::Ordering;
+
     /// 位置公式（与 `refresh_position` / `live_position_ms` 一致）
     fn pos(base_ms: u64, frames_out: u64, frames_at_base: u64, rate: u64) -> u64 {
         base_ms + frames_out.saturating_sub(frames_at_base) * 1000 / rate
@@ -1788,6 +1832,190 @@ mod swap_producer_tests {
         // saturating_sub 保证位置不出现巨大负数，停在 base_ms
         let rate = 48_000;
         assert_eq!(pos(100_000, 500, 900, rate), 100_000);
+    }
+
+    // ---------- 真实 DecodeLoop 级测试（无需声卡、不起输出流、确定性无 sleep） ----------
+
+    fn write_sine_wav(path: &std::path::Path, rate: u32, secs: f32, channels: u16) {
+        let frames = (rate as f32 * secs) as u32;
+        let data_len = frames * channels as u32 * 2;
+        let mut b = Vec::with_capacity(44 + data_len as usize);
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        b.extend_from_slice(&channels.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * channels as u32 * 2).to_le_bytes());
+        b.extend_from_slice(&(channels * 2).to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let v = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / rate as f32).sin()
+                * 0.5
+                * i16::MAX as f32) as i16;
+            for _ in 0..channels {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn make_loop(
+        producer: rtrb::Producer<f32>,
+        out_rate: u32,
+        out_channels: usize,
+        flags: std::sync::Arc<crate::audio::output::CallbackFlags>,
+    ) -> DecodeLoop {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        DecodeLoop {
+            producer,
+            out_rate,
+            out_channels,
+            eq: EqProcessor::new(),
+            eq_shared: Arc::new(EqShared::new()),
+            dynamics: DynamicsProcessor::new(out_rate as f32),
+            dyn_params: Arc::new(DynamicsParams::new()),
+            spectrum: SpectrumAnalyzer::new(),
+            spectrum_on: Arc::new(AtomicBool::new(true)),
+            on_spectrum: Box::new(|_, _| {}),
+            state: Arc::new(DecodeState::default()),
+            file: None,
+            resampler: None,
+            pending: Vec::with_capacity(8192),
+            samples_played: 0,
+            drained: false,
+            base_ms: 0,
+            written_frames: 0,
+            frames_at_base: 0,
+            flags,
+            ended: Arc::new(AtomicBool::new(false)),
+            packets_done: 0,
+            diag_tick: 0,
+            blocked_loops: 0,
+        }
+    }
+
+    #[test]
+    fn load_paused_keeps_paused_and_decodes_nothing_until_resume() {
+        let dir = std::env::temp_dir().join(format!("aurora-dec-t1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        write_sine_wav(&wav, 48_000, 2.0, 2);
+
+        let (prod, consumer) = ring_pair();
+        let flags = std::sync::Arc::new(crate::audio::output::CallbackFlags::new());
+        let mut dl = make_loop(prod, 48_000, 2, flags.clone());
+        dl.load_paused(&wav);
+        assert!(flags.paused.load(Ordering::Acquire));
+        assert!(!dl.state.playing.load(Ordering::Acquire));
+        assert_eq!(consumer.slots(), 0, "LoadPaused 后不得往 ring 里写样本");
+
+        // 模拟用户恢复播放（decoder Resume 分支逻辑）
+        dl.flags.paused.store(false, Ordering::Release);
+        dl.state.playing.store(true, Ordering::Release);
+        for _ in 0..20 {
+            dl.decode_one();
+        }
+        assert!(consumer.slots() > 0, "Resume 后解码线程才开始产出样本");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_after_natural_drain_restarts_from_beginning() {
+        let dir = std::env::temp_dir().join(format!("aurora-dec-drain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        write_sine_wav(&wav, 48_000, 2.0, 2);
+
+        let (prod, _consumer) = ring_pair();
+        let flags = std::sync::Arc::new(crate::audio::output::CallbackFlags::new());
+        let mut dl = make_loop(prod, 48_000, 2, flags.clone());
+        dl.load(&wav);
+        // 模拟已自然播完：ring 已排空（保持空 ring，flush_ring 立即返回）、playing=false、drained=true、ended=true
+        dl.drained = true;
+        flags.paused.store(false, Ordering::Release);
+        dl.state.playing.store(false, Ordering::Release);
+        dl.ended.store(true, Ordering::Release);
+
+        dl.resume();
+
+        assert!(!dl.drained, "drained 下 Resume 必须清除 drained");
+        assert!(dl.state.playing.load(Ordering::Acquire), "Resume 后必须恢复播放态");
+        assert!(!flags.paused.load(Ordering::Acquire), "Resume 后输出端不得保持暂停");
+        assert!(!dl.ended.load(Ordering::Acquire), "重播后旧 ended 标志必须清除");
+        assert!(dl.resampler.is_none() || dl.pending.is_empty() || dl.base_ms == 0);
+        let pos = dl.state.live_position_ms(flags.frames_out.load(Ordering::Acquire));
+        assert!(pos < 100, "重播位置必须回到 0 附近，实际 {pos}ms");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn swap_producer_updates_actual_rate_channels_and_keeps_pause_and_position() {
+        let dir = std::env::temp_dir().join(format!("aurora-dec-t2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone48.wav");
+        // 10 秒素材，方便定位到 3000ms 测试位置续接
+        write_sine_wav(&wav, 48_000, 10.0, 2);
+
+        let (prod1, _consumer1) = ring_pair();
+        let flags = std::sync::Arc::new(crate::audio::output::CallbackFlags::new());
+        let mut dl = make_loop(prod1, 48_000, 2, flags.clone());
+        dl.load(&wav);
+        assert!(dl.resampler.is_none(), "48k 源 + 48k 输出应直通");
+
+        // 模拟已播到 3000ms，且用户正处于暂停态
+        flags.frames_out.store(144_000, Ordering::Release);
+        dl.state.playing.store(false, Ordering::Release);
+        flags.paused.store(true, Ordering::Release);
+
+        // 新输出流实际协商成 44100Hz 单声道（与请求的 48000 不一致的场景）
+        let (prod2, mut consumer2) = ring_pair();
+        dl.swap_producer(prod2, 44_100, 1);
+
+        assert_eq!(dl.out_rate, 44_100, "解码端 out_rate 必须同步成新流实际采样率");
+        assert_eq!(dl.out_channels, 1, "解码端声道数必须同步成新流实际声道数");
+        assert_eq!(dl.state.out_rate.load(Ordering::Relaxed), 44_100);
+        assert!(dl.resampler.is_some(), "48k 源 → 44.1k 输出必须新建重采样器");
+        assert!(flags.paused.load(Ordering::Acquire), "切换输出不能解除暂停");
+        assert!(!dl.state.playing.load(Ordering::Acquire), "暂停态不能被切输出改成在播");
+
+        let pos_after_swap = dl.state.live_position_ms(flags.frames_out.load(Ordering::Acquire));
+        assert!(
+            (2_900..=3_100).contains(&pos_after_swap),
+            "位置必须续在 3000ms 附近，不能归零或乱跳，实际 {pos_after_swap}ms"
+        );
+
+        // 恢复播放并模拟输出端按 44.1kHz 消费 1 秒帧数：位置应恰好前进约 1 秒
+        flags.paused.store(false, Ordering::Release);
+        dl.state.playing.store(true, Ordering::Release);
+        for _ in 0..20 {
+            dl.decode_one();
+        }
+        assert!(consumer2.slots() > 0, "换 ring 后新 producer 应能写入新 ring");
+        // 输出端读走数据并累加新流帧数（44.1kHz × 1s = 44100 帧）
+        while consumer2.pop().is_ok() {}
+        flags.frames_out.fetch_add(44_100, Ordering::Release);
+        let pos_after_1s = dl.state.live_position_ms(flags.frames_out.load(Ordering::Acquire));
+        assert!(
+            (pos_after_swap + 950..=pos_after_swap + 1_050).contains(&pos_after_1s),
+            "输出按 44.1kHz 播 44100 帧，位置时钟应前进约 1 秒，实际前进 {}ms",
+            pos_after_1s - pos_after_swap
+        );
+
+        // 再切回 48k 立体声：重采样器应回到直通（None），声道映射回 2 声道
+        let (prod3, _consumer3) = ring_pair();
+        dl.swap_producer(prod3, 48_000, 2);
+        assert_eq!(dl.out_rate, 48_000);
+        assert_eq!(dl.out_channels, 2);
+        assert!(dl.resampler.is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

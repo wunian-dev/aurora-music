@@ -3,7 +3,7 @@
 //! 设计原则（2026-12-11 用户拍板放宽，改之前先问）：
 //!
 //! **只有两项是硬性约束**：
-//!   ① 在播文件不能带着句柄删 → 命令层先 `native_pause()` 释放，然后照删
+//!   ① 在播文件先暂停（命令层 `pause_nowait` 立即静音并暂停解码；文件句柄靠 Rust 共享删除权限交还）→ 再移入回收站
 //!   ⑤ 必须走回收站 → 删不掉就报错，**绝不退化成永久删除**
 //!
 //! **另外三项只是软提示**（`warnings`），照删不拦，只在结果里告诉用户：
@@ -25,7 +25,7 @@ use serde::Serialize;
 /// 时长核对容差（毫秒）。
 ///
 /// 库里的时长可能来自文件名猜测或旧版本解析，给 3 秒余量；
-/// 超过说明文件真的换了内容（同目录同名替换），这种情况必须拦住。
+/// 超过说明文件可能换了内容（同目录同名替换）—— 仅记入 `warnings` 软提示，不拦截。
 const DURATION_TOLERANCE_MS: u64 = 3000;
 
 /// 一次删除请求里的一首
@@ -99,10 +99,10 @@ fn inside(child: &str, parent: &str) -> bool {
     child.starts_with(&prefix)
 }
 
-/// 危险目录：这些目录下的文件一律拒绝删除，哪怕用户手动导入过。
+/// 危险目录：桌面 / 文档 / 系统目录等。
 ///
-/// 判定用的是「目录本身或其祖先」而不是「文件在不在里面」——
-/// 桌面上的 `song.mp3` 也要拦。
+/// 按 2026-12-11 用户拍板口径只记入 `warnings` 软提示，不拒绝删除；
+/// 判定用「目录本身或其祖先」，供提示与审计定位使用。
 fn is_dangerous(path: &Path) -> bool {
     let target = norm(path);
     let mut guards: Vec<String> = Vec::new();
@@ -262,7 +262,7 @@ fn trash_windows(p: &Path) -> Result<(), String> {
 
     let mut op = SHFILEOPSTRUCTW {
         hwnd: Default::default(),
-        wFunc: FO_DELETE as u32,
+        wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
         pTo: PCWSTR::null(),
         // NOCONFIRMATION：确认已经在我们自己的弹窗里做过了

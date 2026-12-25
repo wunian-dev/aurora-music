@@ -196,7 +196,16 @@ function pickColors(coverUrl: string): Promise<ColorTriple[]> {
           // 基准：已有色的平均色相（比"取最后一个"更稳）
           const baseH =
             uniq.length > 0
-              ? uniq.reduce((s, c) => s + c.h, 0) / uniq.length
+              ? (() => {
+                  // 色相必须做圆周向量平均：350° 与 10° 的均值是 0°，不是 180°
+                  let sx = 0, sy = 0;
+                  for (const u of uniq) {
+                    const rad = (u.h * Math.PI) / 180;
+                    sx += Math.cos(rad);
+                    sy += Math.sin(rad);
+                  }
+                  return ((Math.atan2(sy, sx) * 180) / Math.PI + 360) % 360;
+                })()
               : 250;
           const baseS = uniq.length > 0 ? uniq[uniq.length - 1].s : 0.6;
           const baseL = uniq.length > 0 ? uniq[uniq.length - 1].l : 0.55;
@@ -315,6 +324,16 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
     let mixFrom: ColorTriple[] | null = null;
     const COLOR_MIX_MS = 800;
 
+    let hueSatValue = 1;
+    const readHueSat = () => {
+      const v = getComputedStyle(document.documentElement).getPropertyValue("--hue-sat").trim();
+      const n = Number(v);
+      return Number.isFinite(n) && v !== "" ? n : 1;
+    };
+    hueSatValue = readHueSat();
+    const themeMo = new MutationObserver(() => { hueSatValue = readHueSat(); });
+    themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-accent", "class", "style"] });
+
     const draw = (now: number) => {
       if (!alive) return;
       raf = requestAnimationFrame(draw);
@@ -356,11 +375,8 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
       const short = Math.min(w, h);
       const boost = 1 + energy * 0.16; // 能量影响 ±16% 半径，克制
 
-      // 饱和度倍率：mono 主题为 0（流体色团变灰），其他主题 1。
-      // 每帧读一次（getComputedStyle 很便宜），这样切主题能立刻生效、不用重建组件。
-      const satMul = parseFloat(
-        getComputedStyle(document.documentElement).getPropertyValue("--hue-sat") || "1"
-      );
+      // 饱和度倍率：只在主题属性变化时重读 getComputedStyle（见 themeMo），不每帧读
+      const satMul = hueSatValue;
 
       for (const b of blobs) {
         //    中间变快，观感是「停一下 → 窜一段」。
@@ -406,6 +422,7 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
       alive = false;
       cancelAnimationFrame(raf);
       ro.disconnect();
+      themeMo.disconnect();
       unsubSpectrum();
     };
   }, [coverUrl]);

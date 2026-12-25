@@ -67,10 +67,16 @@ check("暂停时不退回旧位置（沿用外推值）",
 const fresh = advanceAnchor(playing, 10_400, 1000, 1, true, true);
 check("收到新位置时以它为准", fresh.positionMs === 10_400, `${fresh.positionMs}`);
 
-// 6. 长音
-check("1 秒两个字 = 长音", isHeldNote("啊啊", 1000) === true, "true");
+// 6. 长音（当前规则：≥1000ms、平均 ≥700ms/字、无字数上限、跳过元信息行）
+check("1.4 秒两个字 = 长音（≥700ms/字）", isHeldNote("啊啊", 1400) === true, "true");
+check("1 秒两个字 = 不够 700ms/字，不算长音", isHeldNote("啊啊", 1000) === false, "false");
 check("1 秒七个字 = 正常速度，不算长音", isHeldNote("一二三四五六七", 1000) === false, "false");
-check("9 个字永不算长音", isHeldNote("一二三四五六七八九", 5000) === false, "false");
+check(
+  "9 个字无字数上限：6.3s 算长音，5s 不算",
+  isHeldNote("一二三四五六七八九", 6300) === true && isHeldNote("一二三四五六七八九", 5000) === false,
+  "ok"
+);
+check("元信息行（作词：xxx）不算长音", isHeldNote("作词：某某", 8000) === false, "false");
 check("长音强度 0.8s→0, 3.5s→1",
   heldStrength(800) === 0 && heldStrength(3500) === 1,
   `${heldStrength(800)} / ${heldStrength(3500)}`);

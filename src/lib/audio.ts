@@ -76,7 +76,18 @@ export const STAGE_STATUS: Record<string, { label: string; migrated: boolean }> 
   compress: { label: "动态压缩", migrated: true },
   width: { label: "立体声加宽", migrated: true },
   reverb: { label: "混响", migrated: true },
+  mono: { label: "单声道", migrated: true },
+  balance: { label: "左右平衡", migrated: true },
 };
+
+/** 与 Rust `DynamicsParams::stage_active` 完全一致的激活口径 */
+export function isStageActive(key: string, value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  const v = Number(value ?? 0);
+  if (key === "width") return Math.abs(v - 1) > 0.001;
+  if (key === "balance") return Math.abs(v - 0.5) > 0.001;
+  return v > 0.001;
+}
 
 export interface EffectStages {
   subsonic?: boolean;
@@ -106,7 +117,7 @@ export const EFFECTS: EffectSpec[] = [
     name: "低音增强",
     desc: "低频大幅抬升 + 动态低频：鼓点更厚更冲",
     gains: [11, 9, 6, 3, 1, 0, 0, 1, 2, 3],
-    stages: { subsonic: true, dynamic_bass: 0.85, exciter: 0.32 },
+    stages: { subsonic: true, dynamic_bass: 0.3, exciter: 0.32 },
   },
   {
     key: "vocal",
@@ -177,18 +188,11 @@ export const EFFECT_MAP: Record<string, EffectSpec> = Object.fromEntries(
 );
 
 /** 取预设的 6 段增益 */
-export function gainsOf(key: EffectKey): number[] {
-  return (EFFECT_MAP[key] ?? EFFECT_MAP.standard).gains.slice();
-}
-
 /**
- * 6 段 EQ 的预衰减（线性增益）
+ * 6 段 EQ 的整体线性增益因子（响度平衡）
  *
- * 旧实现是 `1 - 0.5 × 最大增益` 的经验值，问题有两个：
- *  1. 相邻频段的响应会叠加，取最大滑块值低估了真实峰值（两段 +12dB 实际是 +16dB）；
- *  2. 系数错了也不会有人发现 —— 直到 +12dB 低频在母带上削波。
- *
- * 现在按 `lib/eq.ts` 里的级联峰值求精确值（含 −1dB 瞬态余量），全平时精确等于 1.0。
+ * 按粉红噪声谱 RMS 增益取 `1/rmsGain`（限幅在 0.35~2.0），使切音效前后平均响度稳定；
+ * 全平曲线精确等于 1.0。末端瞬态尖峰由 Rust 软限幅器兜底，不再用 -12dB 的重度预衰减。
  */
 export function preampLinear(gains: number[], sampleRate: number): number {
   return preampForGains(gains, sampleRate);
@@ -223,11 +227,9 @@ export class AudioEngine {
     gw2: GainNode;
   } | null = null;
   private reverb: { conv: ConvolverNode; wet: GainNode; dry: GainNode } | null = null;
-  private limiter: WaveShaperNode | null = null;
   private volume: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
 
-  private doneListeners = new Set<SimpleListener>();
 
   private tickListeners = new Set<TickListener>();
   private endedListeners = new Set<SimpleListener>();
@@ -262,16 +264,32 @@ export class AudioEngine {
         this.knownDuration = el.duration * 1000;
       }
     });
-    el.addEventListener("playing", () => this.restoreVolume());
+    this.el.addEventListener("playing", () => this.restoreVolume());
 
-    // 进度/位置改由引擎自己的时钟驱动（dev 模式下 chrome devtools 里较稳，也便于排查）
+    // 进度时钟只在真正播放时跑 rAF：本实例在原生输出模式下不加载媒体源，
+    // 以前构造即永久 rAF 会空转一辈子（每帧遍历监听器）。
     this.el.addEventListener("timeupdate", () => this.emitTick());
-
-    const loop = () => {
+    const startLoop = () => {
+      if (this.rafId) return;
+      const loop = () => {
+        if (this.el.paused || this.el.ended) {
+          this.rafId = 0;
+          this.emitTick();
+          return;
+        }
+        this.emitTick();
+        this.rafId = requestAnimationFrame(loop);
+      };
       this.rafId = requestAnimationFrame(loop);
+    };
+    const stopLoop = () => {
+      if (this.rafId) cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
       this.emitTick();
     };
-    this.rafId = requestAnimationFrame(loop);
+    this.el.addEventListener("play", startLoop);
+    this.el.addEventListener("pause", stopLoop);
+    this.el.addEventListener("ended", stopLoop);
   }
 
   private emitTick() {
@@ -312,7 +330,7 @@ export class AudioEngine {
       const f = ctx.createBiquadFilter();
       f.type = "peaking";
       f.frequency.value = ISO_BANDS[i];
-      f.Q.value = 1.41;
+      f.Q.value = 0.707;
       f.gain.value = 0;
       node.connect(f);
       node = f;
@@ -406,7 +424,6 @@ export class AudioEngine {
     dry.connect(limNode);
     wet.connect(limNode);
     limNode.connect(limiter);
-    this.limiter = limiter;
 
     // 音量 + 分析器
     const vol = ctx.createGain();
@@ -433,7 +450,6 @@ export class AudioEngine {
       this.comp = null;
       this.width = null;
       this.reverb = null;
-      this.limiter = null;
       this.volume = null;
       this.analyser = null;
       console.warn("[audio] 音频图构建失败，已降级为直出", err);

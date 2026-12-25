@@ -26,21 +26,31 @@ export function Command({ children, selected, count, onSelect, onConfirm, classN
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (count === 0) return;
+      if (e.defaultPrevented || count === 0) return;
       const target = e.target as HTMLElement | null;
-      const typing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA");
+      if (!target) return;
+      // 焦点在弹窗浮层、按钮或内容区时不劫方向键；只有列表内或标记了 data-command-input 的搜索框才接管
+      const inListNonButton =
+        Boolean(listRef.current?.contains(target)) && !target.closest("button, a, input, textarea, [data-row-action]");
+      const inScope = inListNonButton || target === listRef.current || target.hasAttribute("data-command-input");
+      if (!inScope) return;
+      const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable;
       if (e.key === "ArrowDown") {
-        // 输入框里也允许上下选，但左右键留给光标
         e.preventDefault();
+        e.stopImmediatePropagation();
         onSelect(selected < 0 ? 0 : Math.min(count - 1, selected + 1));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
+        e.stopImmediatePropagation();
         onSelect(selected <= 0 ? 0 : selected - 1);
       } else if (e.key === "Enter") {
-        // 输入框里的回车交给输入框自己（触发搜索），列表里才确认
-        if (typing && selected < 0) return;
+        // 输入框回车永远交给输入框自身提交搜索，绝不在这里下载旧高亮行
+        if (typing) return;
+        // 聚焦在按钮等子交互元素上时交给按钮自己
+        if (target.closest("button, [data-row-action]") && target !== listRef.current) return;
         if (selected >= 0) {
           e.preventDefault();
+          e.stopImmediatePropagation();
           onConfirm(selected);
         }
       }
@@ -90,11 +100,19 @@ export function CommandItem({
       // 行内如果有自己的按钮（如「更多」），点击它不该触发整行的 onRun。
       // 在容器这一层判断最可靠 —— 子元素的 stopPropagation 会因为
       // preventDefault / React 合成事件的细节而失效。
+      tabIndex={disabled ? undefined : -1}
       onClick={(e) => {
         if (disabled) return;
         const t = e.target as HTMLElement | null;
-        if (t?.closest("[data-row-action]")) return;
+        if (t?.closest("[data-row-action]") || t?.closest("button")) return;
         onRun();
+      }}
+      onKeyDown={(e) => {
+        if (disabled) return;
+        if (e.key === "Enter" && e.target === e.currentTarget) {
+          e.preventDefault();
+          onRun();
+        }
       }}
       className={cn(
         "flex cursor-pointer items-center gap-2.5 rounded-[11px] px-2.5 py-2 transition-colors duration-150",

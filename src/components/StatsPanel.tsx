@@ -153,7 +153,7 @@ export function StatsPanel({ open, anchor, onClose }: Props) {
       bestDayMs,
       monthMs,
     };
-  }, [data, songs]);
+  }, [data, songs, tick]);
 
   const hovered = hoverBar !== null ? stats.bars[hoverBar] : null;
 
@@ -364,7 +364,7 @@ export function StatsPanel({ open, anchor, onClose }: Props) {
               {
                 icon: <Timer size={12} />,
                 label: "最长连续听歌",
-                value: `${data.streakDays} 天`,
+                value: `${Math.max(data.longestStreakDays ?? 0, data.streakDays)} 天`,
               },
               {
                 icon: <TrendingUp size={12} />,

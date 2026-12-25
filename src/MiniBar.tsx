@@ -82,7 +82,7 @@ export function MiniBar() {
   };
 
   // mini-tick 直接带 line，避免 lyricIndex=-1 时取不到歌词行
-  const line = tick.line ?? info.lines[Math.max(0, tick.index)]?.text ?? "";
+  const line = tick.line?.trim() ? tick.line : info.lines[Math.max(0, tick.index)]?.text ?? "";
   const label = [info.title, info.artist].filter(Boolean).join(" · ");
 
   return (

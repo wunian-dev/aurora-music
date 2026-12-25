@@ -9,7 +9,6 @@ import { AnchorPopover } from "./ui/AnchorPopover";
 import { EFFECT_MAP } from "@/lib/audio";
 import { PLAY_MODE_META, usePlayer } from "@/store/player";
 import { useSleepTimer } from "@/store/sleepTimer";
-import { useApp } from "@/store/app";
 import { useSettings } from "@/store/settings";
 import { api } from "@/lib/api";
 import { native } from "@/lib/native";
@@ -38,6 +37,7 @@ export function NowPlaying({ onOpenDownload, onOpenSettings }: Props) {
   const playing = usePlayer((s) => s.playing);
   const mode = usePlayer((s) => s.mode);
   const effect = usePlayer((s) => s.effect);
+  const activeCustomPreset = usePlayer((s) => s.activeCustomPreset);
   const volume = usePlayer((s) => s.volume);
   const muted = usePlayer((s) => s.muted);
   const lyricsCount = usePlayer((s) => s.lyrics.length);
@@ -51,14 +51,20 @@ export function NowPlaying({ onOpenDownload, onOpenSettings }: Props) {
   const toggleMute = usePlayer((s) => s.toggleMute);
 
   const ModeIcon = MODE_ICON[mode];
-  const effectName = EFFECT_MAP[effect]?.name ?? "标准";
+  const effectName = activeCustomPreset ?? (EFFECT_MAP[effect]?.name ?? "标准");
   // 「下一首」预览方向随列表正/倒序：正序 index+1，倒序 index-1（与 player.next 一致）
   const listDesc = useSettings((s) => Boolean(s.values.listDesc));
   const nextDir = listDesc ? -1 : 1;
-  const nextSong =
-    index >= 0 && index + nextDir >= 0 && index + nextDir < queue.length
-      ? queue[index + nextDir]
-      : null;
+  const nextSong = (() => {
+    if (index < 0 || queue.length === 0) return null;
+    if (mode === "repeat_one") return queue[index] ?? null;
+    if (mode === "shuffle") return null;
+    const n = index + nextDir;
+    if (n >= 0 && n < queue.length) return queue[n];
+    if (mode === "repeat_all") return queue[nextDir > 0 ? 0 : queue.length - 1];
+    return null;
+  })();
+  const nextHint = mode === "shuffle" ? "随机播放" : nextSong?.title ?? (song ? "已是本列表最后一首" : "—");
 
   const [showDeviceHint, setShowDeviceHint] = useState(false);
   // 当前曲目的容器信息（格式 / 位深 / 采样率）。读不到就静默隐藏，不影响播放。
@@ -314,7 +320,7 @@ export function NowPlaying({ onOpenDownload, onOpenSettings }: Props) {
               <p className="flex min-w-0 items-center gap-1 truncate text-[11px] font-medium text-ink-3">
                 <ArrowRight size={11} strokeWidth={2.4} className="shrink-0 opacity-70" />
                 <span className="truncate">
-                  下一首 · {nextSong?.title ?? (song ? "已是本列表最后一首" : "—")}
+                  下一首 · {nextHint}
                 </span>
               </p>
               {showDeviceHint && (

@@ -7,31 +7,25 @@ pub mod decoder;
 pub mod dynamics;
 pub mod exclusive;
 pub mod eq;
+pub mod limiter;
 pub mod output;
 pub mod spectrum;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
-use rtrb::Producer;
 
 use decoder::{DecodeState, DecoderCommand, DecoderHandle};
 use eq::EqShared;
 use output::OutputHandle;
-
-/// 请求的输出格式（来自用户设置 + 当前文件）
-#[derive(Clone, Debug)]
-pub struct RequestedFormat {
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub exclusive: bool,
-}
 
 /// 全局缓存的 EQ / 动态链参数（`Arc`，可脱离引擎锁直接写）。
 ///
 /// 用途只有一个：让切换音效不等引擎锁。见 `Engine::new()` 里的说明。
 static EQ_GLOBAL: std::sync::OnceLock<Arc<EqShared>> = std::sync::OnceLock::new();
 static DYN_GLOBAL: std::sync::OnceLock<Arc<dynamics::DynamicsParams>> =
+    std::sync::OnceLock::new();
+static FLAGS_GLOBAL: std::sync::OnceLock<Arc<output::CallbackFlags>> =
     std::sync::OnceLock::new();
 
 fn publish_eq_and_dyn(eq: Arc<EqShared>, dyn_params: Arc<dynamics::DynamicsParams>) {
@@ -47,6 +41,11 @@ pub fn eq_nowait() -> Option<&'static Arc<EqShared>> {
 /// 无锁拿动态链参数
 pub fn dynamics_nowait() -> Option<&'static Arc<dynamics::DynamicsParams>> {
     DYN_GLOBAL.get()
+}
+
+/// 无锁拿输出回调标志（供 `native_pause` 立即硬静音，完全不等引擎锁）
+pub fn flags_nowait() -> Option<&'static Arc<output::CallbackFlags>> {
+    FLAGS_GLOBAL.get()
 }
 
 /// 引擎：持有两条线程和它们之间的缓冲
@@ -106,6 +105,14 @@ impl Engine {
         //
         //    现在：全局缓存 Arc，写参数完全无锁、立即生效。
         publish_eq_and_dyn(Arc::clone(&eq), Arc::clone(&dyn_params));
+        let flags = {
+            let f = output::CallbackFlags::new();
+            let v = crate::audio::decoder::global_volume();
+            f.volume
+                .store((v * 10_000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+            Arc::new(f)
+        };
+        let _ = FLAGS_GLOBAL.set(Arc::clone(&flags));
         Self {
             decoder: None,
             exclusive: None,
@@ -119,13 +126,7 @@ impl Engine {
             exclusive_engaged: AtomicBool::new(false),
             // 音量用全局值初始化：引擎是懒创建的，用户可能在建引擎前
             // 就已经拖过音量条（启动时 hydrate）。不继承就会从 100% 开始。
-            flags: {
-                let f = output::CallbackFlags::new();
-                let v = crate::audio::decoder::global_volume();
-                f.volume
-                    .store((v * 10_000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
-                Arc::new(f)
-            },
+            flags,
             exclusive_error: std::sync::Mutex::new(None),
             device_name: None,
             match_source_rate: std::sync::atomic::AtomicBool::new(false),
@@ -136,12 +137,13 @@ impl Engine {
     ///
     /// 只有 `out_rate` 真的变了才重开设备 —— 这就是「采样率惰性切换」的守卫：
     /// 每首歌都重开一次会在曲目之间留一道可听见的空隙。
+    #[allow(clippy::type_complexity)] // 频谱回调签名
     pub fn start(
         &mut self,
         app_on_spectrum: Box<dyn Fn(&[f32], u32) + Send>,
         device: Option<String>,
         out_rate: u32,
-        out_channels: u16,
+        _out_channels: u16,
     ) -> Result<(), String> {
         // 先停旧的（顺序很重要：先放开设备，再关解码，避免解码线程写进没有消费者的队列）
         if let Some(ex) = self.exclusive.as_mut() {
@@ -225,7 +227,19 @@ impl Engine {
 
         let (producer, consumer) = decoder::ring_pair();
         // 采样率一致 → 解码侧不建重采样器，样本逐位到达输出
-        let output = output::spawn_output(consumer, self.flags.clone(), device, Some(out_rate))?;
+        let output = match output::spawn_output(consumer, self.flags.clone(), device, Some(out_rate)) {
+            Ok(o) => o,
+            Err(err) => {
+                self.exclusive = None;
+                self.output = None;
+                self.decoder = None;
+                self.exclusive_engaged.store(false, Ordering::Release);
+                self.last_requested_rate.store(0, Ordering::Release);
+                decoder::clear_live_state();
+                crate::logger::log(&format!("共享输出启动失败，引擎已清理为停止状态: {err}"));
+                return Err(err);
+            }
+        };
         let actual_rate = output.sample_rate;
         let actual_channels = output.channels;
         // 记下「源采样率」而不是设备实际给的：下一首歌要按它比较，
@@ -267,11 +281,15 @@ impl Engine {
         out_rate: u32,
         want_exclusive: bool,
     ) -> Result<(), String> {
-        let dec = self
+        let cmd_tx = self
             .decoder
             .as_ref()
-            .ok_or_else(|| "解码线程未启动，无法只换输出".to_string())?;
-        // 采样率变了不能只换输出：解码器按旧 rate 生成的样本会被新 rate 的设备播快/播慢。
+            .ok_or_else(|| "解码线程未启动，无法只换输出".to_string())?
+            .cmd_tx
+            .clone();
+        // 请求的输出率变了就走完整重建（让上层回退 e.start），更干净；
+        // 但设备实际协商率若与请求率不同（例如请求 44.1k 只给 48k），
+        // 会把 actual_rate / actual_channels 一并交给 SwapProducer，解码端据此更新。
         let cur_rate = self.state().map(|s| s.out_rate.load(Ordering::Relaxed)).unwrap_or(0);
         if cur_rate != 0 && cur_rate != out_rate {
             return Err(format!("输出采样率变化 {cur_rate}→{out_rate}，需要完整重建"));
@@ -286,6 +304,7 @@ impl Engine {
             out.stop();
         }
         self.output = None;
+        self.exclusive_engaged.store(false, Ordering::Release);
         // cpal 流 drop 异步，等系统把设备交还（与 start() 同理）
         std::thread::sleep(std::time::Duration::from_millis(300));
 
@@ -299,22 +318,31 @@ impl Engine {
                 device.clone(),
                 Some(out_rate),
             ) {
-                Ok(ex) => {
+                Ok(mut ex) => {
                     let actual_rate = ex.sample_rate;
                     let actual_channels = ex.channels;
+                    // 先把新 ring 交给解码线程（带上新流真实格式），成功后再更新状态标志。
+                    if cmd_tx
+                        .send(DecoderCommand::SwapProducer {
+                            producer,
+                            out_rate: actual_rate,
+                            out_channels: actual_channels as usize,
+                        })
+                        .is_err()
+                    {
+                        ex.stop();
+                        return Err("解码线程已退出，无法交换 ring".into());
+                    }
+                    self.last_requested_rate.store(out_rate, Ordering::Release);
                     self.exclusive_engaged.store(true, Ordering::Release);
                     *self
                         .exclusive_error
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = None;
                     crate::logger::log(&format!(
-                        "独占切换（保解码）: {}Hz {}ch {} · {}",
-                        actual_rate, actual_channels, ex.format.label(), ex.device_name
+                        "独占切换（保解码）: 请求 {}Hz → 实际 {}Hz {}ch {} · {}",
+                        out_rate, actual_rate, actual_channels, ex.format.label(), ex.device_name
                     ));
-                    // 新 ring 交给现有解码线程 —— 曲目与位置都在
-                    dec.cmd_tx
-                        .send(DecoderCommand::SwapProducer(producer))
-                        .map_err(|_| "解码线程已退出，无法交换 ring".to_string())?;
                     self.exclusive = Some(ex);
                     return Ok(());
                 }
@@ -333,20 +361,32 @@ impl Engine {
 
         // 共享模式
         let (producer, consumer) = decoder::ring_pair();
-        let out = output::spawn_output(consumer, self.flags.clone(), device, Some(out_rate))?;
+        let mut out = output::spawn_output(consumer, self.flags.clone(), device, Some(out_rate))?;
         let actual_rate = out.sample_rate;
         let actual_channels = out.channels;
+        if cmd_tx
+            .send(DecoderCommand::SwapProducer {
+                producer,
+                out_rate: actual_rate,
+                out_channels: actual_channels as usize,
+            })
+            .is_err()
+        {
+            out.stop();
+            self.exclusive_engaged.store(false, Ordering::Release);
+            return Err("解码线程已退出，无法交换 ring".into());
+        }
         crate::logger::log(&format!(
-            "共享切换（保解码）: {}Hz {}ch · {}",
-            actual_rate, actual_channels, out.device_name
+            "共享切换（保解码）: 请求 {}Hz → 实际 {}Hz {}ch · {}",
+            out_rate, actual_rate, actual_channels, out.device_name
         ));
-        dec.cmd_tx
-            .send(DecoderCommand::SwapProducer(producer))
-            .map_err(|_| "解码线程已退出，无法交换 ring".to_string())?;
+        self.last_requested_rate.store(out_rate, Ordering::Release);
+        self.exclusive_engaged.store(false, Ordering::Release);
         self.output = Some(out);
         Ok(())
     }
 
+#[cfg(test)]
     /// 采样率不变时把引擎重新拉起来（不做设备协商）。
     ///
     /// 重开设备代价很大：cpal 要重新 negotiate，Windows 会重新拉一次混音器，
@@ -395,6 +435,8 @@ impl Engine {
         // 🔴 清空无锁快照：否则 native_position() 仍读到旧 Arc 的冻结状态
         //    （pos/playing=true），刷新页面后前端会把「假在播」写回 store。
         crate::audio::decoder::clear_live_state();
+        self.exclusive_engaged.store(false, Ordering::Release);
+        self.last_requested_rate.store(0, Ordering::Release);
     }
 }
 
@@ -408,8 +450,6 @@ impl Default for Engine {
 // cpal::Stream 的 !Send 是因为它内部有裸指针，而不是因为跨线程会产生数据竞争。
 unsafe impl Send for Engine {}
 
-/// 把 `Producer` 类型对外暴露，方便测试里构造
-pub type AudioProducer = Producer<f32>;
 
 /// 由源采样率与用户偏好决定这次该用哪个输出采样率
 pub fn pick_output_rate(source_rate: u32, match_source: bool, device_preferred: u32) -> u32 {
@@ -453,7 +493,7 @@ mod tests {
 
     #[test]
     fn reopen_only_when_rate_really_changes() {
-        let mut e = Engine::new();
+        let e = Engine::new();
         // 没有输出 → 必须开
         assert!(e.track_needs_reopen(Some(44_100)));
 

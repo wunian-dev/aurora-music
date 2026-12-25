@@ -1,9 +1,25 @@
-import { motion } from "framer-motion";
 import { X } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
+import { useEscLayer } from "@/lib/escStack";
 import { ScrollBody } from "./ScrollBody";
+
+// 叠层弹窗栈：只让最顶层弹窗响应 Esc，且 z-index 按打开顺序递增（避免后开的详情被主面板盖住）
+const openDialogStack: symbol[] = [];
+let dialogStackVersion = 0;
+const dialogStackListeners = new Set<() => void>();
+function bumpDialogStack() {
+  dialogStackVersion++;
+  for (const fn of dialogStackListeners) fn();
+}
+function subscribeDialogStack(fn: () => void) {
+  dialogStackListeners.add(fn);
+  return () => { dialogStackListeners.delete(fn); };
+}
+function getDialogStackVersion() {
+  return dialogStackVersion;
+}
 
 interface DialogProps {
   open: boolean;
@@ -65,19 +81,27 @@ export function Dialog({
   const phaseRef = useRef<"in" | "out">("out");
   phaseRef.current = phase;
   const panelRef = useRef<HTMLDivElement>(null);
+  const idRef = useRef<symbol>(Symbol("dialog"));
+  useSyncExternalStore(subscribeDialogStack, getDialogStackVersion, getDialogStackVersion);
+  const openRef = useRef(open);
+  openRef.current = open;
 
-  // Esc 关闭
+  // 登记叠层顺序（弹窗开着或收起动画期间保留层级）
   useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
+    if (!mounted) return;
+    const id = idRef.current;
+    if (!openDialogStack.includes(id)) {
+      openDialogStack.push(id);
+      bumpDialogStack();
+    }
+    return () => {
+      const idx = openDialogStack.indexOf(id);
+      if (idx >= 0) openDialogStack.splice(idx, 1);
+      bumpDialogStack();
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [mounted]);
+
+  useEscLayer(open, onClose);
 
   /**
    * 状态机 —— 完全照 `AnchorPopover` 的写法。
@@ -119,16 +143,18 @@ export function Dialog({
    * 第二帧再改成 in，transition 才会真正跑起来。
    */
   useLayoutEffect(() => {
-    if (!mounted) return;
+    if (!mounted || !open) return;
     let inner = 0;
     const outer = requestAnimationFrame(() => {
-      inner = window.requestAnimationFrame(() => setPhase("in"));
+      inner = window.requestAnimationFrame(() => {
+        if (openRef.current) setPhase("in");
+      });
     });
     return () => {
       cancelAnimationFrame(outer);
       if (inner) cancelAnimationFrame(inner);
     };
-  }, [mounted]);
+  }, [mounted, open]);
 
   /**
    * 🔴 保险丝（最后一道）。
@@ -210,7 +236,7 @@ export function Dialog({
   if (!mounted) return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-[120] flex items-center justify-center p-6">
+    <div className="fixed inset-0 flex items-center justify-center p-6" style={{ zIndex: 120 + Math.max(0, openDialogStack.indexOf(idRef.current)) * 20 }}>
       <div
         className="dlg-scrim absolute inset-0 bg-[rgba(28,30,54,0.28)] backdrop-blur-[6px]"
         data-phase={phase}
@@ -261,50 +287,6 @@ export function Dialog({
         )}
       </div>
     </div>,
-    document.body
-  );
-}
-
-interface PopoverProps {
-  open: boolean;
-  onClose(): void;
-  children: ReactNode;
-  className?: string;
-  align?: "left" | "right";
-}
-
-/** 轻量浮层（不遮罩、点击外部关闭），用于音效面板这类高频小面板 */
-export function Popover({ open, onClose, children, className }: PopoverProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      if (!target.closest("[data-popover]")) onClose();
-    };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [open, onClose]);
-
-  if (!open) return null;
-  return createPortal(
-    <motion.div
-      data-popover
-      className={cn(
-        "fixed z-[110] rounded-card glass p-4",
-        "shadow-[0_40px_80px_-40px_rgba(30,32,80,0.6)]",
-        className
-      )}
-      initial={{ opacity: 0, y: 8, scale: 0.98 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      transition={{ type: "spring", stiffness: 380, damping: 32 }}
-    >
-      {children}
-    </motion.div>,
     document.body
   );
 }

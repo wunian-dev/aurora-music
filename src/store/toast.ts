@@ -21,46 +21,94 @@ interface ToastState {
 }
 
 let seq = 0;
+const itemTimers = new Map<number, number>();
+const centerTimers = new Map<number, number>();
+
+function scheduleRemoval(
+  timers: Map<number, number>,
+  id: number,
+  delayMs: number,
+  remove: (id: number) => void
+) {
+  const prev = timers.get(id);
+  if (prev !== undefined) window.clearTimeout(prev);
+  const t = window.setTimeout(() => {
+    timers.delete(id);
+    remove(id);
+  }, delayMs);
+  timers.set(id, t);
+}
 
 export const useToasts = create<ToastState>((set) => ({
   items: [],
   push(message, kind = "info") {
-    // 🔴 相同文案 + 同类型不新增，只把计数 +1。
-    // 之前连续触发同一个错误会堆四条一样的提示，把界面糊住。
+    // 🔴 相同文案 + 同类型不新增，只把计数 +1 并续期自动消失时间。
     const list = useToasts.getState().items;
     const dup = list.find((t) => t.message === message && t.kind === kind);
+    const delayMs = kind === "error" ? 5200 : 3200;
     if (dup) {
       set((s) => ({
         items: s.items.map((t) =>
           t.id === dup.id ? { ...t, count: t.count + 1 } : t
         ),
       }));
+      scheduleRemoval(itemTimers, dup.id, delayMs, (id) => {
+        set((s) => ({ items: s.items.filter((t) => t.id !== id) }));
+      });
       return;
     }
     const id = ++seq;
-    set((s) => ({ items: [...s.items, { id, kind, message, count: 1 }].slice(-3) }));
-    window.setTimeout(() => {
-      set((s) => ({ items: s.items.filter((t) => t.id !== id) }));
-    }, kind === "error" ? 5200 : 3200);
+    const next = [...list, { id, kind, message, count: 1 }].slice(-3);
+    // 超出 3 条上限被挤掉的老提示，清掉对应定时器避免无用回调堆积
+    for (const dropped of [...list].filter((t) => !next.some((n) => n.id === t.id))) {
+      const tm = itemTimers.get(dropped.id);
+      if (tm !== undefined) window.clearTimeout(tm);
+      itemTimers.delete(dropped.id);
+    }
+    set({ items: next });
+    scheduleRemoval(itemTimers, id, delayMs, (tid) => {
+      set((s) => ({ items: s.items.filter((t) => t.id !== tid) }));
+    });
   },
   centerItems: [],
   pushCenter(message, kind = "info") {
+    const delayMs = kind === "error" ? 4200 : 2600;
+    const cur = useToasts.getState().centerItems;
+    const dup = cur.find((t) => t.message === message && t.kind === kind);
+    if (dup) {
+      set((s) => ({
+        centerItems: s.centerItems.map((t) =>
+          t.id === dup.id ? { ...t, count: t.count + 1 } : t
+        ),
+      }));
+      // 🔴 定时器必须绑定**已存在的 dup.id**（旧代码捕获新 ++seq id → 永远删不到，居中提示永久残留）
+      scheduleRemoval(centerTimers, dup.id, delayMs, (tid) => {
+        set((s) => ({ centerItems: s.centerItems.filter((t) => t.id !== tid) }));
+      });
+      return;
+    }
     const id = ++seq;
-    set((s) => {
-      const dup = s.centerItems.find((t) => t.message === message && t.kind === kind);
-      if (dup) {
-        return { centerItems: s.centerItems.map((t) => (t.id === dup.id ? { ...t, count: t.count + 1 } : t)) };
-      }
-      return { centerItems: [...s.centerItems, { id, kind, message, count: 1 }].slice(-2) };
+    const next = [...cur, { id, kind, message, count: 1 }].slice(-2);
+    for (const dropped of cur.filter((t) => !next.some((n) => n.id === t.id))) {
+      const tm = centerTimers.get(dropped.id);
+      if (tm !== undefined) window.clearTimeout(tm);
+      centerTimers.delete(dropped.id);
+    }
+    set({ centerItems: next });
+    scheduleRemoval(centerTimers, id, delayMs, (tid) => {
+      set((s) => ({ centerItems: s.centerItems.filter((t) => t.id !== tid) }));
     });
-    window.setTimeout(() => {
-      set((s) => ({ centerItems: s.centerItems.filter((t) => t.id !== id) }));
-    }, kind === "error" ? 4200 : 2600);
   },
   dismiss(id) {
+    const tm = itemTimers.get(id);
+    if (tm !== undefined) window.clearTimeout(tm);
+    itemTimers.delete(id);
     set((s) => ({ items: s.items.filter((t) => t.id !== id) }));
   },
   dismissCenter(id) {
+    const tm = centerTimers.get(id);
+    if (tm !== undefined) window.clearTimeout(tm);
+    centerTimers.delete(id);
     set((s) => ({ centerItems: s.centerItems.filter((t) => t.id !== id) }));
   },
 }));

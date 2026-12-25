@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { createPortal } from "react-dom";
 import { ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useEscLayer } from "@/lib/escStack";
 
 export interface MenuItem {
   label: string;
@@ -35,17 +36,22 @@ export function useContextMenu() {
   };
   const close = () => setState(null);
 
+  useEscLayer(Boolean(state), close);
+
   useEffect(() => {
     if (!state) return;
-    const onDown = () => close();
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+    const onDown = (e: MouseEvent) => {
+      // 二级菜单 portal 到 body（在卡片 DOM 树之外）：靠标记类名识别，点击二级菜单不误关
+      const t = e.target as HTMLElement | null;
+      if (t?.closest("[data-menu-card]")) return;
+      close();
+    };
+    const onBlur = () => close();
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("blur", onDown);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("blur", onDown);
+      window.removeEventListener("blur", onBlur);
     };
   }, [state]);
 
@@ -62,8 +68,8 @@ function ContextMenuView({ state, onClose }: { state: ContextMenuState; onClose(
     const el = ref.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const x = Math.min(state.x, window.innerWidth - rect.width - 12);
-    const y = Math.min(state.y, window.innerHeight - rect.height - 12);
+    const x = Math.max(8, Math.min(state.x, window.innerWidth - rect.width - 12));
+    const y = Math.max(8, Math.min(state.y, window.innerHeight - rect.height - 12));
     setPos({ x, y });
   }, [state]);
 
@@ -76,7 +82,7 @@ function ContextMenuView({ state, onClose }: { state: ContextMenuState; onClose(
       exit={{ opacity: 0, scale: 0.97 }}
       transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
       data-menu-card
-      className="fixed z-[140] min-w-[196px] rounded-[18px] glass p-1.5"
+      className="fixed z-[10000] min-w-[196px] rounded-[18px] glass p-1.5"
       onMouseDown={(e) => e.stopPropagation()}
       // 子菜单是这张卡片外的 fixed 节点，卡片本身不能 overflow-hidden，
       // 否则展开时会被裁掉（滚动交给内层列表）
@@ -102,6 +108,7 @@ function ContextMenuView({ state, onClose }: { state: ContextMenuState; onClose(
 function MenuRow({ item, onDone }: { item: MenuItem; onDone(): void }) {
   const [openSub, setOpenSub] = useState(false);
   const [subPos, setSubPos] = useState<{ left: number; top: number } | null>(null);
+  const subW = 200;
   const rowRef = useRef<HTMLButtonElement>(null);
   const timer = useRef(0);
 
@@ -113,7 +120,6 @@ function MenuRow({ item, onDone }: { item: MenuItem; onDone(): void }) {
     // 注意：rowRef 挂在 **button** 上，不能拿外层 div（带 padding）当参照。
     // 之前用了一个错误的容器量位置，右边界算出 2078px，子菜单直接飞到屏幕外。
     const r = el.getBoundingClientRect();
-    const subW = 200;
     const subH = Math.min(320, (item.children?.length ?? 0) * 33 + 16);
     // 贴**一级菜单卡片**的右边缘展开（不是按钮右边缘 —— 卡片有内边距，按钮更窄）。
     // 右侧确实放不下时才翻到左侧，并且必须退到卡片左边缘之外，
@@ -168,8 +174,10 @@ function MenuRow({ item, onDone }: { item: MenuItem; onDone(): void }) {
 
         {openSub && subPos && createPortal(
             <div
-              style={{ left: subPos.left, top: subPos.top }}
-              className="submenu-pop fixed z-[141] max-h-[300px] min-w-[200px] overflow-y-auto rounded-[14px] glass p-1 shadow-[0_24px_50px_-28px_rgba(30,32,80,0.6)]"
+              data-menu-card
+              style={{ left: subPos.left, top: subPos.top, minWidth: subW }}
+              className="submenu-pop fixed z-[10001] max-h-[300px] min-w-[200px] overflow-y-auto rounded-[14px] glass p-1 shadow-[0_24px_50px_-28px_rgba(30,32,80,0.6)]"
+              onMouseDown={(e) => e.stopPropagation()}
               onMouseEnter={() => window.clearTimeout(timer.current)}
               onMouseLeave={hide}
             >

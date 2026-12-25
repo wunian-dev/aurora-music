@@ -1,7 +1,6 @@
 import {
   createContext,
   useContext,
-  useEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -20,11 +19,11 @@ import { cn, hashHue } from "@/lib/utils";
  */
 
 interface AvatarCtx {
-  failed: boolean;
-  setFailed(v: boolean): void;
-  /** 图片已成功解码：此时把兜底藏掉，避免半图半字叠在一起 */
-  loaded: boolean;
-  setLoaded(v: boolean): void;
+  failedKey: string | null;
+  setFailedKey(v: string | null): void;
+  loadedKey: string | null;
+  setLoadedKey(v: string | null): void;
+  srcRef: { current: string | undefined };
 }
 
 const Ctx = createContext<AvatarCtx | null>(null);
@@ -44,10 +43,11 @@ export function Avatar({
   className?: string;
   style?: CSSProperties;
 }) {
-  const [failed, setFailed] = useState(false);
-  const [loaded, setLoaded] = useState(false);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const srcRef = useRef<string | undefined>(undefined);
   return (
-    <Ctx.Provider value={{ failed, setFailed, loaded, setLoaded }}>
+    <Ctx.Provider value={{ failedKey, setFailedKey, loadedKey, setLoadedKey, srcRef }}>
       <span
         className={cn(
           "relative inline-flex shrink-0 items-center justify-center overflow-hidden",
@@ -73,16 +73,11 @@ export function AvatarImage({
   className?: string;
   draggable?: boolean;
 }) {
-  const { failed, setFailed, setLoaded } = useAvatar();
-  // src 变了要重置失败/成功态，否则换了封面还一直显示旧状态
-  const prev = useRef(src);
-  useEffect(() => {
-    if (prev.current !== src) {
-      prev.current = src;
-      setFailed(false);
-      setLoaded(false);
-    }
-  }, [src, setFailed, setLoaded]);
+  const { failedKey, loadedKey, setFailedKey, setLoadedKey, srcRef } = useAvatar();
+  const key = src ?? "";
+  // 状态按 src 字符串比对：换 src 后首帧就自然不命中旧 loaded/failed，无需 effect 异步重置
+  srcRef.current = src;
+  const failed = failedKey === key;
 
   if (!src || failed) return null;
   return (
@@ -90,22 +85,14 @@ export function AvatarImage({
       src={src}
       alt={alt ?? ""}
       draggable={draggable}
-      onError={() => {
-        setFailed(true);
-        setLoaded(false);
-      }}
-      onLoad={() => setLoaded(true)}
-      // 🔴 必须绝对定位：图片和兜底是兄弟节点，若都走 flex 常规流，
-      // 28px 容器会被两等分 —— 半张封面 + 半首字母（用户实测截图）。
+      onError={() => setFailedKey(key)}
+      onLoad={() => setLoadedKey(key)}
+      data-loaded={loadedKey === key ? "true" : "false"}
       className={cn("absolute inset-0 z-10 h-full w-full object-cover", className)}
     />
   );
 }
 
-/**
- * 兜底：优先用显式 `seed`（标题），没有就用 children；
- * 颜色由 seed 哈希决定，保证同一首歌视觉稳定。
- */
 export function AvatarFallback({
   children,
   seed,
@@ -118,7 +105,10 @@ export function AvatarFallback({
   /** 没有标题时用图标兜底 */
   icon?: ReactNode;
 }) {
-  const { failed, loaded } = useAvatar();
+  const { failedKey, loadedKey, srcRef } = useAvatar();
+  const curKey = srcRef.current ?? "";
+  const failed = failedKey === curKey;
+  const loaded = loadedKey === curKey;
   const text = typeof children === "string" && children.trim() ? children : (seed ?? "");
   const letter = firstLetter(text);
   const hue = hashHue(text || "aurora", 60, 232);
@@ -129,7 +119,7 @@ export function AvatarFallback({
         // 图片和兜底叠在同一格里；图片解码成功后兜底透明但保留在 DOM 中，
         // 万一图片后续解码失败（onError）还能立刻露出来。
         "absolute inset-0 flex h-full w-full select-none items-center justify-center transition-opacity duration-150",
-        "text-white/92",
+        "text-white/[0.92]",
         loaded && !failed && "opacity-0",
         className
       )}
@@ -164,8 +154,3 @@ export function firstLetter(text: string): string {
   return "";
 }
 
-/** bin → data: URL。**前端唯一的封面消费形态** */
-export function coverToDataUrl(cover: { mime: string; dataBase64: string } | null | undefined): string | undefined {
-  if (!cover || !cover.dataBase64) return undefined;
-  return `data:${cover.mime || "image/jpeg"};base64,${cover.dataBase64}`;
-}

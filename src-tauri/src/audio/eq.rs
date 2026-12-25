@@ -8,9 +8,12 @@
 //!   惰性重算 —— 音频回调线程里一次都不会算
 //! - 旁路是**一个原子检查**：关掉时 `process()` 整个跳过，不是把增益设成 0
 //!
-//! **头部余量**：提升会把本来就很响的母带推过满刻度，链路末端只能硬削。
-//! 所以链前面放一个预衰减，值等于**这一串滤波器的响应峰值**（不是滑块最大值，
-//! 相邻段会叠加），再留 1 dB 给瞬态。全平的时候预衰减精确为 1.0，信号不动。
+//! **响度平衡增益（替代旧的最坏单音预衰减）**：
+//! 旧版按 20Hz–20kHz 级联响应的**最大单音增益峰值**算预衰减（低音增强达 -12.1dB、人声 -10.2dB），
+//! 把没被提升的中高频一并压低，用户实测切音效后「声音掉了差不多一半」。
+//! 现改为按**粉红噪声谱（每倍频程等能量）下整条 EQ 曲线的 RMS 增益**做温和响度补偿，
+//! 并钳制在安全区间 `[0.35, 2.0]`（-9.1dB ~ +6dB）；全平曲线精确返回 1.0。
+//! 偶发瞬态过满刻度由链路末端的 `limiter`（软限幅膝点 0.80）兜底，不再牺牲整首歌响度。
 //!
 //! 滤波器数学：RBJ Audio EQ Cookbook（二阶峰值双二阶），逐样本用
 //! Direct Form II Transposed —— f32 在音频速率下数值稳定，且比 DF1 少一个寄存器。
@@ -25,14 +28,14 @@ pub const BAND_FREQS: [f32; 6] = [60.0, 150.0, 400.0, 1000.0, 2400.0, 15000.0];
 pub const BAND_COUNT: usize = BAND_FREQS.len();
 
 /// 每段统一 Q。约 1/√2 —— 中心频率处约一个倍频程带宽
-const BAND_Q: f32 = 0.707;
+pub(crate) const BAND_Q: f32 = 0.707;
 
 /// 单段增益上限（绝对值，dB），消费级 EQ 常见的 ±12
 pub const MAX_GAIN_DB: f32 = 12.0;
 
 /// 按 RBJ cookbook 算一段峰值滤波器的系数，返回 `[b0,b1,b2,a1,a2]`
 /// （已除以 a0，逐样本循环里不用再除）
-fn peaking_biquad(freq_hz: f32, sample_rate: f32, gain_db: f32, q: f32) -> [f32; 5] {
+pub(crate) fn peaking_biquad(freq_hz: f32, sample_rate: f32, gain_db: f32, q: f32) -> [f32; 5] {
     let a = 10f32.powf(gain_db / 40.0);
     let omega = 2.0 * PI * (freq_hz / sample_rate);
     let sin_w = omega.sin();
@@ -48,12 +51,11 @@ fn peaking_biquad(freq_hz: f32, sample_rate: f32, gain_db: f32, q: f32) -> [f32;
     [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0]
 }
 
-/// 整条级联在可听频段上的线性峰值增益。
+/// 粉红噪声（功率谱 ∝ 1/f，每倍频程等能量）激励下整条级联的 RMS 增益。
 ///
-/// 每个双二阶的幅度在单位圆上求值再相乘，扫 1024 个 20 Hz–20 kHz（或略低于
-/// 奈奎斯特）对数等距点，外加各段中心频率（单独提升时峰正落在那里）。
-/// 用 f64 算：只在设置或采样率变化时跑一次，不在逐样本路径上。
-fn cascade_peak(coeffs: &[[f32; 5]; BAND_COUNT], sample_rate: f32) -> f32 {
+/// 对数等距扫 1024 个点就是对数域功率平均（等能量/倍频程）的离散化：
+/// `rms_gain = sqrt(mean(|H(f)|²))`。用 f64 算，只在改预设/采样率时跑一次。
+fn pink_rms_gain(coeffs: &[[f32; 5]; BAND_COUNT], sample_rate: f32) -> f32 {
     let rate = f64::from(sample_rate);
     if rate <= 0.0 {
         return 1.0;
@@ -61,49 +63,38 @@ fn cascade_peak(coeffs: &[[f32; 5]; BAND_COUNT], sample_rate: f32) -> f32 {
     let top = 20_000.0_f64.min(rate * 0.49);
     let low = 20.0_f64.min(top);
     const POINTS: usize = 1024;
-    let sweep = (0..POINTS).map(|i| low * (top / low).powf(i as f64 / (POINTS - 1) as f64));
-    let centres = BAND_FREQS
-        .iter()
-        .map(|&f| f64::from(f))
-        .filter(|&f| f < rate * 0.5);
-    let mut peak = 0.0_f64;
-    for freq in sweep.chain(centres) {
+    let mut sum_p = 0.0_f64;
+    for i in 0..POINTS {
+        let freq = low * (top / low).powf(i as f64 / (POINTS - 1) as f64);
         let w = 2.0 * std::f64::consts::PI * freq / rate;
         let (c1, s1) = (w.cos(), w.sin());
         let (c2, s2) = ((2.0 * w).cos(), (2.0 * w).sin());
-        let mut gain = 1.0_f64;
+        let mut p = 1.0_f64;
         for c in coeffs {
             let [b0, b1, b2, a1, a2] = c.map(f64::from);
             let num_re = b0 + b1 * c1 + b2 * c2;
             let num_im = -(b1 * s1 + b2 * s2);
             let den_re = 1.0 + a1 * c1 + a2 * c2;
             let den_im = -(a1 * s1 + a2 * s2);
-            gain *=
-                ((num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im)).sqrt();
+            p *= (num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im);
         }
-        peak = peak.max(gain);
+        sum_p += p;
     }
-    peak as f32
+    (sum_p / POINTS as f64).sqrt() as f32
 }
 
-/// 瞬态余量：额外 −1 dB。
+/// EQ 阶段整体线性增益因子：使 EQ 前后的平均响度（RMS）尽量保持一致。
 ///
-/// 响应峰值约束的是稳态信号，不是瞬态 —— 滤波器在陡峭的满刻度方波上会过冲。
-/// 实测最坏情况（15 kHz +12 dB 输入 `[1,-1,-1,1,…]`）比响应峰值再高 0.9 dB。
-/// 用严格上界（冲激响应之和）会让每个提升设置多花 2–4 dB，而音乐里没有那种波形，
-/// 所以按实测最坏情况留余量，链路末端的 clamp 作为兜底。
-const TRANSIENT_MARGIN: f32 = 0.891_250_9;
-
-/// 让级联峰值不超过 1 的预衰减：提升时 `1/peak` 再乘瞬态余量；
-/// 只衰减或全平时**精确返回 1.0**
-fn headroom_preamp(coeffs: &[[f32; 5]; BAND_COUNT], sample_rate: f32) -> f32 {
-    let peak = cascade_peak(coeffs, sample_rate);
-    // 平坦链在浮点下会算出比 1.0 高一点点；0.01 dB 以内都当作没有提升
-    if peak > 1.001 {
-        TRANSIENT_MARGIN / peak
-    } else {
-        1.0
+/// 乘以 `1 / pink_rms_gain`，并限制在 `[0.35, 2.0]`（-9.1dB ~ +6dB）：
+/// - 提升型预设（低音/摇滚等）因子在 0.5~0.8（只轻度收 2~5dB，而不是旧版的 10~12dB）；
+/// - 衰减低频/中频的预设因子略大于 1（补偿被削掉的能量），由末端软限幅兜底；
+/// - 全平（0.2% 容差内）精确返回 `1.0`。
+fn eq_gain_scale(coeffs: &[[f32; 5]; BAND_COUNT], sample_rate: f32) -> f32 {
+    let rms_gain = pink_rms_gain(coeffs, sample_rate);
+    if (rms_gain - 1.0).abs() < 0.002 {
+        return 1.0;
     }
+    (1.0 / rms_gain.max(1e-3)).clamp(0.35, 2.0)
 }
 
 /// 按一个增益在帧内线性铺开缩放交错缓冲，同一帧的各声道增益相同。
@@ -178,6 +169,7 @@ impl EqShared {
         self.enabled.load(Ordering::Acquire)
     }
 
+#[cfg(test)]
     pub fn set_band_db(&self, index: usize, gain_db: f32) {
         if index >= BAND_COUNT {
             return;
@@ -197,8 +189,8 @@ impl EqShared {
     }
 
     pub fn set_all_bands_db(&self, gains: &[f32]) {
-        for (i, g) in gains.iter().take(BAND_COUNT).enumerate() {
-            let clamped = g.clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
+        for i in 0..BAND_COUNT {
+            let clamped = gains.get(i).copied().unwrap_or(0.0).clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
             let stored = (clamped * 10.0).round() as i16;
             self.bands_db_x10[i].store(stored, Ordering::Release);
         }
@@ -224,6 +216,8 @@ pub struct EqProcessor {
     cached_rate: f32,
     /// 滤波器前面那个线性增益，让级联峰值不超过 1
     preamp: f32,
+    /// 上一缓冲是否处于旁路（首次进入旁路时清滤波器状态，避免重开带旧尾巴）
+    bypassed: bool,
     /// 新设置要求的增益。**下降立刻生效，回升跨一个缓冲**：
     /// 新的提升从下一个样本就起作用，压住它的衰减也必须同步；
     /// 而把衰减还回去可以慢一点，几个 dB 的跳变会被听成咔哒声。
@@ -238,6 +232,7 @@ impl EqProcessor {
             cached_rate: 0.0,
             preamp: 1.0,
             preamp_target: 1.0,
+            bypassed: false,
         }
     }
 
@@ -250,8 +245,9 @@ impl EqProcessor {
         }
     }
 
-    /// 当前预衰减（线性），给界面显示用
-    pub fn preamp(&self) -> f32 {
+#[cfg(test)]
+    /// 当前 EQ 整体增益因子（线性，响度平衡系数）
+    pub fn preamp_target_gain(&self) -> f32 {
         self.preamp_target
     }
 
@@ -260,7 +256,7 @@ impl EqProcessor {
         for (i, &freq) in BAND_FREQS.iter().enumerate() {
             self.coeffs[i] = peaking_biquad(freq, sample_rate, bands[i], BAND_Q);
         }
-        self.preamp_target = headroom_preamp(&self.coeffs, sample_rate);
+        self.preamp_target = eq_gain_scale(&self.coeffs, sample_rate);
         self.cached_rate = sample_rate;
     }
 
@@ -272,7 +268,18 @@ impl EqProcessor {
         sample_rate: f32,
         shared: &EqShared,
     ) {
-        if !shared.is_enabled() || channels == 0 || buf.is_empty() {
+        if !shared.is_enabled() {
+            // 旁路时信号增益是 1.0；清掉旧滤波器状态，下次开启不带旧尾巴。
+            if !self.bypassed {
+                self.reset_states();
+                self.bypassed = true;
+            }
+            self.preamp = 1.0;
+            self.preamp_target = 1.0;
+            return;
+        }
+        self.bypassed = false;
+        if channels == 0 || buf.is_empty() {
             return;
         }
         let dirty = shared.dirty.swap(false, Ordering::AcqRel);
@@ -336,29 +343,53 @@ mod tests {
     }
 
     #[test]
-    fn preamp_keeps_boost_under_full_scale() {
+    fn extreme_boost_gain_factor_is_bounded_and_limiter_catches_peaks() {
         let mut proc = EqProcessor::new();
         let shared = EqShared::new();
         shared.set_enabled(true);
         shared.set_all_bands_db(&[12.0; BAND_COUNT]);
-        // 处理一段直流 0.99，任何一点过冲都会被最后的 clamp 变成削波
         let mut buf = vec![0.99f32; 4800];
         proc.process(&mut buf, 2, 48_000.0, &shared);
-        let peak = buf.iter().fold(0.0f32, |a, b| a.max(b.abs()));
-        assert!(peak <= 1.0, "peak {peak}");
-        // 预衰减必须真的加上了（全段 +12 dB 时应该明显小于 1）
-        assert!(proc.preamp() < 0.95, "preamp {}", proc.preamp());
+        assert!(proc.preamp_target_gain() < 1.0 && proc.preamp_target_gain() >= 0.35, "scale {}", proc.preamp_target_gain());
+        // EQ + 末端软限幅后：满刻度激励也绝不超 1.0
+        let mut sine: Vec<f32> = (0..48000)
+            .flat_map(|i| {
+                let s = (2.0 * std::f32::consts::PI * 100.0 * i as f32 / 48_000.0).sin();
+                [s, s]
+            })
+            .collect();
+        let shared2 = EqShared::new();
+        shared2.set_enabled(true);
+        shared2.set_all_bands_db(&[12.0, 9.0, 3.0, 0.0, 0.0, 6.0]);
+        let mut p2 = EqProcessor::new();
+        p2.process(&mut sine, 2, 48_000.0, &shared2);
+        crate::audio::limiter::apply_soft_limiter(&mut sine);
+        assert!(sine.iter().all(|x| x.abs() < 1.0), "软限幅后仍出现过满刻度");
     }
 
     #[test]
-    fn cut_only_has_no_preamp() {
+    fn cut_curve_gets_bounded_loudness_makeup() {
         let shared = EqShared::new();
         shared.set_enabled(true);
-        shared.set_all_bands_db(&[-12.0; BAND_COUNT]);
+        shared.set_all_bands_db(&[-12.0, -12.0, 0.0, 0.0, 0.0, 0.0]);
         let mut proc = EqProcessor::new();
         let mut buf = vec![0.5f32; 64];
         proc.process(&mut buf, 2, 48_000.0, &shared);
-        assert_eq!(proc.preamp(), 1.0);
+        let s = proc.preamp_target_gain();
+        assert!(s > 1.0 && s <= 2.0, "削减低频曲线应有有界响度补偿，实际 {s}");
+    }
+
+    #[test]
+    fn bass_boost_preset_scale_is_much_gentler_than_old_12db_preamp() {
+        // 回归用户反馈「切低音增强声音低了差不多一半」：旧预衰减为 -12.13dB（线性 0.247）
+        let mut proc = EqProcessor::new();
+        let shared = EqShared::new();
+        shared.set_enabled(true);
+        shared.set_all_bands_db(&[9.0, 6.0, 1.0, 0.0, 0.0, 3.0]);
+        let mut buf = vec![0.0f32; 64];
+        proc.process(&mut buf, 2, 48_000.0, &shared);
+        let s = proc.preamp_target_gain();
+        assert!(s > 0.45 && s < 0.80, "低音增强 EQ 缩放应温和（约 0.58），实际 {s}");
     }
 
     #[test]

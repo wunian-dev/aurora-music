@@ -375,13 +375,6 @@ fn public_list(st: &Store) -> Vec<Value> {
     st.apis.iter().map(public_entry).collect()
 }
 
-/// 运行用：取原始脚本（已解压）。供后续沙箱取链用。
-pub fn script_of(id: &str) -> Option<String> {
-    let st = store();
-    let entry = st.apis.iter().find(|a| a.get("id").and_then(|v| v.as_str()) == Some(id))?;
-    entry.get("script").and_then(|v| v.as_str()).and_then(decode_script)
-}
-
 /// 列表 + 当前启用 id + 脚本声明的源信息（静态分析）。
 pub fn state_json() -> Value {
     let st = store();
@@ -563,58 +556,6 @@ fn rand3() -> String {
     format!("{:03x}", n & 0xfff)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn load_store_reads_apis_and_active_from_file() {
-        let dir = std::env::temp_dir().join(format!("aurora-src-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let p = dir.join("sources.json");
-        std::fs::write(&p, r#"{"apis":[{"id":"a1","script":"gz_xxx"},{"id":"a2","script":"gz_yyy"}],"activeId":"a2"}"#).unwrap();
-        let st = super::load_store(&p);
-        assert_eq!(st.apis.len(), 2);
-        assert_eq!(st.active_id.as_deref(), Some("a2"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    use super::*;
-
-    #[test]
-    fn parses_header() {
-        let s = "/**\n * @name 测试源\n * @description 描述\n * @version 1.0.0\n * @author xx\n */\nconsole.log(1)";
-        let info = parse_script_info(s).unwrap();
-        assert_eq!(info.get("name").unwrap(), "测试源");
-        assert_eq!(info.get("version").unwrap(), "1.0.0");
-    }
-
-    #[test]
-    fn rejects_without_block_comment() {
-        assert!(parse_script_info("console.log(1)").is_err());
-    }
-
-    #[test]
-    fn roundtrip_compress() {
-        let s = "/** @name x */ 中文脚本内容";
-        let enc = encode_script(s);
-        assert!(enc.starts_with("gz_"));
-        assert_eq!(decode_script(&enc).unwrap(), s);
-    }
-
-    #[test]
-    fn normalize_whitelists() {
-        let raw = json!({
-            "kw": { "name": "酷我", "type": "music", "actions": ["musicUrl", "lyric"], "qualitys": ["128k", "flac", "hires"] },
-            "bad": { "type": "music", "actions": ["musicUrl"], "qualitys": ["128k"] },
-            "local": { "name": "本地", "type": "music", "actions": ["pic", "musicUrl"], "qualitys": [] }
-        });
-        let out = normalize_sources(&raw);
-        assert_eq!(out["kw"]["qualitys"], json!(["128k", "flac"]));
-        assert_eq!(out["kw"]["actions"], json!(["musicUrl"]));
-        assert!(out.get("bad").is_none());
-        assert_eq!(out["local"]["actions"], json!(["musicUrl", "pic"]));
-    }
-}
-
 
 // ---------------------------------------------------------------- 取链（供 download::resolve_track_with 用）
 
@@ -656,29 +597,31 @@ pub fn try_resolve(
         .unwrap_or_default();
 
     // 按 降级链 映射到洛雪音质（flac24bit 只在 lossless 档试）
-    let order = ["flac24bit", "flac", "320k", "128k"];
     let want: Vec<&str> = match preferred {
         crate::download::Quality::Master => vec!["flac24bit", "flac", "320k", "128k"],
         crate::download::Quality::Lossless => vec!["flac", "320k", "128k"],
         crate::download::Quality::High => vec!["320k", "128k"],
-        _ => vec!["128k"],
+        _ => vec![crate::sources::protocol::quality_to_lx(crate::download::Quality::Low)],
     };
-    let _ = order;
     let music_info = crate::sources::music_info_for(source_id, track_id, name, artist, album);
     let mut streams = Vec::new();
     let mut last_err = String::new();
     for q in want {
-        if !qualitys.iter().any(|x| *x == q) {
+        if !qualitys.contains(&q) {
+            continue;
+        }
+        let req_info = json!({ "type": q, "musicInfo": music_info });
+        if let Err(e) = protocol::validate_request(lx_source, "musicUrl", &req_info) {
+            last_err = e;
             continue;
         }
         let req = runtime::ScriptRequest {
             source: lx_source.to_string(),
             action: "musicUrl".to_string(),
-            info: json!({ "type": q, "musicInfo": music_info }),
+            info: req_info,
         };
         match runtime::call(req) {
             Ok(res) => {
-                let _ = &res;
                 match protocol::validate_url(&res.data) {
                     Ok(url) => {
                         let quality = match q {
@@ -687,11 +630,19 @@ pub fn try_resolve(
                             "320k" => crate::download::Quality::High,
                             _ => crate::download::Quality::Standard,
                         };
-                        let ext = match q {
-                            "flac24bit" | "flac" => "flac",
-                            "320k" | "128k" => "mp3",
-                            _ => "mp3",
-                        };
+                        // ext 只是下载前的提示，落盘后魔数才是最终准绳；URL 明确带音频后缀时优先用真实后缀
+                        let url_ext = reqwest::Url::parse(&url)
+                            .ok()
+                            .and_then(|u| u.path_segments().and_then(|mut seg| seg.next_back().map(|s| s.to_string())))
+                            .and_then(|name| name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()))
+                            .filter(|e| matches!(e.as_str(), "flac" | "mp3" | "m4a" | "ogg" | "wav" | "opus" | "ape"));
+                        let ext = url_ext.unwrap_or_else(|| {
+                            match q {
+                                "flac24bit" | "flac" => "flac",
+                                _ => "mp3",
+                            }
+                            .to_string()
+                        });
                         streams.push(crate::download::types::AudioStream {
                             url,
                             quality,
@@ -782,9 +733,7 @@ pub fn try_lyric(
     album: &str,
     file_path: &str,
 ) -> Option<Result<Value, String>> {
-    if active_id().is_none() {
-        return None;
-    }
+    active_id()?;
     let declared = runtime::declared_sources();
     let local = declared.get("local")?;
     let actions = local
@@ -829,9 +778,7 @@ pub fn try_platform_lyric(
     artist: &str,
     album: &str,
 ) -> Option<Result<String, String>> {
-    if active_id().is_none() {
-        return None;
-    }
+    active_id()?;
     let lx_source = match source_id {
         "netease" => "wy",
         "kugou" => "kg",
@@ -881,9 +828,7 @@ pub fn try_pic(
     album: &str,
     file_path: &str,
 ) -> Option<Result<String, String>> {
-    if active_id().is_none() {
-        return None;
-    }
+    active_id()?;
     let declared = runtime::declared_sources();
     let local = declared.get("local")?;
     let actions = local
@@ -915,64 +860,12 @@ pub fn try_pic(
 }
 
 
-/// `local` 源取链：脚本返回本地文件的播放 URL（如 http 代理或本地 http 服务地址）。
-/// 仅当声明 `local` 且 action 含 `musicUrl` 时可用；返回单档流。
-pub fn try_local_music_url(
-    name: &str,
-    artist: &str,
-    album: &str,
-    file_path: &str,
-) -> Option<Result<Vec<crate::download::types::AudioStream>, String>> {
-    if active_id().is_none() {
-        return None;
-    }
-    let declared = runtime::declared_sources();
-    let local = declared.get("local")?;
-    let actions = local
-        .get("actions")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>())
-        .unwrap_or_default();
-    if !actions.contains(&"musicUrl") {
-        return None;
-    }
-    let music_info = json!({
-        "id": file_path,
-        "name": name,
-        "singer": artist,
-        "album": album,
-        "title": name,
-        "artist": artist,
-        "file": file_path,
-    });
-    let req = runtime::ScriptRequest {
-        source: "local".into(),
-        action: "musicUrl".into(),
-        info: json!({ "type": null, "musicInfo": music_info }),
-    };
-    Some(match runtime::call(req) {
-        Ok(res) => match protocol::validate_url(&res.data) {
-            Ok(url) => Ok(vec![crate::download::types::AudioStream {
-                url,
-                quality: crate::download::Quality::Lossless,
-                ext: String::new(),
-                referer: String::new(),
-                ua: crate::download::http::UA_PC.to_string(),
-            }]),
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(e),
-    })
-}
-
 /// 自定义音源能给某平台提供的音质档（内部 Quality），用于搜索结果里「可用音质/可下载」展示。
 /// 仅当启用了音源、且脚本 `inited` 声明了该平台时返回。
 /// 映射：flac24bit→Master、flac→Lossless、320k→High、128k→Standard。
 pub fn declared_qualities_for(source_id: &str) -> Option<Vec<crate::download::Quality>> {
     use crate::download::Quality;
-    if active_id().is_none() {
-        return None;
-    }
+    active_id()?;
     let lx_source = match source_id {
         "netease" => "wy",
         "kugou" => "kg",
@@ -1004,6 +897,58 @@ pub fn declared_qualities_for(source_id: &str) -> Option<Vec<crate::download::Qu
         None
     } else {
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn load_store_reads_apis_and_active_from_file() {
+        let dir = std::env::temp_dir().join(format!("aurora-src-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("sources.json");
+        std::fs::write(&p, r#"{"apis":[{"id":"a1","script":"gz_xxx"},{"id":"a2","script":"gz_yyy"}],"activeId":"a2"}"#).unwrap();
+        let st = super::load_store(&p);
+        assert_eq!(st.apis.len(), 2);
+        assert_eq!(st.active_id.as_deref(), Some("a2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use super::*;
+
+    #[test]
+    fn parses_header() {
+        let s = "/**\n * @name 测试源\n * @description 描述\n * @version 1.0.0\n * @author xx\n */\nconsole.log(1)";
+        let info = parse_script_info(s).unwrap();
+        assert_eq!(info.get("name").unwrap(), "测试源");
+        assert_eq!(info.get("version").unwrap(), "1.0.0");
+    }
+
+    #[test]
+    fn rejects_without_block_comment() {
+        assert!(parse_script_info("console.log(1)").is_err());
+    }
+
+    #[test]
+    fn roundtrip_compress() {
+        let s = "/** @name x */ 中文脚本内容";
+        let enc = encode_script(s);
+        assert!(enc.starts_with("gz_"));
+        assert_eq!(decode_script(&enc).unwrap(), s);
+    }
+
+    #[test]
+    fn normalize_whitelists() {
+        let raw = json!({
+            "kw": { "name": "酷我", "type": "music", "actions": ["musicUrl", "lyric"], "qualitys": ["128k", "flac", "hires"] },
+            "bad": { "type": "music", "actions": ["musicUrl"], "qualitys": ["128k"] },
+            "local": { "name": "本地", "type": "music", "actions": ["pic", "musicUrl"], "qualitys": [] }
+        });
+        let out = normalize_sources(&raw);
+        assert_eq!(out["kw"]["qualitys"], json!(["128k", "flac"]));
+        assert_eq!(out["kw"]["actions"], json!(["musicUrl"]));
+        assert!(out.get("bad").is_none());
+        assert_eq!(out["local"]["actions"], json!(["musicUrl", "pic"]));
     }
 }
 

@@ -133,7 +133,11 @@ export function SourcesPanel() {
       setMsg("");
       try {
         await api.sourcesRemove([item.id]);
-        if (state?.activeId === item.id) await syncActiveRuntime(null);
+        if (state?.activeId === item.id) {
+          // 后端删除当前启用音源时可能自动切到另一个启用源，读最新 activeId 再同步沙箱
+          const latest = await api.sourcesList();
+          await syncActiveRuntime(latest.activeId ?? null);
+        }
         setMsg(`已删除「${item.name}」的副本（原文件未动）`);
         setConfirmDelete(null);
         load();
@@ -143,7 +147,7 @@ export function SourcesPanel() {
         setBusy(false);
       }
     },
-    [load]
+    [load, state?.activeId]
   );
 
   const apis = state?.apis ?? [];
@@ -214,12 +218,17 @@ export function SourcesPanel() {
         </p>
       )}
 
-      {msg && (
-        <p className="flex items-start gap-1.5 text-[10.5px] text-ink-2">
-          <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-[#11A67F]" />
-          {msg}
-        </p>
-      )}
+      {msg && (() => {
+        const isErr = /失败|错误|异常|不可用|拒绝|无效/.test(msg);
+        return (
+          <p className={`flex items-start gap-1.5 text-[10.5px] ${isErr ? "text-[#B71F35]" : "text-ink-2"}`}>
+            {isErr
+              ? <AlertTriangle size={12} className="mt-0.5 shrink-0 text-[#D43B48]" />
+              : <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-[#11A67F]" />}
+            {msg}
+          </p>
+        );
+      })()}
 
       {/* ---------- 列表 ---------- */}
       {apis.length === 0 ? (

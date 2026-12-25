@@ -177,7 +177,7 @@ pub fn extract_url(text: &str) -> Option<String> {
     let re = regex::Regex::new(r#"https?://[^\s，。、；）)"'\"<>]+"#).ok()?;
     re.find(text).map(|m| {
         m.as_str()
-            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+            .trim_end_matches(['.', ',', ';', ':', '!', '?'])
             .to_string()
     })
 }

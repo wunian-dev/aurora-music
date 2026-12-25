@@ -4,7 +4,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Minus, Plus, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { LyricLine } from "@/lib/types";
-import { accentTheme, applyAccent } from "@/lib/theme";
+import { applyAccent } from "@/lib/theme";
 import { api } from "@/lib/api";
 
 interface StyleState {
@@ -150,7 +150,7 @@ export function LyricsWindow() {
   const [artist, setArtist] = useState("");
   const [index, setIndex] = useState(-1);
   const [playing, setPlaying] = useState(false);
-  const [hover, setHover] = useState(false);
+  const [, setHover] = useState(false);
   /**
    * 控制按钮 + 边界轮廓是否显示。
    *
@@ -160,6 +160,7 @@ export function LyricsWindow() {
    */
   const [pointerInside, setPointerInside] = useState(false);
   const leaveTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
   /** 每「醒来」一次 +1，用来重新量一次宽度（字号/歌词没变时也要量） */
   const [measureTick, setMeasureTick] = useState(0);
   const [style, setStyle] = useState<StyleState>({
@@ -308,6 +309,7 @@ export function LyricsWindow() {
   // rAF 每帧算一次（约 16.7ms），位置是连续变化的，扫色就顺了。
   useEffect(() => {
     let raf = 0;
+    let lastPaintKey = "";
     const frame = () => {
       raf = requestAnimationFrame(frame);
       const a = anchorRef.current;
@@ -317,36 +319,50 @@ export function LyricsWindow() {
       // 播放中才外推；暂停时位置冻结在锚点值
       const pos = a.playing ? a.position + (performance.now() - a.at) : a.position;
 
-      // **自己从外推位置反查当前行**，不依赖推送来的 index。
-      // 推送的 index 同样受 100ms 节流，换行会晚一点，而且和扫色进度
-      // 来自不同时刻，会出现"上一行还没扫完就被换掉"的突兀感。
       let i = -1;
       for (let k = 0; k < all.length; k++) {
         if (all[k].timeMs <= pos) i = k;
         else break;
       }
       if (i < 0) return;
-      // 行号变了要同步给 React（换行才 setState，不是每帧）
       if (i !== indexRef.current) {
         indexRef.current = i;
+        lastPaintKey = "";
         setIndex(i);
         return; // 这一帧 DOM 还没换好，下一帧再画
       }
 
       const start = all[i].timeMs;
       const end = all[i + 1]?.timeMs ?? start + 4500;
-      const ratio =
-        end > start ? Math.min(1, Math.max(0, (pos - start) / (end - start))) : 0;
+      const lineRatio = end > start ? Math.min(1, Math.max(0, (pos - start) / (end - start))) : 0;
 
       const chars = [...(all[i].text ?? "")];
-      // 行变短时清掉上一行残留引用
+      const wt = all[i].wordTimes;
+      let ratio = lineRatio;
+      // 增强 LRC：优先按逐字时间计算整行扫色比例（下标与 chars 的码点下标一致）
+      if (Array.isArray(wt) && wt.length >= chars.length && chars.length > 0) {
+        const rel = Math.max(0, pos - start);
+        let ci = 0;
+        for (let k = 0; k < chars.length; k++) {
+          if (Number(wt[k]) <= rel) ci = k;
+          else break;
+        }
+        const cStart = Number(wt[ci] ?? 0);
+        const nextT = ci + 1 < wt.length ? Number(wt[ci + 1]) : NaN;
+        const cEnd = Number.isFinite(nextT) && nextT > cStart ? nextT : Math.max(cStart + 200, end - start);
+        const t = cEnd > cStart ? Math.min(1, Math.max(0, (rel - cStart) / (cEnd - cStart))) : 1;
+        ratio = Math.min(1, Math.max(0, (ci + t) / chars.length));
+      }
+
+      // 暂停时位置不变且宽度未重排：跳过 DOM 扫描与 offsetWidth 强制布局
+      const paintKey = `${i}|${ratio.toFixed(4)}|${chars.length}`;
+      if (!a.playing && paintKey === lastPaintKey) return;
+      lastPaintKey = paintKey;
+
       for (const key of Object.keys(charRefs.current)) {
         if (Number(key) >= chars.length) delete charRefs.current[key];
       }
 
-      // 按**真实字宽**量出整行宽度，再给每个字标注它在整行里的区间。
-      // 整行只写一次进度 --p；每个字用 --cs/--ce 把整行渐变对齐到自己身上，
-      // 这样扫色是"一整条渐变在字上滑过"，而不是每个字各扫各的（后者就是色斑来源）。
       const els: (HTMLSpanElement | null)[] = [];
       const widths: number[] = [];
       let total = 0;
@@ -357,8 +373,6 @@ export function LyricsWindow() {
         widths.push(w);
         total += w;
       }
-      // total 为 0 说明 DOM 还没换好（换行瞬间旧节点已移除、新节点未挂载），
-      // 这一帧跳过，下一帧自然就有了。
       if (!(total > 0)) return;
       const pct = `${(ratio * 100).toFixed(2)}%`;
       let acc = 0;
@@ -370,7 +384,6 @@ export function LyricsWindow() {
           continue;
         }
         el.style.setProperty("--w", `${total}px`);
-        // 整行渐变按整行宽度铺，把这个字起点对齐到自己的位置 → 负的像素位移
         el.style.setProperty("--bx", `${-acc}px`);
         el.style.setProperty("--p", pct);
         acc += w;
@@ -389,7 +402,10 @@ export function LyricsWindow() {
   // 量出这首歌所有歌词里最宽的那句，加上两侧内边距就是窗口宽度。
   // 再夹在 [MIN_W, MAX_W] 之间 —— 超过上限的极长句子仍然 truncate，
   // 但不能让窗口撑满整个屏幕。
+  const sizeSeqRef = useRef(0);
+  const lastGeoSaveKey = useRef("");
   useEffect(() => {
+    const seq = ++sizeSeqRef.current;
     const win = getCurrentWindow();
     const PAD_X = 56;        // 左右各 28px（px-7）
     // 下限跟着字号走：短句（"马练啊马练"）如果窗口跟着缩成一条，
@@ -450,26 +466,33 @@ export function LyricsWindow() {
     //
     //    做法：先读当前 outerPosition（左上角）与 outerSize，
     //    算出 right = x + oldW，然后新 x = right - newW。
+    const geoKey = `${style.fontSize}:${measureTick}`;
+    const shouldSaveGeo = lastGeoSaveKey.current !== geoKey;
     void (async () => {
       try {
         const visible = await win.isVisible().catch(() => false);
+        if (seq !== sizeSeqRef.current) return;
         const scale = await win.scaleFactor().catch(() => 1);
         const s = scale || 1;
 
         if (visible) {
           const pos = await win.outerPosition().catch(() => null);
           const old = await win.outerSize().catch(() => null);
+          if (seq !== sizeSeqRef.current) return;
           if (pos && old) {
             const rightLogical = pos.x / s + old.width / s;
             const newX = Math.round(rightLogical - w);
             const newY = Math.round(pos.y / s);
             await win.setPosition(new LogicalPosition(newX, newY));
+            if (seq !== sizeSeqRef.current) return;
           }
         }
 
         await win.setSize(new LogicalSize(w, h));
+        if (seq !== sizeSeqRef.current) return;
 
-        if (!visible) return;
+        if (!visible || !shouldSaveGeo) return;
+        lastGeoSaveKey.current = geoKey;
         const pos2 = await win.outerPosition().catch(() => null);
         const lx = pos2 ? Math.round(pos2.x / s) : 0;
         const ly = pos2 ? Math.round(pos2.y / s) : 0;
@@ -507,7 +530,8 @@ export function LyricsWindow() {
    *    退出前 flush 也会带上它。
    */
   const persistSetting = (key: string, value: unknown) => {
-    void api.setSetting(key, value).catch(() => {});
+    // 单一路径：交给主窗 settings store（更新内存 values + 防抖落盘），
+    // 不再这里直接 api.setSetting 一次 + 主窗 settings.set 再写一次（两次 fsync）
     void emitTo("main", "lyric-setting", { key, value }).catch(() => {});
   };
 
@@ -520,10 +544,8 @@ export function LyricsWindow() {
     persistSetting("lyricOpacity", next);
   };
 
-  const theme = accentTheme(style.accent);
 
   const hasLines = lines.length > 0;
-  const fallback = title || artist;
 
   // ---------- 两行交替 ----------
   //
@@ -534,7 +556,7 @@ export function LyricsWindow() {
   // 当前正在唱的那一行做扫色；另一个槽位显示**下一句**（已铺好、等它开始）。
   // 唱完换行时两个槽位的内容各自顺势更新，看起来就是"上一句变下一句"。
   const curIdx = Math.max(0, index);
-  const curText = (hasLines ? lines[curIdx]?.text : "")?.trim() || "♪";
+  const curText = (hasLines ? lines[curIdx]?.text : "")?.trim() || [title, artist].filter(Boolean).join(" · ") || "♪";
   const nextIdx = curIdx + 1;
   const nextRaw = hasLines ? (lines[nextIdx]?.text ?? "").trim() : "";
 

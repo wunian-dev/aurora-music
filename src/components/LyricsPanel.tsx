@@ -3,7 +3,6 @@ import { useEffect, useRef } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api } from "@/lib/api";
 import type { EnergyEnvelope } from "@/lib/types";
-import { engine } from "@/lib/audio";
 import { useLocalCover } from "@/lib/cover";
 import { native } from "@/lib/native";
 import { FluidBackdrop } from "./FluidBackdrop";
@@ -28,6 +27,7 @@ import {
   splitCharSpansFromTimes,
 } from "@/lib/karaoke";
 import { cn } from "@/lib/utils";
+import { resolveMotionFx } from "@/lib/lyricFx";
 
 /**
  * 歌词字号三档。
@@ -47,13 +47,19 @@ const FONT_STEPS = [
  *   fade      2 · 唱过累加淡出（唱完先保持、再渐隐）
  *   base      3 · 当前行精致底座（竖条 + 内阴影 + 内边框）
  *   entrance  7 · 逐字入场（新行每个字错峰淡入上浮）
+ *   held        · 长音涟漪（与逐字入场互斥：CSS 入场动画保持态会盖掉涟漪的 transform）
  */
 function readFx(settings: ReturnType<typeof useSettings.getState>) {
+  const motion = resolveMotionFx(
+    settings.get("lyricFxEntrance", true),
+    settings.get("lyricFxHeld", true)
+  );
   return {
     glow: Boolean(settings.get("lyricFxGlow", true)),
     fade: Boolean(settings.get("lyricFxFade", true)),
     base: Boolean(settings.get("lyricFxBase", true)),
-    entrance: Boolean(settings.get("lyricFxEntrance", true)),
+    entrance: motion.entrance,
+    held: motion.held,
   };
 }
 
@@ -68,7 +74,6 @@ export function LyricsPanel({ className }: { className?: string }) {
   const lyricStatic = usePlayer((s) => s.lyricStatic);
   const seek = usePlayer((s) => s.seek);
   const playing = usePlayer((s) => s.playing);
-  const attachLyric = useApp((s) => s.attachLyric);
   const settings = useSettings();
   /**
    * 流体背景的取色源：当前歌曲封面。
@@ -90,7 +95,7 @@ export function LyricsPanel({ className }: { className?: string }) {
   fxRef.current = fx;
   // 长音涟漪阈值：在设置页可调，这里夹紧到安全范围，
   // 防止别人手改配置文件塞进 0 或 99999 导致"每字都抬"或"永不触发"。
-  const heldThreshold = Math.min(
+  const heldThresholdValue = Math.min(
     HELD_THRESHOLD_MAX,
     Math.max(
       HELD_THRESHOLD_MIN,
@@ -98,6 +103,8 @@ export function LyricsPanel({ className }: { className?: string }) {
         HELD_THRESHOLD_DEFAULT
     )
   );
+  const heldThresholdRef = useRef(heldThresholdValue);
+  heldThresholdRef.current = heldThresholdValue;
 
   const listRef = useRef<HTMLDivElement>(null);
   const listInnerRef = useRef<HTMLDivElement>(null);
@@ -228,13 +235,16 @@ export function LyricsPanel({ className }: { className?: string }) {
         // 现在逐字时间已知（增强 LRC），直接看每个字自己的长度。
         // 只要有真实 span（逐字时间或能量检测）就用 span 判定；
         // 只有最原始的平分估算才退到旧的整行平均公式。
-        const heldList =
-          hasWordTimes || envelopeRef.current
-            ? heldAnimationFromSpans(lineText, spans, lineDur, heldThreshold)
-            : heldAnimation(lineText, lineDur);
-        // 建 Map：每帧对每个字做 find 太浪费，字多的时候会卡
-        const heldMap = heldList
-          ? new Map(heldList.map((a) => [a.charIndex, a]))
+        // 长音涟漪关闭（例如开着逐字入场）时直接跳过计算，省掉每帧 Map 分配
+        const heldMap = fxRef.current.held
+          ? (() => {
+              const heldList =
+                hasWordTimes || envelopeRef.current
+                  ? heldAnimationFromSpans(lineText, spans, lineDur, heldThresholdRef.current)
+                  : heldAnimation(lineText, lineDur, heldThresholdRef.current);
+              // 建 Map：每帧对每个字做 find 太浪费，字多的时候会卡
+              return heldList ? new Map(heldList.map((a) => [a.charIndex, a])) : null;
+            })()
           : null;
 
         // ---- 唱完后的「保持 → 淡出」：用行级 CSS 变量驱动已唱行的透明度。
@@ -277,8 +287,11 @@ export function LyricsPanel({ className }: { className?: string }) {
             glowAmt = Math.sin(Math.PI * r); // 0→1→0
           }
 
-          // 涟漪：只对"唱出来的字"生效
+          // 涟漪：只对"唱出来的字"生效（heldMap 只在 held 开启时存在）
           const anim = heldMap?.get(ci);
+          let nextTransform = "";
+          let nextOpacity = "";
+          let nextFilter = "";
           if (anim) {
             const { durationMs, delayMs } = heldLetterTiming(
               anim.index,
@@ -294,24 +307,22 @@ export function LyricsPanel({ className }: { className?: string }) {
             );
             // 抬升曲线：正弦拱形，中段最高
             const lift = Math.sin(Math.PI * t) * anim.strength;
-            el.style.transform = `translateY(${(-5 * lift).toFixed(2)}px) scale(${(1 + 0.07 * lift).toFixed(3)})`;
-            el.style.opacity = String(1 - 0.18 * lift);
+            nextTransform = `translateY(${(-5 * lift).toFixed(2)}px) scale(${(1 + 0.07 * lift).toFixed(3)})`;
+            nextOpacity = String(1 - 0.18 * lift);
             const bright = 1 + 0.35 * lift;
-            el.style.filter =
-              lift > 0.02
-                ? `drop-shadow(0 0 ${(6 * lift).toFixed(1)}px rgba(255,255,255,0.55)) brightness(${bright.toFixed(2)})`
-                : "";
+            if (lift > 0.02) {
+              nextFilter = `drop-shadow(0 0 ${(6 * lift).toFixed(1)}px rgba(255,255,255,0.55)) brightness(${bright.toFixed(2)})`;
+            }
           } else if (glowAmt > 0.02) {
-            el.style.filter = `drop-shadow(0 0 ${(4 * glowAmt).toFixed(1)}px rgba(255,255,255,${
-              (0.5 * glowAmt).toFixed(2)
-            }))`;
-            el.style.transform = "";
-            el.style.opacity = "";
-          } else if (el.style.filter) {
-            el.style.filter = "";
-            el.style.transform = "";
-            el.style.opacity = "";
+            nextFilter = `drop-shadow(0 0 ${(4 * glowAmt).toFixed(1)}px rgba(255,255,255,${(
+              0.5 * glowAmt
+            ).toFixed(2)})`;
           }
+          // 逐字入场开启时这里 transform/opacity 恒为 ""（内联不干预 CSS 入场动画）；
+          // 从涟漪切到入场/关闭时下一帧立即清掉残留位移，不会卡在偏字上。
+          if (el.style.transform !== nextTransform) el.style.transform = nextTransform;
+          if (el.style.opacity !== nextOpacity) el.style.opacity = nextOpacity;
+          if (el.style.filter !== nextFilter) el.style.filter = nextFilter;
         }
       }
     });
@@ -320,12 +331,15 @@ export function LyricsPanel({ className }: { className?: string }) {
 
   const pickLyric = async () => {
     if (!song) return;
-    const picked = await openDialog({
-      multiple: false,
-      filters: [{ name: "歌词文件", extensions: ["lrc", "srt", "LRC", "SRT"] }],
-    });
-    if (typeof picked === "string") {
-      await attachLyric(song.id, picked);
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [{ name: "歌词文件", extensions: ["lrc", "srt", "LRC", "SRT"] }],
+      });
+      if (typeof picked !== "string") return;
+      await useApp.getState().attachLyric(song.id, picked);
+    } catch (e) {
+      toast.error(`关联歌词失败：${e instanceof Error ? e.message : String(e)}`);
     }
   };
 

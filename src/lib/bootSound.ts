@@ -208,12 +208,13 @@ export function playBootSound(src: string, volume = 1): BootSoundHandle {
 
     const fallbackFade = () => {
       const steps = 16;
-      const stepMs = (duration * 1000) / steps;
+      const stepMs = Math.max(16, (duration * 1000) / steps);
+      const startVol = el.volume;
       let i = 0;
       const timer = window.setInterval(() => {
         i++;
         try {
-          el.volume = Math.max(0, 1 - i / steps);
+          el.volume = Math.max(0, startVol * (1 - i / steps));
         } catch {
           /* 忽略 */
         }
@@ -233,18 +234,22 @@ export function playBootSound(src: string, volume = 1): BootSoundHandle {
         return;
       }
       ctx = new Ctor();
-      if (ctx.state === "suspended") void ctx.resume().catch(() => {});
-
-      gain = ctx.createGain();
-      // 从**当前**音量开始降，因为可能还停在 0（设置未读到就被关掉）
-      gain.gain.setValueAtTime(el.volume, ctx.currentTime);
-      gain.gain.linearRampToValueAtTime(0.0001, ctx.currentTime + duration);
-
-      source = ctx.createMediaElementSource(el);
-      source.connect(gain);
-      gain.connect(ctx.destination);
-
-      window.setTimeout(cleanup, duration * 1000 + 80);
+      const c = ctx;
+      void (async () => {
+        try {
+          if (c.state === "suspended") await c.resume();
+        } catch {
+          // resume 被拦截则按当前时钟排淡出（cleanup 定时兜底）
+        }
+        if (ctx !== c || c.state === "closed") return;
+        gain = c.createGain();
+        gain.gain.setValueAtTime(el.volume, c.currentTime);
+        gain.gain.linearRampToValueAtTime(0.0001, c.currentTime + duration);
+        source = c.createMediaElementSource(el);
+        source.connect(gain);
+        gain.connect(c.destination);
+        window.setTimeout(cleanup, duration * 1000 + 80);
+      })();
     } catch (e) {
       console.warn("[bootSound] Web Audio 淡出不可用，回落原生音量", e);
       fallbackFade();

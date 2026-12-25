@@ -153,6 +153,12 @@ pub struct FlacInfo {
 }
 
 impl FlacInfo {
+#[cfg(test)]
+    /// 是不是 Hi-Res（> 48kHz 或 > 16bit）
+    pub fn is_hires(&self) -> bool {
+        self.sample_rate > 48_000 || self.bits_per_sample > 16
+    }
+
     /// 时长（毫秒）。采样率或总样本为 0 时返回 `None`。
     pub fn duration_ms(&self) -> Option<u64> {
         if self.sample_rate == 0 || self.total_samples == 0 {
@@ -162,10 +168,6 @@ impl FlacInfo {
         Some(ms)
     }
 
-    /// 是不是 Hi-Res（> 48kHz 或 > 16bit）
-    pub fn is_hires(&self) -> bool {
-        self.sample_rate > 48_000 || self.bits_per_sample > 16
-    }
 }
 
 /// 解析 FLAC `STREAMINFO`。
@@ -232,12 +234,6 @@ pub fn parse_flac_streaminfo(path: &Path) -> Option<FlacInfo> {
         bits_per_sample,
         total_samples,
     })
-}
-
-/// 只读文件头判断「这个 flac 是不是真的 flac」（防魔数被伪造的极端情况，
-/// 也顺带确认 STREAMINFO 块存在）。
-pub fn is_real_flac(path: &Path) -> bool {
-    parse_flac_streaminfo(path).is_some()
 }
 
 /// 取文件时长（毫秒）。优先 STREAMINFO（零成本），
