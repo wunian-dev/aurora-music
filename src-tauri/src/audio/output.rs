@@ -110,11 +110,34 @@ pub fn device_default_rate(device_name: Option<&str>) -> Option<u32> {
 /// 起一个输出线程。`consumer` 是解码线程喂进来的那一端。
 ///
 /// 初始化是**同步**的：设备打不开时错误在返回前就暴露，调用方可以决定要不要回退。
+///
+/// 固定 2880 帧缓冲（60ms@48k）被个别设备拒绝时，调用方应换一份新 ring、
+/// 用 `spawn_output_default` 重试一次（`Engine::start` / `swap_output` 已这样做）。
 pub fn spawn_output(
     consumer: Consumer<f32>,
     flags: Arc<CallbackFlags>,
     device_name: Option<String>,
     requested_rate: Option<u32>,
+) -> Result<OutputHandle, String> {
+    spawn_output_mode(consumer, flags, device_name, requested_rate, true)
+}
+
+/// 同 `spawn_output`，但强制用设备默认缓冲（固定缓冲被设备拒绝时的回退路径）。
+pub fn spawn_output_default(
+    consumer: Consumer<f32>,
+    flags: Arc<CallbackFlags>,
+    device_name: Option<String>,
+    requested_rate: Option<u32>,
+) -> Result<OutputHandle, String> {
+    spawn_output_mode(consumer, flags, device_name, requested_rate, false)
+}
+
+fn spawn_output_mode(
+    consumer: Consumer<f32>,
+    flags: Arc<CallbackFlags>,
+    device_name: Option<String>,
+    requested_rate: Option<u32>,
+    use_fixed_buffer: bool,
 ) -> Result<OutputHandle, String> {
     let host = cpal::default_host();
     let device = match &device_name {
@@ -154,9 +177,17 @@ pub fn spawn_output(
         }
     }
     // 🔴 Win11 共享模式下系统混音器调度抖动更大，默认缓冲（实测 ~2112 槽 ≈ 22ms）
-    //    在打开其他软件瞬间容易被打穿 → 偶发欠载补静音（听感像视频卡顿）。
-    //    共享模式显式给 1920 帧（≈40ms @48k）提升抗抖动余量；建流失败则回退默认。
-    cfg.buffer_size = cpal::BufferSize::Fixed(1920);
+    //    在打开其他软件（抖音电脑版 / 浏览器）瞬间容易被打穿 → 偶发欠载补静音
+    //    （听感像视频卡顿）。
+    //    2026-12-26 实测反馈：40ms（1920 帧）仍不够挡开软件瞬间的 CPU/DPC 尖峰，
+    //    提到 2880 帧（≈60ms @48k）加深抗抖动余量；延迟代价人耳几乎无感。
+    //    个别设备可能拒绝固定缓冲大小 → 调用方回退 `spawn_output_default` 重试
+    //    （见 `Engine::start` / `Engine::swap_output`）。
+    cfg.buffer_size = if use_fixed_buffer {
+        cpal::BufferSize::Fixed(2880)
+    } else {
+        cpal::BufferSize::Default
+    };
 
     let _channels = cfg.channels as usize;
     let frames_served = Arc::new(AtomicU64::new(0));
@@ -166,6 +197,9 @@ pub fn spawn_output(
     let alive = Arc::new(AtomicBool::new(true));
 
     let cb_channels = cfg.channels as usize;
+    // 建流器：`consumer` 走值参数（`build_output_stream` 的回调是 `FnOnce`，
+    // 建流失败时 consumer 随之丢弃）。因此「固定缓冲失败 → 默认缓冲重试」不能
+    // 原地重试，必须由调用方再用新的 ring 调一次 `spawn_output_mode(.., false)`。
     let build = |consumer: Consumer<f32>,
                  alive: Arc<AtomicBool>,
                  flags: Arc<CallbackFlags>,
@@ -279,6 +313,11 @@ pub fn spawn_output(
         }
     };
 
+    // 缓冲探测：设备是否接受「固定 2880 帧」由 cpal 的
+    // `supported_output_configs().with_buffer_size` 语义决定，但 cpal 0.15 没有
+    // 直接的 buffer_size 能力探测接口 —— 最直接的判据是 `default_output_config`
+    // 里的 `buffer_size` 语义（WASAPI 下 cpal 忽略它）。所以不作探测，
+    // 固定缓冲建流失败时返回明确错误让上层兜底（默认模式设备一般都能建流）。
     let stream = build(
         consumer,
         alive.clone(),
@@ -287,7 +326,14 @@ pub fn spawn_output(
         error_count.clone(),
         underrun_count.clone(),
         cfg.buffer_size,
-    )?;
+    )
+    .map_err(|e| {
+        if matches!(cfg.buffer_size, cpal::BufferSize::Fixed(_)) {
+            format!("{e}（固定缓冲 {:?} 被设备拒绝）", cfg.buffer_size)
+        } else {
+            e
+        }
+    })?;
     stream
         .play()
         .map_err(|e| format!("启动输出流失败: {e}"))?;

@@ -225,19 +225,33 @@ impl Engine {
             self.exclusive_engaged.store(false, Ordering::Release);
         }
 
-        let (producer, consumer) = decoder::ring_pair();
-        // 采样率一致 → 解码侧不建重采样器，样本逐位到达输出
-        let output = match output::spawn_output(consumer, self.flags.clone(), device, Some(out_rate)) {
-            Ok(o) => o,
-            Err(err) => {
-                self.exclusive = None;
-                self.output = None;
-                self.decoder = None;
-                self.exclusive_engaged.store(false, Ordering::Release);
-                self.last_requested_rate.store(0, Ordering::Release);
-                decoder::clear_live_state();
-                crate::logger::log(&format!("共享输出启动失败，引擎已清理为停止状态: {err}"));
-                return Err(err);
+        // 采样率一致 → 解码侧不建重采样器，样本逐位到达输出。
+        // 固定 2880 帧缓冲被个别设备拒绝 → 换一份新 ring 用默认缓冲重试一次。
+        let (producer, output) = {
+            let (p, c) = decoder::ring_pair();
+            match output::spawn_output(c, self.flags.clone(), device.clone(), Some(out_rate)) {
+                Ok(o) => (p, o),
+                Err(err) => {
+                    crate::logger::log(&format!(
+                        "共享输出固定缓冲失败（{err}），用默认缓冲重试"
+                    ));
+                    let (p2, c2) = decoder::ring_pair();
+                    match output::spawn_output_default(c2, self.flags.clone(), device, Some(out_rate)) {
+                        Ok(o) => (p2, o),
+                        Err(err2) => {
+                            self.exclusive = None;
+                            self.output = None;
+                            self.decoder = None;
+                            self.exclusive_engaged.store(false, Ordering::Release);
+                            self.last_requested_rate.store(0, Ordering::Release);
+                            decoder::clear_live_state();
+                            crate::logger::log(&format!(
+                                "共享输出启动失败，引擎已清理为停止状态: {err2}"
+                            ));
+                            return Err(err2);
+                        }
+                    }
+                }
             }
         };
         let actual_rate = output.sample_rate;
@@ -359,9 +373,20 @@ impl Engine {
             self.exclusive_engaged.store(false, Ordering::Release);
         }
 
-        // 共享模式
-        let (producer, consumer) = decoder::ring_pair();
-        let mut out = output::spawn_output(consumer, self.flags.clone(), device, Some(out_rate))?;
+        // 共享模式（固定缓冲被拒时换新 ring 用默认缓冲重试一次）
+        let (producer, mut out) = {
+            let (p, c) = decoder::ring_pair();
+            match output::spawn_output(c, self.flags.clone(), device.clone(), Some(out_rate)) {
+                Ok(o) => (p, o),
+                Err(err) => {
+                    crate::logger::log(&format!(
+                        "共享切换固定缓冲失败（{err}），用默认缓冲重试"
+                    ));
+                    let (p2, c2) = decoder::ring_pair();
+                    (p2, output::spawn_output_default(c2, self.flags.clone(), device, Some(out_rate))?)
+                }
+            }
+        };
         let actual_rate = out.sample_rate;
         let actual_channels = out.channels;
         if cmd_tx

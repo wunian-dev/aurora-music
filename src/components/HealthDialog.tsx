@@ -5,6 +5,7 @@ import {
   FileMusic,
   FileWarning,
   Files,
+  ListMusic,
   Loader2,
   PenLine,
   RefreshCw,
@@ -33,6 +34,7 @@ const DIM_ICON: Record<HealthDimKey, React.ReactNode> = {
   lyric: <Type size={14} />,
   cover: <FileMusic size={14} />,
   naming: <Stethoscope size={14} />,
+  all: <ListMusic size={14} />,
 };
 
 interface Props {
@@ -199,7 +201,38 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
     const rows = detail.items.map((it) =>
       [it.title, it.artist, it.detail, it.path].map(esc).join(",")
     );
-    const csv = "\uFEFF" + [header, ...rows].join("\r\n");
+    // 「全部歌曲」维度：导出完整详细信息（格式/码率/采样率/位深/声道/时长/大小/专辑/流派/年份/封面/歌词/无损）
+    const isAll = detail.key === "all";
+    const allHeader = [
+      "歌曲名", "歌手", "专辑", "专辑艺术家", "格式", "码率(kbps)", "采样率(Hz)",
+      "位深(bit)", "声道", "时长", "文件大小(字节)", "年份", "音轨号", "流派",
+      "有封面", "有歌词", "无损", "在线", "文件路径",
+    ].map(esc).join(",");
+    const allRows = detail.items.map((it) => {
+      const m = it.meta;
+      return [
+        it.title,
+        it.artist,
+        m?.album ?? "",
+        m?.albumArtist ?? "",
+        m?.format ?? "",
+        String(m?.bitrate ?? 0),
+        String(m?.sampleRate ?? 0),
+        String(m?.bitsPerSample ?? 0),
+        String(m?.channels ?? 0),
+        String(it.duration),
+        String(it.size),
+        m?.year != null ? String(m.year) : "",
+        m?.trackNo != null ? String(m.trackNo) : "",
+        m?.genre ?? "",
+        m?.hasCover ? "是" : "否",
+        m?.hasLyric ? "是" : "否",
+        m?.lossless ? "是" : "否",
+        it.online ? "是" : "否",
+        it.path,
+      ].map(esc).join(",");
+    });
+    const csv = "\uFEFF" + [isAll ? allHeader : header, ...(isAll ? allRows : rows)].join("\r\n");
 
     try {
       const { save } = await import("@tauri-apps/plugin-dialog");
@@ -456,30 +489,57 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
               <p className="text-[11.5px]">正在扫描音乐库…</p>
             </div>
           )}
-          {overview?.dims.map((d) => (
-            <button
-              key={d.key}
-              disabled={editing}
-              onClick={() => void loadDetail(d.key)}
-              className={cn(
-                "mb-1 flex w-full items-center gap-2 rounded-[11px] px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed",
-                active === d.key ? "bg-white/80 text-ink shadow-[0_6px_16px_-12px_rgba(30,32,80,0.6)]" : "text-ink-2 hover:bg-white/55"
-              )}
-            >
-              <span className={cn("shrink-0", d.count > 0 ? "text-accent-deep" : "text-ink-3/60")}>
-                {DIM_ICON[d.key]}
-              </span>
-              <span className="min-w-0 flex-1 truncate text-[12px] font-semibold">{d.label}</span>
-              <span
+          {/* 问题维度：只列有问题的维度（不带计数，计数在右侧表头显示），
+              与下面的「全部歌曲」信息入口用分隔线分开 */}
+          {overview?.dims
+            .filter((d) => d.key !== "all")
+            .map((d) => (
+              <button
+                key={d.key}
+                disabled={editing}
+                onClick={() => void loadDetail(d.key)}
                 className={cn(
-                  "shrink-0 rounded-full px-1.5 text-[10px] font-bold tabular-nums",
-                  d.count > 0 ? "bg-[rgba(240,67,92,0.12)] text-[#B71F35]" : "text-ink-3/60"
+                  "mb-1 flex w-full items-center gap-2 rounded-[11px] px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed",
+                  active === d.key ? "bg-white/80 text-ink shadow-[0_6px_16px_-12px_rgba(30,32,80,0.6)]" : "text-ink-2 hover:bg-white/55"
                 )}
               >
-                {d.count}
-              </span>
-            </button>
-          ))}
+                <span className={cn("shrink-0", d.count > 0 ? "text-accent-deep" : "text-ink-3/60")}>
+                  {DIM_ICON[d.key]}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[12px] font-semibold">{d.label}</span>
+                <span
+                  className={cn(
+                    "shrink-0 rounded-full px-1.5 text-[10px] font-bold tabular-nums",
+                    d.count > 0 ? "bg-[rgba(240,67,92,0.12)] text-[#B71F35]" : "text-ink-3/60"
+                  )}
+                >
+                  {d.count}
+                </span>
+              </button>
+            ))}
+          {overview?.dims.some((d) => d.key === "all") && (
+            <>
+              <div className="my-2 h-px bg-[var(--line)]" />
+              {overview.dims
+                .filter((d) => d.key === "all")
+                .map((d) => (
+                  <button
+                    key={d.key}
+                    disabled={editing}
+                    onClick={() => void loadDetail(d.key)}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-[11px] px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed",
+                      active === d.key
+                        ? "bg-white/80 text-ink shadow-[0_6px_16px_-12px_rgba(30,32,80,0.6)]"
+                        : "text-ink-2 hover:bg-white/55"
+                    )}
+                  >
+                    <span className="shrink-0 text-ink-3/70">{DIM_ICON[d.key]}</span>
+                    <span className="min-w-0 flex-1 truncate text-[12px] font-semibold">{d.label}</span>
+                  </button>
+                ))}
+            </>
+          )}
         </div>
 
         {/* 右：明细 / 改名面板 */}
@@ -499,15 +559,42 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
         ) : (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col rounded-inner border border-white/60 bg-white/40">
           <div className="flex shrink-0 items-center gap-2 border-b border-[var(--line)] px-3 py-2 text-[10px] font-semibold text-ink-3">
-            <input
-              type="checkbox"
-              checked={allPicked}
-              onChange={toggleAll}
-              disabled={!detail || detail.items.length === 0}
-              className="h-3.5 w-3.5 accent-[var(--accent)]"
-            />
-            <span className="min-w-0 flex-1">曲目</span>
-            <span className="w-[240px] shrink-0">问题</span>
+            {active !== "all" && (
+              <input
+                type="checkbox"
+                checked={allPicked}
+                onChange={toggleAll}
+                disabled={!detail || detail.items.length === 0}
+                className="h-3.5 w-3.5 accent-[var(--accent)]"
+              />
+            )}
+            <span className={cn("min-w-0", active === "all" ? "flex-[1]" : "flex-1")}>曲目</span>
+            {(() => {
+              // 数量统计挪到表头（原来在左侧维度按钮上，和"有问题"混在一起看不出来）
+              const dim = overview?.dims.find((d) => d.key === active);
+              const n = detail?.items.length ?? dim?.count ?? 0;
+              return n > 0 ? (
+                <span
+                  className={cn(
+                    "shrink-0 rounded-full px-1.5 text-[10px] font-bold tabular-nums",
+                    active === "all"
+                      ? "bg-black/5 text-ink-3"
+                      : "bg-[rgba(240,67,92,0.12)] text-[#B71F35]"
+                  )}
+                  title={active === "all" ? "曲库总歌曲数" : "该维度的问题数"}
+                >
+                  {n} 首
+                </span>
+              ) : null;
+            })()}
+            <span
+              className={cn(
+                "shrink-0 text-right",
+                active === "all" ? "flex-[1.4]" : "w-[240px]"
+              )}
+            >
+              {active === "all" ? "详细信息" : "问题"}
+            </span>
           </div>
           <div className="scroll-thin min-h-0 flex-1 overflow-y-auto p-1.5">
             {loadingDetail && (
@@ -530,6 +617,7 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
                   picked={selected.has(it.id)}
                   onToggle={() => toggle(it.id)}
                   verbosePath={active === "duplicate" || active === "missing"}
+                  showCheckbox={active !== "all"}
                 />
               ))}
             {!loadingDetail && !detail && (
@@ -568,6 +656,7 @@ function IssueRow({
   picked,
   onToggle,
   verbosePath,
+  showCheckbox = true,
 }: {
   item: HealthIssue;
   picked: boolean;
@@ -575,22 +664,27 @@ function IssueRow({
   /** 重复曲目/缺失文件等需要看清"到底是哪个文件"的维度，
    *  多显示一行完整路径 + 大小 + 时长。 */
   verbosePath?: boolean;
+  /** 「全部歌曲」是信息维度，不参与勾选/批量操作 → 不渲染复选框、不响应点击 */
+  showCheckbox?: boolean;
 }) {
   return (
     <div
-      onClick={onToggle}
+      onClick={showCheckbox ? onToggle : undefined}
       className={cn(
-        "mb-0.5 flex cursor-pointer items-start gap-2 rounded-[9px] px-1.5 py-1.5 transition-colors",
+        "mb-0.5 flex items-start gap-2 rounded-[9px] px-1.5 py-1.5 transition-colors",
+        showCheckbox ? "cursor-pointer" : "",
         picked ? "bg-white/70" : "hover:bg-white/40"
       )}
     >
-      <input
-        type="checkbox"
-        checked={picked}
-        onChange={onToggle}
-        onClick={(e) => e.stopPropagation()}
-        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
-      />
+      {showCheckbox && (
+        <input
+          type="checkbox"
+          checked={picked}
+          onChange={onToggle}
+          onClick={(e) => e.stopPropagation()}
+          className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+        />
+      )}
       <div className="min-w-0 flex-1" title={item.path}>
         <div className="flex min-w-0 items-center gap-1.5">
           <p className="min-w-0 truncate text-[12px] font-semibold text-ink">{item.title}</p>
@@ -616,12 +710,74 @@ function IssueRow({
           </>
         )}
       </div>
-      <span
-        className="w-[240px] shrink-0 break-words text-[10.5px] leading-snug text-[#8a6412]"
-        title={item.detail}
-      >
-        {item.detail}
+      {item.meta ? (
+        <MetaCell meta={item.meta} duration={item.duration} size={item.size} path={item.path} />
+      ) : (
+        <span
+          className="w-[240px] shrink-0 break-words text-[10.5px] leading-snug text-[#8a6412]"
+          title={item.detail}
+        >
+          {item.detail}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** 「全部歌曲」维度的详细信息栏：横向铺开的字段流（不再三行挤成一堆）。
+ *  每个字段是一个小「标签 + 值」块，排不开自动换行；整行宽度占满右侧列。 */
+function MetaCell({
+  meta,
+  duration,
+  size,
+  path,
+}: {
+  meta: import("@/lib/types").HealthIssueMeta;
+  duration: number;
+  size: number;
+  path: string;
+}) {
+  const bits = meta.bitsPerSample > 0 ? `${meta.bitsPerSample}bit` : "";
+  const rate = meta.sampleRate > 0 ? `${(meta.sampleRate / 1000).toFixed(1)}kHz` : "";
+  const br = meta.bitrate > 0 ? `${meta.bitrate}kbps` : "";
+  const ch = meta.channels > 0 ? `${meta.channels}ch` : "";
+  const spec = [meta.format, br, rate, bits, ch].filter(Boolean).join(" · ") || "无音频信息";
+  const extra = [
+    meta.album ? `专辑：${meta.album}` : "",
+    meta.genre ? `流派：${meta.genre}` : "",
+    meta.year ? `年份：${meta.year}` : "",
+    meta.trackNo ? `音轨：${meta.trackNo}` : "",
+  ].filter(Boolean);
+  const flags = [
+    meta.hasCover ? "有封面" : "无封面",
+    meta.hasLyric ? "有歌词" : "无歌词",
+    meta.lossless ? "无损" : "有损",
+  ];
+  // 单条字段：标签淡 + 值实，横向排布时自动换行
+  const chip = (label: string, value: string) => (
+    <span key={label} className="inline-flex items-baseline gap-1 whitespace-nowrap">
+      <span className="text-[9px] font-medium text-ink-3/70">{label}</span>
+      <span className="text-[10px] font-semibold text-ink-2">{value}</span>
+    </span>
+  );
+  return (
+    <div
+      className="flex min-w-0 flex-[1.4] flex-wrap items-center gap-x-3 gap-y-1 text-[10px] leading-snug"
+      title={path}
+    >
+      <span className="text-[10px] font-semibold tabular-nums text-ink-2">{spec}</span>
+      <span className="inline-flex items-center gap-2 text-[10px] font-semibold tabular-nums text-ink-3">
+        <span>{fmtDur(duration)}</span>
+        <span className="text-ink-3/40">·</span>
+        <span>{fmtSize(size)}</span>
       </span>
+      {flags.map((f) => (
+        <span key={f} className="inline-flex items-center gap-1 whitespace-nowrap">
+          <span className="text-ink-3/40">·</span>
+          <span className="text-[10px] text-ink-3">{f}</span>
+        </span>
+      ))}
+      {extra.map((e) => chip(e.slice(0, 3), e.slice(3) || "—"))}
     </div>
   );
 }

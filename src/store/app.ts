@@ -57,6 +57,8 @@ let lastHealthKeys: string[] = [];
 function collectHealthKeys(dims: HealthDimension[]): string[] {
   const keys: string[] = [];
   for (const d of dims) {
+    // 「全部歌曲」是信息维度，不是问题维度 —— 不计入红点/已读差集
+    if (d.key === "all") continue;
     if (Array.isArray(d.ids)) {
       for (const id of d.ids) keys.push(`${d.key}:${id}`);
     } else {

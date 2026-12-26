@@ -145,6 +145,20 @@ export function invalidateLocalCover(path: string) {
   useCovers.setState({});
 }
 
+/**
+ * 预取本地封面：不等组件渲染、不等 IPC 往返排在切歌之后。
+ * 供切歌路径在 `playIndex` 的 set() 之前调用 —— 封面请求与切歌重建并行发出，
+ * 往往在首帧渲染时已经就绪，避免"先无图（渐变兜底）再出图"两次闪现。
+ * 幂等：已有缓存/inflight 直接返回。
+ */
+export function prefetchLocalCover(
+  path: string | undefined,
+  meta?: { name?: string; artist?: string; album?: string }
+): void {
+  if (!path) return;
+  useCovers.getState().loadLocal(path, meta);
+}
+
 export function useLocalCover(
   path: string | undefined,
   meta?: { name?: string; artist?: string; album?: string }

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { BAND_COUNT, EFFECT_MAP, engine, foldGains10, type EffectKey } from "@/lib/audio";
 import { api } from "@/lib/api";
 import { native } from "@/lib/native";
+import { prefetchLocalCover } from "@/lib/cover";
 import type { LyricLine, Song } from "@/lib/types";
 import { useSettings } from "./settings";
 import { toast } from "./toast";
@@ -305,6 +306,16 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     // 切歌命令是异步投递的，load 生效前 nativePosition 可能仍返回旧曲末尾，
     // 不挡就会被写进 store → 进度条满格、歌词回到开头（实测截图）。
     suppressTailUntil = performance.now() + 1500;
+    // 预取新歌封面：让封面 IPC 与切歌重建并行，别等首帧渲染后才去拉 →
+    // 否则画面会「先无图（渐变兜底）→ 再出图」闪两次。
+    prefetchLocalCover(song.filepath, {
+      name: song.title,
+      artist: song.artist,
+      album: song.album,
+    });
+    // 同窗口内屏蔽「后端重建期瞬时 playing=false」写回 store，
+    // 否则「正在播放」药丸在切歌瞬间先闪成「已暂停」再闪回「正在播放」。
+    switchWindowUntil = performance.now() + 2500;
 
     set({
       index: i,
@@ -367,6 +378,9 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       }
       await native.playFile(song.filepath);
       if (token !== loadToken) return;
+      // 起播成功：切歌过渡窗口留 400ms 余量再结束 —— LoadAndPlay 是异步入队，
+      // 解码线程处理完前 native_position 可能还返回旧曲残留值，过早恢复绘制会闪一下。
+      switchWindowUntil = performance.now() + 400;
       noteSongStart(song.id);
       lastMemoryWrite = performance.now();
       savePlaybackMemory(song.id, resumeMs, true);
@@ -382,6 +396,8 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     } catch (e) {
       // 已被更新的切歌/暂停覆盖：旧曲失败绝不能污染新曲状态。
       if (token !== loadToken) return;
+      // 切歌失败：窗口关闭，下面会显式置 playing=false（这是真实状态）
+      switchWindowUntil = 0;
       // 失败必须把 playing 复原，否则界面显示"在播"但引擎没跑，
       // 进度条不动、拖动也没反应（因为分母或状态都不对）。
       // 🔴 引擎重建中的软失败（"请再点一次播放"）不弹 audioError 红条 ——
@@ -839,6 +855,27 @@ let endedPending = false;
 // 用纯时间戳，不用「等看到 pos≤250 才解锁」的闸门 —— 那个会被自己挡死。
 let suppressTailUntil = 0;
 
+/**
+ * 切歌过渡窗口：从 playIndex 发出（set playing=true）到 playFile 成功之间，
+ * 后端解码线程处于「尚未装载 / 正在重建」的中间态 —— 此时轮询读到的
+ * `playing=false` 是 **重建瞬间的瞬时值**，不是用户意图。
+ *
+ * 若不屏蔽，@200ms 节流一到就会把 store 的 playing 写成 false：
+ * 「正在播放」药丸先闪成「已暂停」，等 LoadAndPlay 落地再闪回「正在播放」——
+ * 用户实测（12-26）看到的就是切歌时按钮先变停止再变正在播放。
+ *
+ * 用时间戳兜底（最长 2.5s）：切歌失败走 catch 分支会显式清零并设 playing=false。
+ *
+ * 同时供 ProgressBar 读取：它在 onTick 里**直接写 DOM**（不走 store），
+ * 窗口内若不跳过，会把旧曲末尾的 `pos/dur` 中间态画成「进度条跳结尾」。
+ */
+let switchWindowUntil = 0;
+
+/** 是否在切歌过渡窗口内（供 ProgressBar 等绕开 store 直接画 DOM 的订阅方判断） */
+export function isInSwitchWindow(): boolean {
+  return performance.now() < switchWindowUntil;
+}
+
 // 原生引擎每 100ms 上报一次真实位置。这里只做「把状态写进 store」，
 // 不再有 Web Audio 那套 bypassGraph 兜底 —— 出声路径在 Rust 里。
 native.onTick((pos, dur, playing, ended) => {
@@ -863,8 +900,14 @@ native.onTick((pos, dur, playing, ended) => {
   // 若照抄就会把"单曲循环刚要重新起播"的状态覆盖回暂停，
   // 于是循环永远起不来。ended 由后端消费式给出，优先于 playing。
   if (state.playing !== playing && now - lastStateSync > 200 && !ended) {
-    lastStateSync = now;
-    usePlayer.setState({ playing });
+    // 切歌过渡窗口内，后端可能尚未 LoadAndPlay（playing 瞬时为 false），
+    // 此时不能把中间态写回 store —— 否则药丸会先闪成「已暂停」再闪回。
+    // 只屏蔽「把在播写成暂停」这一种抖动；窗口结束后恢复正常同步。
+    const inSwitchWindow = now < switchWindowUntil && state.playing && !playing;
+    if (!inSwitchWindow) {
+      lastStateSync = now;
+      usePlayer.setState({ playing });
+    }
   }
 
   // 播到结尾 → 自动切歌。唯一权威判据是后端的 `ended`
@@ -886,6 +929,12 @@ native.onTick((pos, dur, playing, ended) => {
 
   if (now - lastUiTick < 90) return;
   lastUiTick = now;
+
+  // 切歌过渡窗口内不写 position/duration/lyricIndex：
+  // 此时 native_position 的 pos/dur 是旧曲残留或重建中间态（旧曲末尾 + 新曲时长等），
+  // 写进 store 会让进度条先跳结尾、等 LoadAndPlay 落地再跳回起点。
+  // playIndex 已经把 position 置 0、duration 置新歌时长，窗口结束后再按真实值更新。
+  if (now < switchWindowUntil) return;
 
   // 切歌后 1.5s 内，若 pos 贴着 dur（上一首末尾残留），不要写进进度条。
   // 纯时间屏蔽，不依赖任何「等看到 0」的状态机 —— 那个会自我锁死。
@@ -939,6 +988,8 @@ function handleEnded() {
     // playing 按引擎的瞬时 false 覆盖回来，界面就停在"已暂停"，
     // 用户看到的就是"播完卡住不放了"。
     usePlayer.setState({ playing: true, position: 0 });
+    // 单曲循环重播同样经过「引擎瞬时 playing=false」窗口，登记短窗口防药丸闪
+    switchWindowUntil = performance.now() + 1200;
     endedPending = true; // 下一拍再解锁，避免同一瞬间重复触发
     window.setTimeout(() => {
       endedPending = false;

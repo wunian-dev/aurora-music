@@ -328,6 +328,22 @@ pub fn run(
                     last_err = Some(e);
                     continue;
                 }
+                // 🔴 平台错误提示音哨兵（2026-12-26）：酷我等平台未登录/登录过期时
+                //    返回的是一段合法 mp3 提示音（约 6 秒，「请登录后再试」），魔数
+                //    校验拦不住 → 用实际时长 vs 搜索结果的预期时长识别并拒绝。
+                if let Some(actual_ms) =
+                    quality::detect_error_prompt_file(&tmp, task.song.duration)
+                {
+                    clean_part(&tmp);
+                    let msg = format!(
+                        "取到的是平台错误提示音（实际 {:.1}s，声明 {:.0}s），可能是未登录或音源失效",
+                        actual_ms as f64 / 1000.0,
+                        task.song.duration as f64 / 1000.0
+                    );
+                    (ctx.log)(&format!("{} 失败: {msg}", stream.quality.label()));
+                    last_err = Some(NetError::Expired(msg));
+                    continue;
+                }
                 // 🔴 容器是 mp3 但请求的是无损 → 这一档是假的，删掉并继续降级链。
                 if stream.quality.is_lossless() && !probe::is_lossless_ext(&ext) {
                     clean_part(&tmp);

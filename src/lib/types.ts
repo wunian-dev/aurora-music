@@ -488,7 +488,33 @@ export type HealthDimKey =
   | "quality"
   | "lyric"
   | "cover"
-  | "naming";
+  | "naming"
+  | "all";
+
+/** 「全部歌曲」维度的详细信息（来自后端读容器 + 标签） */
+export interface HealthIssueMeta {
+  /** 容器格式名，如 `Mp3` / `Flac` */
+  format: string;
+  album: string;
+  albumArtist: string;
+  genre: string;
+  year: number | null;
+  trackNo: number | null;
+  /** kbps（0 = 未知） */
+  bitrate: number;
+  /** Hz（0 = 未知） */
+  sampleRate: number;
+  /** bit（0 = 未知） */
+  bitsPerSample: number;
+  /** 声道数（0 = 未知） */
+  channels: number;
+  /** 是否有内嵌封面 */
+  hasCover: boolean;
+  /** 是否有歌词（关联文件或同目录 .lrc） */
+  hasLyric: boolean;
+  /** 是否为无损容器（flac/wav/alac） */
+  lossless: boolean;
+}
 
 export interface HealthIssue {
   id: string;
@@ -504,6 +530,8 @@ export interface HealthIssue {
   duration: number;
   /** 是否在线收听（缓存到本地的在线歌） */
   online?: boolean;
+  /** 「全部歌曲」维度的详细信息（仅 all 维度有） */
+  meta?: HealthIssueMeta;
 }
 
 export interface HealthDimension {

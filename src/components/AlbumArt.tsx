@@ -1,5 +1,6 @@
 import { motion } from "framer-motion";
 import { Music4 } from "lucide-react";
+import { useRef } from "react";
 import { useLocalCover } from "@/lib/cover";
 import { hashHue } from "@/lib/utils";
 import type { Song } from "@/lib/types";
@@ -25,6 +26,12 @@ interface AlbumArtProps {
  */
 export function AlbumArt({ song, playing = false, className, rounded = "rounded-[26px]" }: AlbumArtProps) {
   const cover = useLocalCover(song?.filepath, song ? { name: song.title, artist: song.artist, album: song.album } : undefined);
+  // 保留上一张已加载成功的封面：切歌瞬间新歌封面还在 loading 时，
+  // 不要立刻回退到渐变占位再等图回来（那会「先空后图」闪两次）。
+  // 等新图就绪后 key 变化触发交叉淡入；只有「确认无图」才走渐变兜底。
+  const lastUrlRef = useRef<string | null>(null);
+  if (cover.url) lastUrlRef.current = cover.url;
+  const displayUrl = cover.url ?? (cover.loading ? lastUrlRef.current : null);
   const seed = song ? `${song.title}${song.artist}` : "aurora";
   const hue = hashHue(seed, 44, 252);
   const hue2 = hue + 26;
@@ -39,20 +46,20 @@ export function AlbumArt({ song, playing = false, className, rounded = "rounded-
       }}
     >
       {/* 真实内嵌封面：有图就用它，没有就靠下面那层渐变兜底 */}
-      {cover.url && (
+      {displayUrl && (
         <motion.img
-          key={cover.url}
-          src={cover.url}
+          key={displayUrl}
+          src={displayUrl}
           alt={song?.title ?? ""}
           initial={{ opacity: 0, scale: 1.03 }}
           animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+          transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
           className="absolute inset-0 h-full w-full object-cover"
           draggable={false}
         />
       )}
 
-      {!cover.url && (
+      {!displayUrl && (
         <>
           {/* 光斑 */}
           <div
@@ -83,12 +90,12 @@ export function AlbumArt({ song, playing = false, className, rounded = "rounded-
           }
           className={cn(
             "flex items-center justify-center rounded-full border border-white/40 bg-white/22 backdrop-blur-[3px]",
-            cover.url ? "h-[16%] w-[16%] opacity-70" : "h-[38%] w-[38%]"
+            displayUrl ? "h-[16%] w-[16%] opacity-70" : "h-[38%] w-[38%]"
           )}
           style={{ boxShadow: "inset 0 1px 0 rgba(255,255,255,0.6)" }}
         >
           <Music4
-            size={cover.url ? 12 : 22}
+            size={displayUrl ? 12 : 22}
             className="text-white/85"
             strokeWidth={1.7}
           />
@@ -96,7 +103,7 @@ export function AlbumArt({ song, playing = false, className, rounded = "rounded-
       </div>
 
       {/* 高光 / 压暗：有封面时用底部渐隐保证播放指示器可读 */}
-      {cover.url ? (
+      {displayUrl ? (
         <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,rgba(255,255,255,0.12),transparent_35%,rgba(20,22,48,0.28))]" />
       ) : (
         <div className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-[linear-gradient(180deg,rgba(255,255,255,0.42),transparent)]" />

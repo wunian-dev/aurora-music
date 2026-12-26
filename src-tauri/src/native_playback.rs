@@ -196,7 +196,15 @@ fn norm_device(d: Option<&str>) -> Option<&str> {
 /// - 输出（共享或独占其一）与解码线程都在；
 /// - 目标设备没变；
 /// - 独占请求状态没变；
-/// - 本次请求的**目标输出采样率**与上次传给 `e.start` 的请求采样率一致。
+/// - 本次请求的**目标输出采样率**与上次传给 `e.start` 的请求采样率一致；
+/// - 🔴 若本次要走独占，当前独占流必须仍然存活（`alive == true`）。
+///
+/// 最后一条是 2026-12-26 的回归修复（真实日志）：
+/// 歌曲结尾恰好发生独占设备掉线（0x88890016）→ `[ended]` 自动切歌 → 1 秒后的
+/// `native_start` 只比对了「设备/独占/采样率」三项全等就打印
+/// 「复用现有输出，跳过重建」并返回。结果新曲被装进一条 0.8 秒前已死掉的
+/// 独占流：解码线程满载（水位冻结），声卡却无人消费 → 界面显示在播、完全无声；
+/// 用户关掉独占触发完整重建才恢复。复用前必须确认那条独占流还活着。
 ///
 /// 注意比较的是 `last_requested_rate`（请求率，如 44100），不是设备协商出的实际率
 /// （Realtek 可能只给 48000）——拿实际率比会导致同源歌曲每次切歌都重建。
@@ -209,6 +217,7 @@ pub(crate) fn should_reuse_output(
     requested_exclusive: bool,
     last_requested_rate: u32,
     requested_rate: u32,
+    exclusive_alive: bool,
 ) -> bool {
     if !ready {
         return false;
@@ -217,6 +226,9 @@ pub(crate) fn should_reuse_output(
         return false;
     }
     if want_exclusive_before != requested_exclusive {
+        return false;
+    }
+    if requested_exclusive && !exclusive_alive {
         return false;
     }
     last_requested_rate != 0 && last_requested_rate == requested_rate
@@ -271,8 +283,13 @@ fn native_start_blocking<R: tauri::Runtime>(
         .load(std::sync::atomic::Ordering::Relaxed);
     let ready = (e.output.is_some() || e.exclusive.is_some()) && e.decoder.is_some();
     let req_exclusive = exclusive.unwrap_or(want_before);
+    // 当前独占流是否还活着（共享模式或没有独占流时为 false；只有本次真要复用独占时才看它）
+    let exclusive_alive = e
+        .exclusive
+        .as_ref()
+        .is_some_and(|x| x.alive.load(std::sync::atomic::Ordering::Relaxed));
 
-    // 只有「设备、独占请求、目标输出采样率全都没变」才允许复用。
+    // 只有「设备、独占请求、目标输出采样率全都没变、且独占流仍存活」才允许复用。
     // 旧逻辑在 `match_source_rate == false` 时把 `same_rate` 恒置 true，
     // 导致切设备与切独占被早退吞掉（界面显示新设备，实际还在旧声卡发声）。
     if should_reuse_output(
@@ -283,6 +300,7 @@ fn native_start_blocking<R: tauri::Runtime>(
         req_exclusive,
         last_req_rate,
         rate,
+        exclusive_alive,
     ) {
         e.match_source_rate
             .store(match_source_rate, std::sync::atomic::Ordering::Release);
@@ -295,6 +313,11 @@ fn native_start_blocking<R: tauri::Runtime>(
             "复用现有输出（设备与目标采样率 {rate}Hz 均不变），跳过重建"
         ));
         return Ok(status_locked(&e));
+    }
+
+    // 🔴 独占流已失效时不走复用：强制重建，日志留痕便于对照
+    if req_exclusive && ready && !exclusive_alive {
+        crate::logger::log("独占流已失效（alive=false），跳过复用、强制重建输出");
     }
 
     // 需要重建：先落请求参数（`e.start` 内部读 `want_exclusive`），再开设备。
@@ -628,20 +651,31 @@ fn play_file_blocking(path: String, gen: u64) -> Result<(), String> {
     let ready = (e.output.is_some() || e.exclusive.is_some()) && e.decoder.is_some();
     let match_rate = e.match_source_rate.load(Ordering::Relaxed);
     let last_source = e.last_source_rate.load(Ordering::Relaxed);
+    let want_exclusive = e.want_exclusive.load(Ordering::Relaxed);
+    // 🔴 独占流存活检查：若当前挂着一条已失效（alive=false）的独占流，
+    //    即便采样率与上次相同也必须重建，否则新曲会被装进死流里静默无声
+    //    （2026-12-26 回归：歌曲结尾掉线 + 自动切歌恰好撞在一起）。
+    let exclusive_dead = want_exclusive
+        && e.exclusive
+            .as_ref()
+            .is_some_and(|x| !x.alive.load(Ordering::Relaxed));
     let need_rebuild = !ready
+        || exclusive_dead
         || matches!(
             (src_rate, match_rate),
             (Some(sr), true) if last_source != 0 && sr != last_source
         );
 
     if need_rebuild {
+        if exclusive_dead && ready {
+            crate::logger::log("playFile：独占流已失效（alive=false），强制重建输出后再装载");
+        }
         let target_rate = if match_rate {
             src_rate.unwrap_or_else(|| fixed_rate_of(&e.device_name))
         } else {
             fixed_rate_of(&e.device_name)
         };
         let dev = e.device_name.clone();
-        let want_exclusive = e.want_exclusive.load(Ordering::Relaxed);
         crate::logger::log(&format!(
             "playFile 异率/未就绪重建：{last_source}Hz → {target_rate}Hz（独占={want_exclusive}，源 {src_rate:?}Hz）"
         ));
@@ -654,6 +688,12 @@ fn play_file_blocking(path: String, gen: u64) -> Result<(), String> {
             }
         });
         e.start(on_spectrum, dev, target_rate, 2)?;
+        // e.start 内部失败会回退到共享模式（exclusive_engaged=false）：
+        // 刚重建的独占流若立刻又掉线（设备被别的程序抢走），这里直接报错，
+        // 让前端走「请再点一次播放」的软失败，而不是装载后静默无声。
+        if want_exclusive && !e.exclusive_engaged.load(Ordering::Relaxed) {
+            return Err("独占重建后未能生效，请再点一次播放".into());
+        }
     }
 
     // e.start 期间可能有更新切歌已递增 PLAY_GEN；若已被覆盖，不装载旧曲，交给新任务装载。
@@ -1328,8 +1368,8 @@ mod rebuild_restore_tests {
     /// 回归（第二批）：match_source_rate=false 时绝不能把「同采样率」当成「同设备/同独占」。
     #[test]
     fn reuse_output_requires_same_device_exclusive_and_requested_rate() {
-        // 全部一致（含 None 与空串视为同一默认设备）→ 复用
-        assert!(super::should_reuse_output(true, None, Some("  "), false, false, 48_000, 48_000));
+        // 全部一致（含 None 与空串视为同一默认设备）→ 复用（共享模式不看独占存活）
+        assert!(super::should_reuse_output(true, None, Some("  "), false, false, 48_000, 48_000, false));
         assert!(super::should_reuse_output(
             true,
             Some("USB DAC"),
@@ -1337,13 +1377,14 @@ mod rebuild_restore_tests {
             true,
             true,
             44_100,
-            44_100
+            44_100,
+            true
         ));
 
         // 引擎未就绪 → 不复用
-        assert!(!super::should_reuse_output(true == false, None, None, false, false, 48_000, 48_000));
+        assert!(!super::should_reuse_output(false, None, None, false, false, 48_000, 48_000, false));
         // 设备变了，即使都是 48k / 都不开跟随 → 必须重建（旧 bug 会在这里返回复用）
-        assert!(!super::should_reuse_output(true, None, Some("USB DAC"), false, false, 48_000, 48_000));
+        assert!(!super::should_reuse_output(true, None, Some("USB DAC"), false, false, 48_000, 48_000, false));
         assert!(!super::should_reuse_output(
             true,
             Some("Speakers"),
@@ -1351,15 +1392,57 @@ mod rebuild_restore_tests {
             false,
             false,
             48_000,
-            48_000
+            48_000,
+            false
         ));
         // 独占请求变了 → 必须重建
-        assert!(!super::should_reuse_output(true, None, None, false, true, 48_000, 48_000));
-        assert!(!super::should_reuse_output(true, None, None, true, false, 48_000, 48_000));
+        assert!(!super::should_reuse_output(true, None, None, false, true, 48_000, 48_000, true));
+        assert!(!super::should_reuse_output(true, None, None, true, false, 48_000, 48_000, true));
         // 目标输出采样率变了 → 必须重建（关掉跟随后固定率与上次请求率不同）
-        assert!(!super::should_reuse_output(true, None, None, false, false, 44_100, 48_000));
+        assert!(!super::should_reuse_output(true, None, None, false, false, 44_100, 48_000, false));
         // 上次请求率为 0（异常状态）→ 不复用
-        assert!(!super::should_reuse_output(true, None, None, false, false, 0, 48_000));
+        assert!(!super::should_reuse_output(true, None, None, false, false, 0, 48_000, false));
+        // 独占 44.1k → 64k：请求率变了也必须重建
+        assert!(!super::should_reuse_output(
+            true,
+            Some("Realtek"),
+            Some("Realtek"),
+            true,
+            true,
+            44_100,
+            64_000,
+            true
+        ));
+    }
+
+    /// 2026-12-26 回归：独占流已失效（alive=false）时，哪怕设备/独占/采样率全等也绝不能复用。
+    /// 复用的结果就是把新曲装进死流里无声（歌曲结尾掉线 + 自动切歌撞车）。
+    #[test]
+    fn reuse_output_refuses_dead_exclusive_stream() {
+        // 独占 + 全部一致，但 alive=false → 必须重建
+        assert!(!super::should_reuse_output(
+            true,
+            Some("Realtek"),
+            Some("Realtek"),
+            true,
+            true,
+            44_100,
+            44_100,
+            false
+        ));
+        // 同样的输入但 alive=true → 复用
+        assert!(super::should_reuse_output(
+            true,
+            Some("Realtek"),
+            Some("Realtek"),
+            true,
+            true,
+            44_100,
+            44_100,
+            true
+        ));
+        // 共享模式（两端都不是独占）不参考 alive（共享模式没有独占句柄，alive 恒 false）
+        assert!(super::should_reuse_output(true, None, None, false, false, 48_000, 48_000, false));
     }
 
     /// Realtek 场景：请求 44.1k、设备实际协商 48k。只要下次源率仍是 44.1k（请求率 44.1k），
@@ -1375,7 +1458,8 @@ mod rebuild_restore_tests {
             true,
             true,
             last_requested_rate,
-            requested_rate
+            requested_rate,
+            true
         ));
     }
 }

@@ -696,7 +696,10 @@ impl Drop for ComApartment {
 ///
 /// 独占模式下这是避免爆音的关键：没有它，系统随便一个后台任务抢占 CPU，
 /// 就是一次可听见的欠载。这是通行做法。
-struct ProAudioThread(windows::Win32::Foundation::HANDLE);
+///
+/// 解码线程（`aurora-decoder`）也走这套注册（`register_decoder`）：
+/// 开其他软件瞬间 CPU 被抢时解码不能断供，否则 ring 被要空、补静音（卡顿）。
+pub(crate) struct ProAudioThread(windows::Win32::Foundation::HANDLE);
 
 impl ProAudioThread {
     fn register() -> Self {
@@ -723,6 +726,39 @@ impl ProAudioThread {
                         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
                     logger::log(&format!(
                         "MMCSS 注册失败，已回退 time-critical={}: {e:?}",
+                        raised.is_ok()
+                    ));
+                    Self(windows::Win32::Foundation::HANDLE::default())
+                }
+            }
+        }
+    }
+
+    /// 解码线程用：MMCSS「Pro Audio」普通优先级（AVRT_PRIORITY_NORMAL），
+    /// 失败回退 THREAD_PRIORITY_ABOVE_NORMAL。
+    ///
+    /// 为什么不复用 `register()` 的 CRITICAL/TIME_CRITICAL：解码在渲染之**前**，
+    /// 把它抬得比渲染线程还高会反压渲染回调（独占渲染已注册 CRITICAL）。
+    pub(crate) fn register_decoder() -> Self {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Threading::{
+            AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority, GetCurrentThread,
+            SetThreadPriority, AVRT_PRIORITY_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        unsafe {
+            let mut task_index = 0u32;
+            let name = HSTRING::from("Pro Audio");
+            match AvSetMmThreadCharacteristicsW(&name, &mut task_index) {
+                Ok(handle) => {
+                    let _ = AvSetMmThreadPriority(handle, AVRT_PRIORITY_NORMAL);
+                    logger::log("解码线程：MMCSS Pro Audio(normal) 优先级已注册");
+                    Self(handle)
+                }
+                Err(e) => {
+                    let raised =
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    logger::log(&format!(
+                        "解码线程 MMCSS 注册失败，已回退 above-normal={}: {e:?}",
                         raised.is_ok()
                     ));
                     Self(windows::Win32::Foundation::HANDLE::default())

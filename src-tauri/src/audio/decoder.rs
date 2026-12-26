@@ -282,6 +282,11 @@ pub fn spawn_decoder(
     let join = std::thread::Builder::new()
         .name("aurora-decoder".into())
         .spawn(move || {
+            // 解码线程提优先级：开其他软件（抖音电脑版/浏览器）瞬间 CPU 被抢，
+            // 解码线程留在普通优先级时会短暂断供 → ring 被要空、补静音（听感卡顿）。
+            // 与独占渲染线程同一套 MMCSS「Pro Audio」注册；失败回退
+            // THREAD_PRIORITY_ABOVE_NORMAL（不用 TIME_CRITICAL，避免反压渲染线程）。
+            let _priority = crate::audio::exclusive::ProAudioThread::register_decoder();
             let mut decoder = DecodeLoop {
                 producer,
                 out_rate,
@@ -685,7 +690,9 @@ impl DecodeLoop {
             // EQ/动态链有滤波器状态，不便搬输出侧，所以改限制预读深度：
             // 0.6 秒足够吸收机器抖动（比 0.1 秒余量深 6 倍），
             // 又把音效/参数变更的延迟从 ~8 秒压到 0.6 秒以内。
-            const PREFETCH_SEC: usize = 6; // × 0.1 秒
+            // 🔴 2026-12-26 实测：开抖音电脑版/浏览器瞬间 CPU 尖峰仍能打穿 0.6s，
+            //    提到 1.2 秒（12×0.1）加深余量；音效变更延迟仍 <1.2s，可接受。
+            const PREFETCH_SEC: usize = 12; // × 0.1 秒
             let prefetch_max = (self.out_rate as usize / 10).max(512) * ch * PREFETCH_SEC;
             let used = RING_CAPACITY - self.producer.slots();
             if used >= prefetch_max {

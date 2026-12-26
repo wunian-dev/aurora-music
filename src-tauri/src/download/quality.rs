@@ -247,6 +247,73 @@ pub fn file_size(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.len())
 }
 
+/// 读任意音频文件的真实时长（毫秒）。
+///
+/// 用 lofty 解析容器头（mp3/m4a/ogg/wav/flac 都支持，开销极小）；
+/// flac 解析失败时回退到 STREAMINFO。拿不到返回 `None`。
+pub fn audio_duration_ms(path: &Path) -> Option<u64> {
+    use lofty::file::AudioFile;
+    if !path.is_file() {
+        return None;
+    }
+    if let Ok(probed) = lofty::probe::Probe::open(path) {
+        if let Ok(tagged) = probed.read() {
+            let ms = tagged.properties().duration().as_millis() as u64;
+            if ms > 0 {
+                return Some(ms);
+            }
+        }
+    }
+    if path
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("flac"))
+        .unwrap_or(false)
+    {
+        return flac_duration_ms(path).filter(|d| *d > 0);
+    }
+    None
+}
+
+// ---------------------------------------------------------------- 错误提示音哨兵
+//
+// 2026-12-26 实测：酷我等平台在**未登录/登录过期**时返回的不是错误页，
+// 而是一段**合法的 mp3 提示音**（约 6 秒、~100KB，内容为「酷我音乐登录
+// 已过期，请登录后再试」）。它魔数合法、解码器能解，于是 verify_audio
+// 的魔数校验与 size>=1024 都拦不住，被当作正常下载/在线收听成功入库。
+//
+// 判据：把「实际文件时长」与「搜索结果的预期时长」对比。错误提示音
+// 永远只有几秒，而歌曲普遍远超它。两条都满足才判可疑：
+// 1. 预期时长 ≥ 30s（不知道预期时长就不判，避免误伤短歌）；
+// 2. 实际时长 ≤ 预期时长的 25% 且实际时长 ≤ 20s（足够宽松，避免假阳性）。
+
+/// 预期时长低于此值时不判（搜索结果时长不可靠或本来就是短音频）。
+pub const PROMPT_MIN_EXPECTED_MS: u64 = 30_000;
+/// 实际时长上限：错误提示音通常几秒，给到 20s 足够宽松。
+pub const PROMPT_MAX_ACTUAL_MS: u64 = 20_000;
+
+/// 是否像「平台的错误提示音」：实际播放时长远小于声明的歌曲时长。
+///
+/// 任一参数为 0（未知）→ `false`（不判，宁可放过也不误伤）。
+pub fn is_error_prompt_audio(actual_ms: u64, expected_ms: u64) -> bool {
+    if actual_ms == 0 || expected_ms == 0 {
+        return false;
+    }
+    if expected_ms < PROMPT_MIN_EXPECTED_MS {
+        return false;
+    }
+    actual_ms <= PROMPT_MAX_ACTUAL_MS && actual_ms.saturating_mul(4) <= expected_ms
+}
+
+/// 对已落盘文件做「错误提示音」检查，返回 `Some(实际时长ms)` 表示**命中**（应删文件拒绝）。
+pub fn detect_error_prompt_file(path: &Path, expected_ms: u64) -> Option<u64> {
+    let actual = audio_duration_ms(path)?;
+    if is_error_prompt_audio(actual, expected_ms) {
+        Some(actual)
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------- 便利封装
 
 /// 对**已落盘的文件**做完整判定，返回结论 + 说明。
@@ -426,6 +493,78 @@ mod tests {
         // 平台说时长 0，但 STREAMINFO 有 —— 必须用 STREAMINFO
         let v = judge_file(&p, "flac", 0);
         assert!(matches!(v, Verdict::FakeLossless { .. }), "got {v:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- 平台错误提示音哨兵（2026-12-26） ----------
+
+    #[test]
+    fn error_prompt_detects_short_prompt_audio() {
+        // 酷我提示音约 6 秒，声明歌曲 3-4 分钟 → 命中
+        assert!(is_error_prompt_audio(6_260, 239_152));
+        assert!(is_error_prompt_audio(6_000, 180_000));
+        // 边界：恰好 20s / 50% 仍算命中
+        assert!(is_error_prompt_audio(20_000, 80_000));
+        // 正常歌曲：实际与声明接近 → 不命中
+        assert!(!is_error_prompt_audio(239_000, 239_152));
+        assert!(!is_error_prompt_audio(180_000, 190_000));
+        // 声明时长未知（0）→ 不判，避免误伤
+        assert!(!is_error_prompt_audio(6_000, 0));
+        assert!(!is_error_prompt_audio(0, 200_000));
+        // 声明时长很短（<30s，可能是短音频/音效）→ 不判
+        assert!(!is_error_prompt_audio(5_000, 20_000));
+        // 实际时长 > 20s 的「缩水」不算提示音（可能是切了片段，仍不判）
+        assert!(!is_error_prompt_audio(25_000, 200_000));
+    }
+
+    /// 造一个可被 lofty 识别时长的最小 WAV（PCM 16bit 单声道）。
+    fn write_test_wav(path: &Path, rate: u32, secs: u32) {
+        let frames = rate * secs;
+        let data_len = frames * 2;
+        let mut b = Vec::with_capacity(44 + data_len as usize);
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        b.extend_from_slice(&vec![0u8; data_len as usize]);
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn audio_duration_ms_reads_container_duration() {
+        let dir = std::env::temp_dir().join(format!("aurora_dur_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("d.wav");
+        write_test_wav(&p, 8_000, 6);
+        let ms = audio_duration_ms(&p).expect("应读出 WAV 时长");
+        assert!((5_800..=6_200).contains(&ms), "got {ms}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_error_prompt_file_flags_short_audio_vs_long_expected() {
+        let dir = std::env::temp_dir().join(format!("aurora_ep_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 6 秒的「提示音」，声明的歌曲 240 秒 → 命中
+        let short = dir.join("prompt.wav");
+        write_test_wav(&short, 8_000, 6);
+        assert!(detect_error_prompt_file(&short, 240_000).is_some());
+        // 同一文件但声明时长很短（<30s）→ 不判（短音频不是提示音）
+        assert!(detect_error_prompt_file(&short, 10_000).is_none());
+        // 正常长度的歌（>20s）→ 不命中
+        let long = dir.join("song.wav");
+        write_test_wav(&long, 8_000, 30);
+        assert!(detect_error_prompt_file(&long, 240_000).is_none());
+        // 文件不存在 → None，不 panic
+        assert!(detect_error_prompt_file(&dir.join("nope.wav"), 240_000).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

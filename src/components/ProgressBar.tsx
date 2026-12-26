@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { native } from "@/lib/native";
 import { formatTime } from "@/lib/format";
-import { usePlayer } from "@/store/player";
+import { isInSwitchWindow, usePlayer } from "@/store/player";
 import { cn } from "@/lib/utils";
 
 /**
@@ -50,6 +50,10 @@ export function ProgressBar({ className }: { className?: string }) {
     const off = native.onTick((pos, dur) => {
       if (draggingRef.current) return;
       if (performance.now() < lockUntil.current) return;
+      // 切歌过渡窗口内不画：此时后端上报的 pos/dur 是旧曲残留或中间态
+      // （旧曲末尾 + 新曲或旧曲的时长），直接画会把进度条甩到结尾。
+      // 窗口结束（playFile 成功）后恢复正常绘制。
+      if (isInSwitchWindow()) return;
       if (dur > 0) {
         engineDuration.current = dur;
         paint(pos / dur);

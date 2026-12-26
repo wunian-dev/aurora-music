@@ -559,14 +559,19 @@ export function NowPlaying({ onOpenDownload, onOpenSettings }: Props) {
  */
 function AlbumArtGlow({ song, playing }: { song: Song | null; playing: boolean }) {
   const cover = useLocalCover(song?.filepath);
+  // 同 AlbumArt：新歌封面还在 loading 时保留上一张封面光，避免背景先变
+  // 色相渐变再跳回封面图（切歌时「闪两次」的另一半来源）。
+  const lastUrlRef = useRef<string | null>(null);
+  if (cover.url) lastUrlRef.current = cover.url;
+  const glowUrl = cover.url ?? (cover.loading ? lastUrlRef.current : null);
   const seed = song ? `${song.title}${song.artist}` : "aurora";
   const hue = hashHue(seed, 44, 252);
 
   /** 填充：有封面用封面本身（光色随之变化），否则用同色相渐变 */
   const fill = (): React.CSSProperties =>
-    cover.url
+    glowUrl
       ? {
-          backgroundImage: `url("${cover.url}")`,
+          backgroundImage: `url("${glowUrl}")`,
           backgroundSize: "cover",
           backgroundPosition: "center",
         }

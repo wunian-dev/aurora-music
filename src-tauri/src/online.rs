@@ -287,6 +287,24 @@ fn online_add_impl(
         let _ = std::fs::remove_file(&dest);
         return add_result_json("failed", &Song::default(), "缓存内容过小，可能不是有效音频");
     }
+    // 5.2) 平台错误提示音哨兵（2026-12-26）：未登录/音源失效的酷我会返回一段
+    //      合法 mp3 提示音（约 6 秒），魔数校验拦不住 → 用实际时长 vs 声明的
+    //      duration_secs 识别，命中就删缓存并判失败（不入库）。
+    if duration_secs > 0 {
+        if let Some(actual_ms) = crate::download::quality::detect_error_prompt_file(
+            &dest,
+            duration_secs.saturating_mul(1000),
+        ) {
+            let _ = std::fs::remove_file(&dest);
+            let msg = format!(
+                "取到的是平台错误提示音（实际 {:.1}s，声明 {}s），可能是未登录或音源失效，请登录/更换音源后再试",
+                actual_ms as f64 / 1000.0,
+                duration_secs
+            );
+            crate::logger::log(&format!("[在线收听] {msg}"));
+            return add_result_json("failed", &Song::default(), &msg);
+        }
+    }
 
     // 5.5) 封面：有远程封面 URL → 下载并内嵌进缓存文件（列表/播放页的封面与本地歌一致）
     if !cover_url.trim().is_empty() {

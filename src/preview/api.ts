@@ -302,12 +302,14 @@ export const api = {
       { key: "lyric", label: "无歌词", count: 17, items: [] },
       { key: "cover", label: "无封面", count: 14, items: [] },
       { key: "naming", label: "命名不规范", count: 9, items: [] },
+      { key: "all", label: "全部歌曲", count: 128, items: [], ids: [] },
     ],
   }),
   healthDetail: async (dim: string) => {
     const label: Record<string, string> = {
       missing: "缺失文件", duplicate: "重复曲目", tags: "标签残缺",
       quality: "低码率 / 假无损", lyric: "无歌词", cover: "无封面", naming: "命名不规范",
+      all: "全部歌曲",
     };
     const mk = (i: number) => ({
       id: `demo-${dim}-${i}`,
@@ -318,8 +320,27 @@ export const api = {
       action: "none",
       size: 4_800_000 + i * 320_000,
       duration: 233_000 + i * 1000,
+      ...(dim === "all"
+        ? {
+            meta: {
+              format: "Mp3",
+              album: "示例专辑",
+              albumArtist: "五年",
+              genre: "流行",
+              year: 2023,
+              trackNo: i + 1,
+              bitrate: 320,
+              sampleRate: 44_100,
+              bitsPerSample: 16,
+              channels: 2,
+              hasCover: true,
+              hasLyric: i % 2 === 0,
+              lossless: false,
+            },
+          }
+        : {}),
     });
-    const n = dim === "naming" ? 4 : 2;
+    const n = dim === "all" ? 6 : dim === "naming" ? 4 : 2;
     return {
       key: dim,
       label: label[dim] ?? dim,
