@@ -5,6 +5,9 @@
 [![License](https://img.shields.io/github/license/wunian-dev/aurora-music?style=flat-square&color=7c6bd9)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-7c6bd9?style=flat-square)](#下载)
 
+
+<p align="center"><img src=".github/splash.png" alt="Aurora Music" /></p>
+
 本地音乐播放器。**Tauri 2 + React/TS + Rust 后端**，替代原 PySide6 版本。
 
 - 壳：Tauri 2（Rust 内核 + 系统 WebView2，非 Electron）
@@ -194,6 +197,36 @@ npm run preview:build && npm run preview:serve   # http://localhost:4180/preview
 - `updates/` 软件内更新下载的安装包
 
 首次启动会自动接管旧版 `%APPDATA%\PersonalMusicPlayer\music_data.json` 的歌单。
+
+
+## 常见问题（FAQ）
+
+**Q：怎样才能实现比特完美输出？**
+
+A：开启 WASAPI 独占模式，并让声卡接受对应的 PCM 格式。设置 → 音频输出会逐条显示「比特完美 · 独占 · 无重采样」等条件是否满足。
+
+**Q：在线收听与下载的音源来自哪里？**
+
+A：内置聚合搜索网易云、酷狗、QQ 音乐、酷我、咪咕，并支持导入兼容洛雪 lx 协议的自定义音源脚本；脚本失败会显示第三方原因并自动回退内置源。
+
+**Q：在线缓存会占用多少磁盘？**
+
+A：缓存上限 1 GB，按 LRU 自动淘汰；可在「关于」页查看占用或一键清理。
+
+**Q：关闭窗口后音乐还会继续播放吗？**
+
+A：默认关窗最小化到系统托盘、播放不中断；可在设置中改为直接退出。
+
+**Q：支持哪些音效与显示特性？**
+
+A：六段动态链（次声滤除 → 动态低频 → 谐波激励 → 压缩 → 立体声加宽 → 混响）、6 段参数 EQ、48 段实时频谱、逐字歌词扫色与桌面歌词。
+
+## 路线图
+
+- 更多音频输出策略与音效预设
+- 曲库体检维度与批量处理能力增强
+- 听歌统计与成就体系扩展
+- 软件内更新与缓存管理体验优化
 
 ## 许可证
 
