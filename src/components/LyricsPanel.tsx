@@ -1,8 +1,6 @@
 import { FileMusic, Music2, Subtitles, Type, Info } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api } from "@/lib/api";
-import type { EnergyEnvelope } from "@/lib/types";
 import { useLocalCover } from "@/lib/cover";
 import { native } from "@/lib/native";
 import { FluidBackdrop } from "./FluidBackdrop";
@@ -11,23 +9,17 @@ import { useSettings } from "@/store/settings";
 import { useApp } from "@/store/app";
 import { toast } from "@/store/toast";
 import {
-  advanceAnchor,
+  blendAnchor,
   estimatePosition,
   makeAnchor,
   heldAnimation,
-  heldAnimationFromSpans,
   heldLetterTiming,
-  spanRatio,
-  splitChars,
-  allocateCharSpansByEnergy,
+  uniformSweepRatio,
   HELD_THRESHOLD_DEFAULT,
   HELD_THRESHOLD_MAX,
   HELD_THRESHOLD_MIN,
-  splitCharSpans,
-  splitCharSpansFromTimes,
 } from "@/lib/karaoke";
 import { cn } from "@/lib/utils";
-import { resolveMotionFx } from "@/lib/lyricFx";
 
 /**
  * 歌词字号三档。
@@ -42,24 +34,19 @@ const FONT_STEPS = [
 ] as const;
 
 /**
- * 歌词特效读取：全部从设置读，缺省值按 2026-12-24 拍板（默认开，可关）。
- *   glow      1 · 逐字弹性发光（扫到的字外发光 + 亮度）
- *   fade      2 · 唱过累加淡出（唱完先保持、再渐隐）
- *   base      3 · 当前行精致底座（竖条 + 内阴影 + 内边框）
- *   entrance  7 · 逐字入场（新行每个字错峰淡入上浮）
- *   held        · 长音涟漪（与逐字入场互斥：CSS 入场动画保持态会盖掉涟漪的 transform）
+ * 歌词特效读取：全部从设置读，默认开、可单独关。
+ *   glow · 逐字提亮（扫到的字颜色轻微提亮）
+ *   fade · 唱过淡出（唱完先保持、再渐隐）
+ *   base · 当前行精致底座（竖条 + 内阴影 + 内边框）
+ *   held · 长音涟漪（长音经过时泛起柔和亮色波）
+ * 逐字入场特效已于 2026-12-30 按用户要求移除（不再有任何入场动画与互斥逻辑）。
  */
 function readFx(settings: ReturnType<typeof useSettings.getState>) {
-  const motion = resolveMotionFx(
-    settings.get("lyricFxEntrance", true),
-    settings.get("lyricFxHeld", true)
-  );
   return {
     glow: Boolean(settings.get("lyricFxGlow", true)),
     fade: Boolean(settings.get("lyricFxFade", true)),
     base: Boolean(settings.get("lyricFxBase", true)),
-    entrance: motion.entrance,
-    held: motion.held,
+    held: Boolean(settings.get("lyricFxHeld", true)),
   };
 }
 
@@ -109,42 +96,14 @@ export function LyricsPanel({ className }: { className?: string }) {
   const listRef = useRef<HTMLDivElement>(null);
   const listInnerRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
-  /** 当前行的逐字元素：键是 `${行索引}:${字索引}` */
-  const charRefs = useRef<Record<string, HTMLSpanElement | null>>({});
-  /**
-   * 当前歌曲的能量包络（用于普通 LRC 的逐字分配）。
-   *
-   * 用 ref 不用 state：它只被每帧的绘制循环读取，更新它不该触发重渲染。
-   * 分析是异步的，晚到不影响 —— 下一帧自然就用上了。
-   */
-  const envelopeRef = useRef<EnergyEnvelope | null>(null);
-
-  // 换歌 → 后台分析能量包络（离线，和播放状态无关）
-  const songPath = song?.filepath ?? "";
-  useEffect(() => {
-    envelopeRef.current = null;
-    if (!songPath) return;
-    let cancelled = false;
-    // 🔴 用 try/catch 包住同步部分：如果 api 上根本没这个函数
-    // （老版本后端、或预览 mock 漏了），调用会**同步抛错**，
-    // 而 .catch() 接不住同步异常 —— 整个歌词面板会崩掉。
-    // 2026-12-11 预览环境就踩了这一下。
-    try {
-      void api
-        .analyzeEnergy(songPath)
-        .then((env) => {
-          if (!cancelled) envelopeRef.current = env;
-        })
-        .catch(() => {
-          // 分析失败不致命：逐字分配退回平分估算
-        });
-    } catch {
-      // 没有这个能力就静默跳过
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [songPath]);
+  /** 当前行上层高亮文字层（实心 color，靠 clipPath 匀速揭开） */
+  const sweepOverlayRef = useRef<HTMLSpanElement | null>(null);
+  /** 当前渲染的 active 行下标：帧循环只画已挂载的 active 行，避免和 store 更新错位 */
+  const lyricIndexRef = useRef(lyricIndex);
+  lyricIndexRef.current = lyricIndex;
+  /** 切行 / 改字号 / 改特效开关时置脏，下一帧一次性重建缓存并重绘 */
+  const dirtyRef = useRef(true);
+  const wakeLoopRef = useRef<() => void>(() => {});
 
   // 行切换 → 居中滚动
   useEffect(() => {
@@ -154,193 +113,180 @@ export function LyricsPanel({ className }: { className?: string }) {
     if (el) el.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [lyricIndex]);
 
-  // 卡拉 OK 填充：每帧直写 DOM，不触发 React 重渲染
+  /**
+   * 卡拉 OK 连续扫色（rAF 驱动，不触发 React 重渲染）：
+   * - 主绘制放在 rAF 里按平滑外推时钟每帧推进（而不是在 100ms 一次的 native.onTick 里直接画字，
+   *   10Hz 画字必然一顿一顿）；
+   * - onTick 只更新锚点（blendAnchor 每次吸收 25% 偏差，只有 seek/恢复等 >220ms 偏差才硬重锚）；
+   * - 播放中跑 rAF（120Hz 屏按 ~14ms 节流绘制），暂停画完最后一帧后停表，隐藏窗口彻底停表。
+   */
   useEffect(() => {
-    let last = -1;
+    let raf = 0;
+    let running = false;
+    let lastPaintAt = 0;
     let anchor = makeAnchor(0, performance.now(), 1, false);
-    let lastPos = -1;
-    let lastPlaying = false;
-    /** 当前行各字上次写入的 color 字符串：值没变就不碰 DOM */
-    const lastColors: string[] = [];
+    let lastClip = "";
+    let lastOverlayColor = "";
+    const lastFades: Record<number, string> = {};
 
-    // 当前行字级切分 / span / 长音 Map 缓存：只在切行、行时间轴或能量包络变化时重算，
-    // 不再每 100ms 重复分配数组和 Map。恢复可见后的第一轮 tick 会立即重绘。
+    // 当前行长音波缓存：只在切行或参数变化时重算
     let cachedKey: {
       line: unknown;
       end: number;
-      env: unknown;
-      held: unknown;
+      held: boolean;
       th: number;
     } | null = null;
-    let cachedChars: string[] = [];
-    let cachedSpans: ReturnType<typeof splitCharSpans> = [];
-    let cachedHeldMap: Map<number, NonNullable<ReturnType<typeof heldAnimation>>[number]> | null = null;
+    let cachedHeldList: NonNullable<ReturnType<typeof heldAnimation>> | null = null;
 
-    const off = native.onTick((pos, _dur, playing) => {
-      if (document.hidden) return;
-      const lineList = usePlayer.getState().lyrics;
-      if (!lineList.length) return;
-
-      // 位置或播放状态变了 → 更新锚点（只有真的来新位置才重锚）
-      if (pos !== lastPos || playing !== lastPlaying) {
-        const now = performance.now();
-        anchor = advanceAnchor(anchor, pos, now, 1, playing, pos !== lastPos);
-        lastPos = pos;
-        lastPlaying = playing;
+    const frame = (now: number) => {
+      if (!running) return;
+      if (document.hidden) {
+        running = false;
+        raf = 0;
+        return;
       }
+      main: {
+        // 120Hz 屏按 ~14ms 节流绘制（跳过本次绘制用 break，绝不另排一帧）
+        if (anchor.playing && now - lastPaintAt < 14) break main;
+        lastPaintAt = now;
+        const lineList = usePlayer.getState().lyrics;
+        if (!lineList.length) break main;
 
-      // 用外推出来的位置找当前行，行内再按字数插值算字级进度
-      const estimated = estimatePosition(anchor, performance.now());
-      let lo = 0;
-      let hi = lineList.length - 1;
-      let found = -1;
-      while (lo <= hi) {
-        const mid = (lo + hi) >> 1;
-        if (lineList[mid].timeMs <= estimated + 30) {
-          found = mid;
-          lo = mid + 1;
-        } else {
-          hi = mid - 1;
+        // 只画 React 已挂载的当前活动行
+        const found = lyricIndexRef.current;
+        if (found < 0 || found >= lineList.length) break main;
+        const estimated = estimatePosition(anchor, now);
+
+        if (dirtyRef.current) {
+          lastClip = "";
+          lastOverlayColor = "";
+          cachedKey = null;
+          dirtyRef.current = false;
         }
-      }
-        if (found !== last) {
-          // 行切换：把上一行的字色、位移和光晕全部复位。
-          for (const key of Object.keys(charRefs.current)) {
-            const el = charRefs.current[key];
-            if (el) {
-              el.style.color = "";
-              el.style.transform = "";
-              el.style.textShadow = "";
-              el.style.filter = "";
-              el.style.opacity = "";
-            }
-          }
-          lastColors.length = 0;
-          last = found;
-        }
-      if (found >= 0) {
+
         const curLine = lineList[found];
         const lineStart = curLine.timeMs;
         const lineEnd = lineList[found + 1]?.timeMs ?? lineStart + 4500;
         const elapsed = estimated - lineStart;
         const lineText = curLine.text || "";
         const lineDur = Math.max(0, lineEnd - lineStart);
-        const env = envelopeRef.current;
         const heldOn = fxRef.current.held;
         const heldTh = heldThresholdRef.current;
         if (
           !cachedKey ||
           cachedKey.line !== curLine ||
           cachedKey.end !== lineEnd ||
-          cachedKey.env !== env ||
           cachedKey.held !== heldOn ||
           cachedKey.th !== heldTh
         ) {
-          cachedKey = { line: curLine, end: lineEnd, env, held: heldOn, th: heldTh };
-          cachedChars = splitChars(lineText);
-          const hasWordTimes = (curLine.wordTimes?.length ?? 0) > 0;
-          const spans =
-            (hasWordTimes
-              ? splitCharSpansFromTimes(lineText, curLine.wordTimes ?? [], lineDur)
-              : null) ??
-            allocateCharSpansByEnergy(
-              cachedChars.length,
-              lineStart,
-              lineEnd,
-              env ? { rms: env.rms, stepMs: env.stepMs } : null
-            ) ??
-            splitCharSpans(lineText, lineDur);
-          cachedSpans = spans;
-          const heldList = !heldOn
-            ? null
-            : hasWordTimes || env
-              ? heldAnimationFromSpans(lineText, spans, lineDur, heldTh)
-              : heldAnimation(lineText, lineDur, heldTh);
-          cachedHeldMap = heldList
-            ? new Map(heldList.map((a) => [a.charIndex, a]))
-            : null;
+          cachedKey = { line: curLine, end: lineEnd, held: heldOn, th: heldTh };
+          cachedHeldList = !heldOn ? null : heldAnimation(lineText, lineDur, heldTh);
         }
-        const chars = cachedChars;
-        const spans = cachedSpans;
-        const heldMap = fxRef.current.held
-          ? cachedHeldMap
-          : null;
+        const heldMap = fxRef.current.held ? cachedHeldList : null;
 
-        // ---- 唱完后的「保持 → 淡出」：用行级 CSS 变量驱动已唱行的透明度。
-        //      每帧只写 1 个变量（当前行所在行的下一行开始算），不遍历全表。
-        //      时间基准用真实 position（elapsed 是估计值，够用）。
+        // 唱完后的「保持 → 淡出」：值没变不写 DOM
         if (fxRef.current.fade) {
-          // 只从「刚唱完的那一行」往回找 6 行：更早的行早已淡到下限，不用每帧碰。
-          // 每帧至多写 6 个 CSS 变量，行数再多也不影响开销。
           for (let k = Math.max(0, found - 1); k >= Math.max(0, found - 6); k--) {
             const row = rowRefs.current[k];
             if (!row) continue;
             const end = lineList[k + 1]?.timeMs;
             if (end === undefined) continue;
             const passedMs = estimated - end;
-            // 保持期：1；之后 2.2s 内线性淡到 0.55
             const t = Math.min(1, Math.max(0, (passedMs - FADE_HOLD_MS) / 2200));
-            row.style.setProperty("--lyric-fade", String(1 - t * 0.45));
+            const nextFade = (1 - t * 0.45).toFixed(3);
+            if (lastFades[k] !== nextFade) {
+              row.style.setProperty("--lyric-fade", nextFade);
+              lastFades[k] = nextFade;
+            }
           }
         }
 
-        // 逐字扫色：直接写普通实心 color，不用 background-clip:text。
-        // 原因（2026-12-29 截图实证）：color:transparent + 渐变裁切在字盒边界留红丝，
-        // 再叠加 filter/drop-shadow/scale 后 Chromium 走离屏位图合成，未唱灰字出现团块脏斑。
-        // 直接插值 color 让字形始终走原生文本光栅化，边缘干净；渐变分界只体现在字色深浅变化。
-        for (let ci = 0; ci < chars.length; ci++) {
-          const el = charRefs.current[`${found}:${ci}`];
-          if (!el) continue;
-          const r = spanRatio(spans[ci], elapsed);
-          const nextColor =
-            r <= 0.001
-              ? "var(--lyric-base)"
-              : r >= 0.999
-                ? "var(--lyric-sung)"
-                : `color-mix(in srgb, var(--lyric-sung) ${(r * 100).toFixed(1)}%, var(--lyric-base))`;
+        // 真正的「匀速扫色」：一条空间分界线按 uniformSweepRatio 从 0 → 100% 严格线性扫过整行。
+        // 底层纯底色文字 + 上层纯高亮实心文字，同一字符串同一盒模型（字形逐像素对齐），
+        // 上层仅做 clip-path 横向裁切。无 background-clip、无滤镜、无逐字闪烁/提色脉冲。
+        const overlay = sweepOverlayRef.current;
+        if (overlay) {
+          const p = uniformSweepRatio(elapsed, lineDur);
+          const nextClip = `inset(0 ${((1 - p) * 100).toFixed(3)}% 0 0)`;
+          if (nextClip !== lastClip) {
+            overlay.style.clipPath = nextClip;
+            lastClip = nextClip;
+          }
 
-          // 发光与长音涟漪都做成「颜色提亮波」，不对字形做 transform / text-shadow / filter。
-          // 非整数 DPI（125%/150%）下任何亚像素 translateY 或光晕滤镜都会让中文字笔画发虚。
+          // 长音 / 发光改为整条已唱文字的极缓慢亮度起伏（周期以秒计，绝不逐字脉冲）
           let sheen = 0;
-          if (fxRef.current.glow && r > 0 && r < 1) {
-            sheen = Math.sin(Math.PI * r) * 0.16; // 当前扫色字轻微提亮
+          if (fxRef.current.glow && p > 0 && p < 1) sheen = 0.06;
+          if (heldMap && heldMap.length) {
+            let waveMax = 0;
+            for (const anim of heldMap) {
+              const { durationMs, delayMs } = heldLetterTiming(
+                anim.index,
+                anim.total,
+                lineDur,
+                elapsed,
+                1
+              );
+              const t = Math.min(1, Math.max(0, (elapsed - delayMs) / Math.max(1, durationMs)));
+              waveMax = Math.max(waveMax, Math.sin(Math.PI * t) * anim.strength);
+            }
+            sheen = Math.max(sheen, waveMax * 0.14);
           }
-          const anim = heldMap?.get(ci);
-          if (anim && r >= 0.999) {
-            const { durationMs, delayMs } = heldLetterTiming(
-              anim.index,
-              anim.total,
-              Math.max(0, lineEnd - lineStart),
-              elapsed,
-              1
-            );
-            const t = Math.min(
-              1,
-              Math.max(0, (elapsed - delayMs) / Math.max(1, durationMs))
-            );
-            // 长音波峰：已唱字在涟漪经过时短暂提亮，视觉上仍是一道从左到右的波浪
-            const wave = Math.sin(Math.PI * t) * anim.strength;
-            sheen = Math.max(sheen, wave * 0.24);
-          }
-          const finalColor =
-            sheen > 0.01
+          const nextOverlayColor =
+            sheen > 0.005
               ? `color-mix(in srgb, var(--lyric-sung) ${(100 - sheen * 100).toFixed(1)}%, #ffffff)`
-              : nextColor;
-          const finalColorKey = `${nextColor}|${finalColor}`;
-          if (lastColors[ci] !== finalColorKey) {
-            el.style.color = finalColor;
-            lastColors[ci] = finalColorKey;
+              : "var(--lyric-sung)";
+          if (nextOverlayColor !== lastOverlayColor) {
+            overlay.style.color = nextOverlayColor;
+            lastOverlayColor = nextOverlayColor;
           }
-          if (el.style.transform) el.style.transform = "";
-          if (el.style.textShadow) el.style.textShadow = "";
-          // 逐字入场 CSS 动画控制 opacity；非入场态保持 1，绝不写半透明压灰字色
-          if (!fxRef.current.entrance && el.style.opacity) el.style.opacity = "";
-          if (el.style.filter) el.style.filter = "";
         }
       }
+      if (anchor.playing) {
+        raf = requestAnimationFrame(frame);
+      } else {
+        // 暂停：最后一帧已画完，彻底休眠；恢复播放由 onTick 唤醒
+        running = false;
+        raf = 0;
+      }
+    };
+
+    const startLoop = () => {
+      if (running || document.hidden) return;
+      running = true;
+      lastPaintAt = 0;
+      raf = requestAnimationFrame(frame);
+    };
+    wakeLoopRef.current = startLoop;
+
+    const off = native.onTick((pos, _dur, playing) => {
+      const now = performance.now();
+      // 只更新锚点，不在回调里直接刷字色
+      anchor = blendAnchor(anchor, pos, now, playing, 220, 0.25);
+      startLoop();
     });
-    return off;
+
+    const onVis = () => {
+      if (!document.hidden) startLoop();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    startLoop();
+
+    return () => {
+      off();
+      document.removeEventListener("visibilitychange", onVis);
+      if (raf) cancelAnimationFrame(raf);
+      running = false;
+      raf = 0;
+      wakeLoopRef.current = () => {};
+    };
   }, []);
+
+  // 切行 / 字号 / 特效开关变化：标脏并唤醒帧循环（暂停态也会立即重绘一次）
+  useEffect(() => {
+    lyricIndexRef.current = lyricIndex;
+    dirtyRef.current = true;
+    wakeLoopRef.current();
+  }, [lyricIndex, fontStep, lyrics, fx.glow, fx.fade, fx.base, fx.held, heldThresholdValue]);
 
   const pickLyric = async () => {
     if (!song) return;
@@ -438,7 +384,6 @@ export function LyricsPanel({ className }: { className?: string }) {
               const active = i === lyricIndex;
               const passed = i < lyricIndex;
               const text = line.text || "♪";
-              const chars = splitChars(text);
               // 已唱行：唱完后「保持 → 淡出」的透明度由帧循环写入行级变量
               // （默认 1；没变量时用 0.72 兜底，等价于原来的 ink-3/75 观感）
               const fadeStyle = passed && fx.fade ? { ["--lyric-fade" as string]: "0.72" } : undefined;
@@ -470,18 +415,16 @@ export function LyricsPanel({ className }: { className?: string }) {
                       aria-hidden
                     />
                   )}
-                  {/* ---------- 单层实心文字 + color 插值扫色 ----------
-                      每个字就是一个普通 color 文字节点：未唱纯底色、唱到按进度与已唱色插值。
-                      不使用 background-clip:text / color:transparent / filter 光晕，
-                      从根上避免字盒边界色丝与离屏位图合成造成的灰字脏斑。 */}
+                  {/* ---------- 双层整串文字 + clip-path 匀速空间扫色 ----------
+                      两层都是同一字符串、同一字号/字重/字距/行高的普通实心 color 文字，
+                      排版结果逐像素一致；上层只做横向 clip-path 裁切（分界线匀速从左往右推进）。
+                      不用 background-clip:text、不用 filter/transform、不拆字。 */}
                   <span
                     className={cn(
                       "block whitespace-nowrap transition-[font-size] duration-300 ease-soft",
                       active
-                        ? "font-semibold leading-[1.5] tracking-tight"
-                        : passed
-                          ? "leading-[1.7] text-ink-3"
-                          : "leading-[1.7] text-ink-3"
+                        ? "relative font-semibold leading-[1.5] tracking-tight"
+                        : "leading-[1.7] text-ink-3"
                     )}
                     style={{
                       fontSize: `${active ? fs.active : fs.normal}px`,
@@ -492,31 +435,23 @@ export function LyricsPanel({ className }: { className?: string }) {
                           : undefined),
                     }}
                   >
-                    {active
-                      ? chars.map((ch, ci) => (
-                          <span
-                            key={ci}
-                            ref={(el) => {
-                              if (el) charRefs.current[`${i}:${ci}`] = el;
-                              else delete charRefs.current[`${i}:${ci}`];
-                            }}
-                            className={cn(
-                              "inline-block whitespace-pre",
-                              // 7 · 逐字入场：新行每个字错峰淡入上浮（120ms 内错峰，30ms/字）
-                              //    仅在「这一行刚变成当前行」时生效；靠 key 变化触发一次性动画。
-                              fx.entrance && "lyric-char-in"
-                            )}
-                            style={{
-                              lineHeight: 1.5,
-                              color: "var(--lyric-base)",
-                              // 逐字入场的错峰延迟（第 5 个之后不再加，防止行太长等太久）
-                              animationDelay: fx.entrance ? `${Math.min(ci, 6) * 22}ms` : undefined,
-                            }}
-                          >
-                            {ch}
-                          </span>
-                        ))
-                      : text}
+                    {active ? (
+                      <>
+                        <span className="block whitespace-nowrap" style={{ color: "var(--lyric-base)" }}>
+                          {text}
+                        </span>
+                        <span
+                          ref={sweepOverlayRef}
+                          aria-hidden
+                          className="pointer-events-none absolute inset-0 block whitespace-nowrap"
+                          style={{ color: "var(--lyric-sung)", clipPath: "inset(0 100% 0 0)" }}
+                        >
+                          {text}
+                        </span>
+                      </>
+                    ) : (
+                      text
+                    )}
                   </span>
                 </div>
               );

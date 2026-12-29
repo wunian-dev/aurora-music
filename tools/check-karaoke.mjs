@@ -28,6 +28,7 @@ if (!existsSync(file)) throw new Error("karaoke.js not produced");
 const {
   splitChars, splitCharSpans, spanRatio, makeAnchor, estimatePosition, advanceAnchor,
   isHeldNote, heldStrength, heldLetterTiming,
+  uniformSweepRatio, blendAnchor,
 } = await import("file://" + file.replace(/\\/g, "/"));
 
 const results = [];
@@ -89,6 +90,47 @@ check("涟漪：后面的字延迟更大、时长更短",
 check("长音涟漪所有字同时结束",
   Math.abs(t0.delayMs + t0.durationMs - (t3.delayMs + t3.durationMs)) < 1,
   `end ${(t0.delayMs + t0.durationMs).toFixed(0)} vs ${(t3.delayMs + t3.durationMs).toFixed(0)}`);
+
+// 7. uniformSweepRatio：整行严格匀速（像素位移与时间成严格正比）
+const uVals = [0, 1000, 2000, 3000, 4000, 5000].map((t) => uniformSweepRatio(t, 4000));
+check("uniformSweepRatio 严格线性匀速 + 两端夹紧",
+  Math.abs(uVals[0] - 0) < 1e-9 && Math.abs(uVals[1] - 0.25) < 1e-9 &&
+  Math.abs(uVals[2] - 0.5) < 1e-9 && Math.abs(uVals[3] - 0.75) < 1e-9 &&
+  uVals[4] === 1 && uVals[5] === 1,
+  JSON.stringify(uVals));
+
+let uniformStep = true;
+const step0 = uniformSweepRatio(16, 4000) - uniformSweepRatio(0, 4000);
+for (let t = 16; t < 4000; t += 16) {
+  if (Math.abs((uniformSweepRatio(t + 16, 4000) - uniformSweepRatio(t, 4000)) - step0) > 1e-9) uniformStep = false;
+}
+check("任意相邻 16ms 帧的扫色位移增量完全相等（恒定像素速度）", uniformStep, `step0=${step0}`);
+
+// 8. blendAnchor：平滑吸收 ±35ms 轮询抖动，单帧步长比原始硬重置更平稳；暂停冻结、seek 硬重锚
+const jitter = [0, 35, -28, 30, -32, 25, -30, 18, -22, 31, -26, 20, -18, 24, -29, 15, -12, 20, -15, 10];
+let anchorS = makeAnchor(10000, 0, 1, true);
+let prevEst = 10000;
+let rawMaxStep = 0, blendMaxStep = 0, neverBack = true;
+let prevRaw = 10000;
+for (let i = 1; i <= 20; i++) {
+  const nowMs = i * 100;
+  const rawPos = 10000 + nowMs + jitter[i % jitter.length]; // 模拟 100ms 轮询 ±30ms 抖动
+  anchorS = blendAnchor(anchorS, rawPos, nowMs, true, 220, 0.25);
+  const est = estimatePosition(anchorS, nowMs);
+  if (est < prevEst - 1e-6) neverBack = false;
+  rawMaxStep = Math.max(rawMaxStep, Math.abs(rawPos - prevRaw));
+  blendMaxStep = Math.max(blendMaxStep, Math.abs(est - prevEst));
+  prevRaw = rawPos;
+  prevEst = est;
+}
+check("blendAnchor 吸收轮询抖动：位置从不倒退且最大步长远小于硬重置",
+  neverBack && blendMaxStep < rawMaxStep * 0.7,
+  `rawMaxStep=${rawMaxStep.toFixed(1)}ms, blendMaxStep=${blendMaxStep.toFixed(1)}ms, neverBack=${neverBack}`);
+
+const pz = blendAnchor(makeAnchor(12345, 0, 1, true), 12400, 100, false);
+check("blendAnchor 暂停冻结不外推", estimatePosition(pz, 5000) === 12400);
+const sk = blendAnchor(makeAnchor(10000, 0, 1, true), 20000, 100, true, 220, 0.25);
+check("blendAnchor 偏差 >220ms（seek/切歌）立即硬对齐", estimatePosition(sk, 100) === 20000);
 
 rmSync(out, { recursive: true, force: true });
 

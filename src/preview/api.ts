@@ -569,7 +569,12 @@ export const api = {
     return { kind: "failed" as const, message: "preview 不支持在线收听" };
   },
   onlineClearCache: async () => ({ removed: 0, removedSongs: 0 }),
-  onlineCacheStats: async () => ({ bytes: 0, files: 0, limit: 1073741824 }),
+  onlineCacheStats: async () => ({
+    bytes: 0,
+    files: 0,
+    limit: 1073741824,
+    dir: "C:/AuroraData/stream",
+  }),
   onlineRepair: async () => ({ ok: false, cover: false, lyric: false }),
   appVersion: async () => "2.0.0",
   getUpdateNotesCache: async () => ({

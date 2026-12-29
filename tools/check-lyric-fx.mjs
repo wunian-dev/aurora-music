@@ -1,86 +1,48 @@
 #!/usr/bin/env node
 /**
- * 「逐字入场 ↔ 长音涟漪」互斥开关自检：
- * 1) 跑纯函数状态迁移（开 A 关 B、关一个不强开另一个、脏配置解析唯一生效）；
- * 2) 源码契约守护：LyricsPanel 与 SettingsDialog 都必须经过 resolveMotionFx / toggleMotionFx，
- *    且涟漪写入 transform 的内联分支受 held 开关约束，防止以后改代码把互斥绕开。
+ * 歌词面板特效与扫色契约自检（2026-12-30 更新）：
+ * 1) 逐字入场特效已按用户要求彻底移除（组件、设置开关、CSS、互斥模块均不得残留）；
+ * 2) 主面板扫色走 rAF + blendAnchor 平滑锚点 + smoothSweepSpans，不在 100ms onTick 里直接画字、
+ *    也不再用能量包络 onset 切悬殊字时长（防「一顿一顿」回归）；
+ * 3) 字色保持普通实心 color 插值，不回退 background-clip:text 透明字或 drop-shadow 滤镜；
+ * 4) 长音涟漪为独立开关并受 fxRef.current.held 约束。
  */
-import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
-import os from "node:os";
-import { pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
-const require = createRequire(import.meta.url);
-const esbuild = require("esbuild");
-const root = process.cwd();
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+const panelCode = stripComments(readFileSync(path.join(root, "src/components/LyricsPanel.tsx"), "utf8"));
+const dialogCode = stripComments(readFileSync(path.join(root, "src/components/SettingsDialog.tsx"), "utf8"));
+const cssSrc = readFileSync(path.join(root, "src/styles/index.css"), "utf8");
 
-const tmp = mkdtempSync(path.join(os.tmpdir(), "aurora-lyric-fx-"));
+const checks = [
+  ["互斥模块 lyricFx.ts 已删除", !existsSync(path.join(root, "src/lib/lyricFx.ts"))],
+  ["LyricsPanel 不再引用逐字入场 / 互斥逻辑",
+    !panelCode.includes("lyricFxEntrance") && !panelCode.includes("lyric-char-in") && !panelCode.includes("resolveMotionFx")],
+  ["SettingsDialog 不再提供逐字入场开关",
+    !dialogCode.includes("lyricFxEntrance") && !dialogCode.includes("逐字入场") && !dialogCode.includes("toggleMotionFx") && !dialogCode.includes("motionFx")],
+  ["index.css 不再残留 lyric-char-in 动画", !cssSrc.includes("lyric-char-in")],
+  ["SettingsDialog 长音涟漪为直接读写的独立开关",
+    dialogCode.includes('settings.get<boolean>("lyricFxHeld", true)') && dialogCode.includes('settings.set("lyricFxHeld", v)') && dialogCode.includes('label="长音涟漪"')],
+  ["LyricsPanel 计算 heldMap 受 fxRef.current.held 约束", /heldMap\s*=\s*fxRef\.current\.held\s*\n?\s*\?/.test(panelCode)],
+  ["LyricsPanel 使用 rAF 帧循环推进扫色（非 100ms onTick 直刷）",
+    /const\s+frame\s*=\s*\(now:\s*number\)\s*=>/.test(panelCode) && panelCode.includes("raf = requestAnimationFrame(frame)")],
+  ["onTick 只通过 blendAnchor 更新平滑锚点，不用 advanceAnchor 每 100ms 硬重置",
+    panelCode.includes("blendAnchor(") && !panelCode.includes("advanceAnchor(")],
+  ["主扫色按 uniformSweepRatio 整行严格匀速推进，不逐字 spanRatio 分段、不用能量峰切分",
+    panelCode.includes("uniformSweepRatio(") && !panelCode.includes("spanRatio(") && !panelCode.includes("allocateCharSpansByEnergy(") && !panelCode.includes("analyzeEnergy(")],
+  ["暂停态画完最后一帧后 rAF 休眠（非永久空转）",
+    panelCode.includes("if (anchor.playing) {\n        raf = requestAnimationFrame(frame)")],
+  ["当前行用双层实心 color 文字 + 上层 clipPath 匀速裁切，不回退 background-clip 渐变字",
+    panelCode.includes("sweepOverlayRef") && panelCode.includes("overlay.style.clipPath") && !panelCode.includes("WebkitBackgroundClip") && !panelCode.includes("backgroundClip") && !panelCode.includes("drop-shadow(")],
+];
+
 let failed = 0;
-try {
-  const outfile = path.join(tmp, "lyricFx.mjs");
-  await esbuild.build({
-    entryPoints: [path.join(root, "src/lib/lyricFx.ts")],
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    outfile,
-  });
-  const { resolveMotionFx, toggleMotionFx } = await import(pathToFileURL(outfile).href);
-
-  const checks = [
-    [
-      "打开逐字入场 → 长音涟漪自动关闭",
-      JSON.stringify(toggleMotionFx("entrance", true, { entrance: false, held: true })) ===
-        JSON.stringify({ lyricFxEntrance: true, lyricFxHeld: false }),
-    ],
-    [
-      "打开长音涟漪 → 逐字入场自动关闭",
-      JSON.stringify(toggleMotionFx("held", true, { entrance: true, held: false })) ===
-        JSON.stringify({ lyricFxEntrance: false, lyricFxHeld: true }),
-    ],
-    [
-      "关闭一个不会强行打开另一个（允许两个都关）",
-      JSON.stringify(toggleMotionFx("held", false, { entrance: false, held: true })) ===
-        JSON.stringify({ lyricFxEntrance: false, lyricFxHeld: false }) &&
-        JSON.stringify(toggleMotionFx("entrance", false, { entrance: true, held: false })) ===
-          JSON.stringify({ lyricFxEntrance: false, lyricFxHeld: false }),
-    ],
-    [
-      "旧配置两者皆缺省 true → 解析后只开涟漪，开关显示与播放一致",
-      resolveMotionFx(undefined, undefined).entrance === false &&
-        resolveMotionFx(undefined, undefined).held === true,
-    ],
-    [
-      "脏配置两者均 true → 确定性收敛到单一开启（涟漪优先），绝不双开",
-      (() => {
-        const r = resolveMotionFx(true, true);
-        return r.entrance !== r.held && r.held === true;
-      })(),
-    ],
-  ];
-
-  for (const [name, ok] of checks) {
-    console.log(`${ok ? "PASS" : "FAIL"}  ${name}`);
-    if (!ok) failed++;
-  }
-
-  const panelSrc = readFileSync(path.join(root, "src/components/LyricsPanel.tsx"), "utf8");
-  const dialogSrc = readFileSync(path.join(root, "src/components/SettingsDialog.tsx"), "utf8");
-  const srcChecks = [
-    ["LyricsPanel 通过 resolveMotionFx 读取互斥状态", panelSrc.includes("resolveMotionFx(")],
-    ["LyricsPanel 计算涟漪 heldMap 受 fxRef.current.held 约束", /heldMap\s*=\s*fxRef\.current\.held\s*\n?\s*\?/.test(panelSrc)],
-    ["SettingsDialog 通过 toggleMotionFx 写入互斥开关", dialogSrc.includes("toggleMotionFx(")],
-    ["SettingsDialog 开关展示使用解析后的互斥状态而非裸存储值", !dialogSrc.includes('value: fxEntrance')],
-    ["LyricsPanel 逐字扫色使用实心 color 插值，不回退到 background-clip:text 透明字（防边界色丝/滤镜脏斑）",
-      !panelSrc.includes("WebkitBackgroundClip") && !panelSrc.includes("drop-shadow(")],
-  ];
-  for (const [name, ok] of srcChecks) {
-    console.log(`${ok ? "PASS" : "FAIL"}  ${name}`);
-    if (!ok) failed++;
-  }
-} finally {
-  rmSync(tmp, { recursive: true, force: true });
+for (const [name, ok] of checks) {
+  console.log(`${ok ? "PASS" : "FAIL"}  ${name}`);
+  if (!ok) failed++;
 }
-console.log(failed === 0 ? "歌词动效互斥自检全部通过" : `歌词动效互斥自检失败 ${failed} 项`);
+console.log(failed === 0 ? "歌词扫色与特效契约自检全部通过" : `歌词自检失败 ${failed} 项`);
 process.exit(failed ? 1 : 0);

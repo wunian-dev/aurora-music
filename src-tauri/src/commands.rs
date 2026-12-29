@@ -81,6 +81,9 @@ fn import_paths(state: &AppState, paths: Vec<String>) -> ImportOutcome {
     let mut added = 0usize;
     let mut skipped = 0usize;
 
+    let stream_dir_key = path_key(&crate::online::stream_dir(&state.dir).to_string_lossy());
+    let stream_prefix = format!("{}\\", stream_dir_key.trim_end_matches('\\'));
+
     let existing: Vec<String> = state.read(|d| d.songs.iter().map(|s| path_key(&s.filepath)).collect());
     let mut seen: std::collections::HashSet<String> = existing.into_iter().collect();
 
@@ -90,7 +93,14 @@ fn import_paths(state: &AppState, paths: Vec<String>) -> ImportOutcome {
             skipped += 1;
             continue;
         }
-        let key = path_key(&p);
+        // 在线缓存文件（<数据目录>\stream\...）是在线歌的本地缓存副本，
+        // 绝不能作为「本地歌」再次导入，否则在线歌会被复制成 online=None 的本地条目。
+        let p_key = path_key(&p);
+        if p_key == stream_dir_key || p_key.starts_with(&stream_prefix) {
+            skipped += 1;
+            continue;
+        }
+        let key = p_key;
         if seen.contains(&key) {
             skipped += 1;
             continue;
@@ -239,33 +249,65 @@ pub async fn rescan_folders(app: AppHandle) -> ImportOutcome {
             })
             .unwrap_or_default();
 
+        let stream_dir = crate::online::stream_dir(&state.dir);
+        let data_dir_key = path_key(&state.dir.to_string_lossy());
+        let stream_dir_key = path_key(&stream_dir.to_string_lossy());
+        let stream_prefix = format!("{}\\", stream_dir_key.trim_end_matches('\\'));
+
         let mut changed = false;
         if !folders.is_empty() {
             // 1. 移除本地已不存在的歌曲
-            let mut removed = false;
+            // 🔴 铁律（2026-12-30）：本地文件夹同步只管本地歌（online.is_none()），
+            //    在线歌（online.is_some()）的索引和歌单引用绝不因本地扫描/文件存在性检查被删。
+            //    用户搬本地音乐文件夹重开时，本地歌按磁盘实况增减是对的，在线歌必须原样保留。
+            let mut removed_local = 0usize;
             state.write(|d| {
                 let before = d.songs.len();
-                d.songs.retain(|s| Path::new(&s.filepath).is_file());
-                removed = d.songs.len() != before;
-                if removed {
+                d.songs.retain(|s| {
+                    s.online.is_some()
+                        || s.filepath.is_empty()
+                        || Path::new(&s.filepath).is_file()
+                });
+                removed_local = before - d.songs.len();
+                if removed_local > 0 {
                     let alive: std::collections::HashSet<String> =
                         d.songs.iter().map(|s| s.id.clone()).collect();
                     for pl in &mut d.playlists {
+                        // 只清理确实已不在曲库中的 id；保留的在线歌 id 不会被误剔
                         pl.song_ids.retain(|id| alive.contains(id));
                     }
                 }
             });
-            changed |= removed;
+            if removed_local > 0 {
+                crate::logger::log(&format!(
+                    "[扫描] 清理本地失效歌曲 {} 首（在线歌曲保留）",
+                    removed_local
+                ));
+            }
+            changed |= removed_local > 0;
 
-            // 2. 补入新增文件
+            // 2. 补入新增文件（跳过应用数据目录与在线缓存目录，避免把在线缓存当本地歌导入）
             let mut files: Vec<String> = Vec::new();
             for folder in &folders {
                 if !Path::new(folder).is_dir() {
                     continue;
                 }
+                let folder_key = path_key(folder);
+                let in_data_dir = folder_key == data_dir_key
+                    || folder_key.starts_with(&format!("{}\\", data_dir_key.trim_end_matches('\\')));
+                if in_data_dir {
+                    crate::logger::log(&format!(
+                        "[扫描] 跳过位于应用数据目录内的导入文件夹（避免混入在线缓存）：{folder}"
+                    ));
+                    continue;
+                }
                 for entry in walkdir::WalkDir::new(folder)
                     .max_depth(12)
                     .into_iter()
+                    .filter_entry(|e| {
+                        let k = path_key(&e.path().to_string_lossy());
+                        !(k == stream_dir_key || k.starts_with(&stream_prefix))
+                    })
                     .filter_map(|e| e.ok())
                 {
                     if entry.file_type().is_file() {
@@ -414,62 +456,672 @@ pub fn update_song_meta(
     cover_base64: Option<String>,
     clear_cover: Option<bool>,
     lyric_path: Option<String>,
+    sync_lyric_name: Option<bool>,
 ) -> Result<Snapshot, String> {
-    let (filepath, _) = state
-        .read(|d| {
-            d.songs
-                .iter()
-                .find(|s| s.id == song_id)
-                .map(|s| (s.filepath.clone(), s.lrc_path.clone()))
-                .unwrap_or_default()
-        });
+    update_song_meta_inner(
+        &state,
+        song_id,
+        title,
+        artist,
+        album,
+        cover_base64,
+        clear_cover,
+        lyric_path,
+        sync_lyric_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_song_meta_inner(
+    state: &AppState,
+    song_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    cover_base64: Option<String>,
+    clear_cover: Option<bool>,
+    lyric_path: Option<String>,
+    sync_lyric_name: Option<bool>,
+) -> Result<Snapshot, String> {
+    // 🔴 一致性铁律（2026-12-30 用户拍板）：
+    //   索引必须与本地音频文件 100% 对得上。绝不允许「只改索引不改文件名」或「文件名改了索引没改」。
+    //   顺序：全部预检（重名/非法名先拦截）→ 先真实重命名磁盘音频 → 写内嵌标签 → 重命名关联歌词
+    //   → 全部磁盘操作成功后才改索引；任何一步失败立即回滚已改的文件名，返回 Err 提醒，索引不动。
+    //   在线歌（online.is_some()）的 filepath 指向受管理的 stream 缓存，不重命名缓存文件，只改标签与索引。
+    let (filepath, old_lrc_path, old_title, old_artist, is_online) = state.read(|d| {
+        d.songs
+            .iter()
+            .find(|s| s.id == song_id)
+            .map(|s| {
+                (
+                    s.filepath.clone(),
+                    s.lrc_path.clone(),
+                    s.title.clone(),
+                    s.artist.clone(),
+                    s.online.is_some(),
+                )
+            })
+            .unwrap_or_default()
+    });
+    if filepath.is_empty() {
+        crate::logger::log(&format!("[edit] 拒绝保存：歌曲不在曲库中 {song_id}"));
+        return Err("该歌曲不在曲库中或已被移除，本次修改未保存".into());
+    }
+
+    let is_local = !is_online;
+    let title_trim = title.as_deref().map(str::trim);
+    let artist_trim = artist.as_deref().map(str::trim);
+    let album_trim = album.as_deref().map(str::trim);
+    // 歌名为空时统一回落原歌名：保证磁盘文件名、内嵌 title 标签、索引 title 三者永远一致，绝不出现一方为空
+    let eff_title_str: String = title_trim
+        .filter(|t| !t.is_empty())
+        .unwrap_or(old_title.trim())
+        .to_string();
+
+    // ---- 1) 计算目标路径并做全部磁盘预检（此阶段不写任何文件、不改索引）----
+    // 🔴 2026-12-30 用户拍板（全量对齐口径）：
+    //    歌名就是本地音频文件的名称（`歌名.mp3` / `歌名.flac`，不带歌手后缀）。
+    //    只要本次保存（任意字段改动）触发了本地歌保存，就看**磁盘上的当前文件名**是否已经是
+    //    `{弹窗歌名}.{扩展名}` —— 不一致就重命名对齐，不再用「歌名与旧索引值相比变没变」判断
+    //    （否则磁盘还叫 `歌名 - 歌手.mp3`、索引歌名已是 `歌名` 时，永远改不回来）。
+    let mut new_audio_path: Option<std::path::PathBuf> = None;
+    if is_local {
+        let eff_title = eff_title_str.as_str();
+        let t_clean = crate::download::tasks::sanitize_filename(eff_title);
+        if eff_title.is_empty() || t_clean.trim_matches('_').trim().is_empty() {
+            crate::logger::log(&format!("[edit] 拒绝重命名：歌名无法生成有效文件名 {song_id} title={eff_title}"));
+            return Err("歌名为空或全是不适合用作文件名的符号，无法重命名本地文件，本次修改未保存".into());
+        }
+        let stem = t_clean;
+        let old_p = std::path::PathBuf::from(&filepath);
+        let ext = old_p
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_else(|| "mp3".into());
+        let new_name = format!("{stem}.{ext}");
+        crate::rename::validate_target_name(&new_name, &old_p)
+            .map_err(|e| format!("无法按新歌名重命名本地文件（{e}），本次修改未保存"))?;
+        let cand = old_p.with_file_name(&new_name);
+        let cand_str = cand.to_string_lossy().to_string();
+        if cand_str != filepath {
+            let case_only = cfg!(windows) && cand_str.eq_ignore_ascii_case(&filepath);
+            if cand.exists() && !case_only {
+                crate::logger::log(&format!(
+                    "[edit] 重命名预检冲突（目标音频已存在，索引未动）: {}",
+                    cand.display()
+                ));
+                return Err(format!(
+                    "同名音频文件已存在，为避免覆盖本次未做任何修改：{new_name}"
+                ));
+            }
+            new_audio_path = Some(cand);
+        }
+    }
+
+    let final_audio_buf = new_audio_path
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from(&filepath));
+    let final_audio_str = final_audio_buf.to_string_lossy().to_string();
+    let final_stem = final_audio_buf
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    // 关联歌词同步改名预检：勾选复选框 + 本地歌 → 歌词与音频同目录、同 stem（保证 find_matching_lrc 必中）
+    let sync_lrc = sync_lyric_name.unwrap_or(true);
+    let mut lrc_move: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
+    if is_local && sync_lrc {
+        let custom_lrc = lyric_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let src_lrc: Option<std::path::PathBuf> = custom_lrc
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = std::path::PathBuf::from(&old_lrc_path);
+                if !old_lrc_path.trim().is_empty() && p.is_file() {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                crate::audio_meta::find_matching_lrc(&filepath)
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_file())
+            });
+        if let Some(src) = src_lrc {
+            let ext = src
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_else(|| "lrc".into());
+            let parent = final_audio_buf
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let dst = parent.join(format!("{final_stem}.{ext}"));
+            let src_s = src.to_string_lossy().to_string();
+            let dst_s = dst.to_string_lossy().to_string();
+            if src_s != dst_s {
+                let case_only = cfg!(windows) && src_s.eq_ignore_ascii_case(&dst_s);
+                if dst.exists() && !case_only {
+                    crate::logger::log(&format!(
+                        "[edit] 歌词改名预检冲突（目标歌词已存在，索引未动）: {}",
+                        dst.display()
+                    ));
+                    return Err(format!(
+                        "目标歌词文件已存在，为避免覆盖歌词本次未做任何修改：{}",
+                        dst.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                }
+                lrc_move = Some((src, dst));
+            }
+        }
+    }
 
     let cover_arg: Option<Option<String>> = if clear_cover.unwrap_or(false) {
         Some(None)
     } else {
         cover_base64.as_ref().map(|b64| Some(b64.clone()))
     };
-    let need_tag_write = title.is_some() || artist.is_some() || album.is_some() || cover_arg.is_some();
+    let need_tag_write =
+        title.is_some() || artist.is_some() || album.is_some() || cover_arg.is_some();
 
-    if need_tag_write {
-        if filepath.is_empty() || !Path::new(&filepath).is_file() {
-            crate::logger::log(&format!("[edit] 拒绝保存：文件不存在或已移动 {song_id} {filepath}"));
-            return Err("音频文件不存在或已被移动，内嵌标签未写入，本次修改未保存".into());
+    // 恢复辅助：任何中途失败时把文件系统尽量还原到进入前的状态（索引从头到尾没动）
+    let rollback_audio = |renamed: bool, tag_written: bool| {
+        if tag_written {
+            // 尝试把旧标签写回当前文件（失败只记日志，文件名回滚才是索引一致性的关键）
+            let cur = final_audio_buf.to_string_lossy().to_string();
+            let _ = crate::download::enrich::write_meta_to_file(
+                &cur,
+                Some(old_title.as_str()),
+                Some(old_artist.as_str()),
+                None,
+                None,
+            );
         }
-        let res = crate::download::enrich::write_meta_to_file(
-            &filepath,
-            title.as_deref(),
-            artist.as_deref(),
-            album.as_deref(),
+        if renamed {
+            if let Err(re) = std::fs::rename(&final_audio_buf, std::path::PathBuf::from(&filepath)) {
+                crate::logger::log(&format!(
+                    "[edit] 严重：失败回滚时音频文件名未能还原 {} → {} : {re}",
+                    final_audio_buf.display(),
+                    filepath
+                ));
+            } else {
+                crate::logger::log(&format!("[edit] 已回滚音频文件名至原名: {filepath}"));
+            }
+        }
+    };
+
+    // ---- 2) 先真实重命名本地音频文件（失败 → 直接报错返回，标签/歌词/索引全未动）----
+    let mut audio_renamed = false;
+    if let Some(dst) = &new_audio_path {
+        if filepath.is_empty() || !Path::new(&filepath).is_file() {
+            crate::logger::log(&format!("[edit] 拒绝重命名：源文件不存在 {song_id} {filepath}"));
+            return Err("本地音频文件不存在或已被移动，未重命名文件，索引保持不变".into());
+        }
+        if let Err(e) = std::fs::rename(&filepath, dst) {
+            crate::logger::log(&format!("[edit] 重命名本地音频失败（未改标签/歌词/索引）{song_id}: {e}"));
+            return Err(format!(
+                "本地音乐文件重命名失败，已取消本次修改（索引未改动）：{e}"
+            ));
+        }
+        audio_renamed = true;
+        crate::logger::log(&format!(
+            "[edit] 本地音频文件已重命名: {} → {}",
+            filepath,
+            dst.to_string_lossy()
+        ));
+    } else if need_tag_write && (filepath.is_empty() || !Path::new(&filepath).is_file()) {
+        crate::logger::log(&format!("[edit] 拒绝保存：文件不存在或已移动 {song_id} {filepath}"));
+        return Err("音频文件不存在或已被移动，内嵌标签未写入，索引保持不变".into());
+    }
+
+    // ---- 3) 在新路径写内嵌标签（失败 → 回滚文件名，索引不动）----
+    //    全量重写口径：弹窗保存总是传当前歌名（本地歌用 eff_title_str 兜底防空），
+    //    让标签 title、文件名、索引 title 严格一致。
+    if need_tag_write {
+        let write_path = if audio_renamed { &final_audio_str } else { &filepath };
+        let tag_title_arg: Option<&str> = if is_local {
+            Some(eff_title_str.as_str())
+        } else {
+            title_trim
+        };
+        if let Err(e) = crate::download::enrich::write_meta_to_file(
+            write_path,
+            tag_title_arg,
+            artist_trim,
+            album_trim,
             cover_arg,
-        );
-        if let Err(e) = res {
-            crate::logger::log(&format!("[edit] 写标签失败（索引未改动）{song_id}: {e}"));
-            return Err(format!("写入歌曲内嵌标签失败，本次修改未保存（请检查文件是否被占用或格式不支持）：{e}"));
+        ) {
+            rollback_audio(audio_renamed, false);
+            crate::logger::log(&format!(
+                "[edit] 写标签失败（已回滚文件名，索引未改动）{song_id}: {e}"
+            ));
+            return Err(format!(
+                "写入歌曲内嵌标签失败，已还原文件名，本次修改未保存（索引未改动）：{e}"
+            ));
         }
     }
 
-    // 标签已确认写入成功（或本次只改歌词关联）→ 同步索引
+    // ---- 4) 重命名关联歌词文件（失败 → 回滚音频文件名与标签，索引不动）----
+    let mut final_lrc_override: Option<String> = None;
+    if let Some((src, dst)) = &lrc_move {
+        if let Err(e) = std::fs::rename(src, dst) {
+            rollback_audio(audio_renamed, need_tag_write);
+            crate::logger::log(&format!(
+                "[edit] 关联歌词重命名失败（已回滚，索引未改动）{song_id}: {e}"
+            ));
+            return Err(format!(
+                "关联歌词文件重命名失败，已还原本次文件改动（索引未改动）：{e}"
+            ));
+        }
+        final_lrc_override = Some(dst.to_string_lossy().to_string());
+        crate::logger::log(&format!(
+            "[edit] 关联歌词文件已同步重命名: {} → {}",
+            src.display(),
+            dst.display()
+        ));
+    }
+
+    // ---- 5) 磁盘文件、标签、歌词名全部落盘成功 → 才更新索引并持久化 ----
+    // title/artist/album 统一按 trim 后的值写索引，与 write_edit_to_file 写入标签的值完全一致。
     state.write(|d| {
         if let Some(song) = d.songs.iter_mut().find(|s| s.id == song_id) {
-            if let Some(t) = &title {
-                song.title = t.clone();
+            if title.is_some() || audio_renamed {
+                song.title = eff_title_str.clone();
             }
-            if let Some(a) = &artist {
-                song.artist = a.clone();
+            if let Some(a) = artist_trim {
+                song.artist = a.to_string();
             }
-            if let Some(al) = &album {
-                song.album = al.clone();
+            if let Some(al) = album_trim {
+                song.album = al.to_string();
             }
-            if let Some(lp) = &lyric_path {
-                if !lp.trim().is_empty() {
-                    song.lrc_path = lp.clone();
-                }
+            if audio_renamed {
+                song.filepath = final_audio_str.clone();
+            }
+            if let Some(np) = &final_lrc_override {
+                song.lrc_path = np.clone();
+            } else if let Some(lp) = lyric_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                song.lrc_path = lp.to_string();
             }
         }
     });
     state.save_library();
     Ok(state.snapshot())
+}
+
+#[cfg(test)]
+mod song_meta_edit_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// 在系统临时目录搭一套完全隔离的真实磁盘环境（真实 mp3 副本 + 同名 .lrc + 独立 AppState）。
+    /// 绝不触碰用户的正式曲库与数据目录。
+    fn setup_env(tag: &str) -> (PathBuf, AppState, String, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-meta-test-{}-{}-{}",
+            std::process::id(),
+            crate::state::now_ts(),
+            tag
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let src_mp3 = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../public/boot/boot-theme-1.mp3");
+        let audio = dir.join("旧曲名 - 测试歌手.mp3");
+        std::fs::copy(&src_mp3, &audio).expect("copy sample mp3");
+        let src_size = std::fs::metadata(&src_mp3).unwrap().len();
+
+        let lrc = dir.join("旧曲名 - 测试歌手.lrc");
+        std::fs::write(&lrc, "[00:01.00]第一句测试歌词\n[00:05.00]第二句测试歌词\n").unwrap();
+
+        let state = AppState::load(dir.clone());
+        let song = Song {
+            id: "test-song-1".into(),
+            filepath: audio.to_string_lossy().to_string(),
+            title: "旧曲名".into(),
+            artist: "测试歌手".into(),
+            album: String::new(),
+            duration: 0,
+            lrc_path: lrc.to_string_lossy().to_string(),
+            added_at: crate::state::now_ts(),
+            online: None,
+        };
+        state.write(|d| d.songs.push(song));
+        state.save_library();
+        AppState::flush_saves();
+        let _ = src_size;
+        (dir, state, "test-song-1".to_string(), audio, lrc)
+    }
+
+    fn read_disk_lib_song(dir: &Path, id: &str) -> Song {
+        AppState::flush_saves();
+        let raw = std::fs::read_to_string(dir.join("library.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let songs = v.get("songs").and_then(|s| s.as_array()).unwrap();
+        let item = songs
+            .iter()
+            .find(|s| s.get("id").and_then(|i| i.as_str()) == Some(id))
+            .expect("song in persisted library.json");
+        serde_json::from_value(item.clone()).unwrap()
+    }
+
+    fn cleanup(dir: &Path) {
+        AppState::flush_saves();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_success_syncs_audio_tag_lyric_and_index() {
+        let (dir, state, id, old_audio, old_lrc) = setup_env("ok");
+        let orig_dur = crate::audio_meta::read_duration_ms(&old_audio.to_string_lossy());
+        assert!(orig_dur > 0, "样本 mp3 时长应可读取");
+
+        let snap = update_song_meta_inner(
+            &state,
+            id.clone(),
+            Some("新歌名A".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .expect("rename should succeed");
+
+        let expect_audio = dir.join("新歌名A.mp3");
+        let expect_lrc = dir.join("新歌名A.lrc");
+
+        // 1. 磁盘音频真实改名且音频流完整可读（写入新标签头后字节数会增加，改校验时长不变）
+        assert!(!old_audio.exists(), "旧音频文件应已不存在");
+        assert!(expect_audio.is_file(), "新音频文件应真实存在");
+        let new_dur = crate::audio_meta::read_duration_ms(&expect_audio.to_string_lossy());
+        assert_eq!(new_dur, orig_dur, "重命名与写标签后音频时长应完全一致");
+
+        // 2. 关联歌词真实改名为同 stem
+        assert!(!old_lrc.exists(), "旧歌词文件应已改名");
+        assert!(expect_lrc.is_file(), "新歌词文件应真实存在");
+
+        // 3. 内嵌标签与索引、磁盘 100% 一致
+        let meta = crate::download::tagging::read_track_meta(&expect_audio.to_string_lossy()).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("新歌名A"));
+
+        let mem_song = snap.songs.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(mem_song.title, "新歌名A");
+        assert_eq!(PathBuf::from(&mem_song.filepath), expect_audio);
+        assert_eq!(PathBuf::from(&mem_song.lrc_path), expect_lrc);
+
+        // 4. 重启落盘的 library.json 也是新路径
+        let disk_song = read_disk_lib_song(&dir, &id);
+        assert_eq!(PathBuf::from(&disk_song.filepath), expect_audio);
+        assert_eq!(disk_song.title, "新歌名A");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn audio_name_conflict_aborts_without_touching_index_or_files() {
+        let (dir, state, id, old_audio, old_lrc) = setup_env("conflict");
+        // 预放一个同名冲突目标（内容不同，用于验证未被覆盖）
+        let conflict_target = dir.join("已被占用.mp3");
+        std::fs::write(&conflict_target, b"DO NOT OVERWRITE").unwrap();
+
+        let res = update_song_meta_inner(
+            &state,
+            id.clone(),
+            Some("已被占用".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        );
+        assert!(res.is_err(), "目标音频已存在时必须返回 Err 提醒");
+
+        // 原音频、原歌词、冲突占位文件全部原样保留
+        assert!(old_audio.is_file(), "原音频文件名未变");
+        assert!(old_lrc.is_file(), "原歌词文件名未变");
+        assert_eq!(
+            std::fs::read(&conflict_target).unwrap(),
+            b"DO NOT OVERWRITE",
+            "冲突目标文件绝不能被覆盖"
+        );
+
+        // 内存索引与落盘索引完全未改
+        let (title, fp) = state.read(|d| {
+            let s = d.songs.iter().find(|s| s.id == id).unwrap();
+            (s.title.clone(), s.filepath.clone())
+        });
+        assert_eq!(title, "旧曲名");
+        assert_eq!(PathBuf::from(&fp), old_audio);
+        let disk_song = read_disk_lib_song(&dir, &id);
+        assert_eq!(disk_song.title, "旧曲名");
+        assert_eq!(PathBuf::from(&disk_song.filepath), old_audio);
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn lyric_sync_checkbox_off_renames_only_audio() {
+        let (dir, state, id, old_audio, old_lrc) = setup_env("nolrc");
+        let snap = update_song_meta_inner(
+            &state,
+            id.clone(),
+            Some("只改音频名".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .expect("rename audio without lyric sync");
+
+        let expect_audio = dir.join("只改音频名.mp3");
+        assert!(expect_audio.is_file());
+        assert!(!old_audio.exists());
+        // 复选框未勾选：歌词文件保持原名，索引 lrc_path 也仍指向它
+        assert!(old_lrc.is_file(), "取消勾选时歌词文件不应被改名");
+        let s = snap.songs.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(PathBuf::from(&s.filepath), expect_audio);
+        assert_eq!(PathBuf::from(&s.lrc_path), old_lrc);
+        assert!(Path::new(&s.lrc_path).is_file());
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn lyric_name_conflict_rolls_back_nothing_touched() {
+        let (dir, state, id, old_audio, old_lrc) = setup_env("lrcconflict");
+        // 音频目标不存在冲突，但歌词目标已存在 → 必须在预检阶段整体拦截
+        let conflict_lrc = dir.join("歌词名冲突.lrc");
+        std::fs::write(&conflict_lrc, "OTHER LRC").unwrap();
+
+        let res = update_song_meta_inner(
+            &state,
+            id.clone(),
+            Some("歌词名冲突".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        );
+        assert!(res.is_err(), "歌词目标冲突必须整体报错");
+
+        assert!(old_audio.is_file(), "音频文件名必须保持原样（预检阶段即拦截）");
+        assert!(old_lrc.is_file(), "原歌词文件保持原样");
+        assert_eq!(std::fs::read_to_string(&conflict_lrc).unwrap(), "OTHER LRC");
+        assert!(!dir.join("歌词名冲突.mp3").exists());
+
+        let (title, fp) = state.read(|d| {
+            let s = d.songs.iter().find(|s| s.id == id).unwrap();
+            (s.title.clone(), s.filepath.clone())
+        });
+        assert_eq!(title, "旧曲名");
+        assert_eq!(PathBuf::from(&fp), old_audio);
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn busy_file_rename_failure_keeps_index_tag_and_filename_identical() {
+        let (dir, state, id, old_audio, _old_lrc) = setup_env("busy");
+        let expect_audio = dir.join("占用改名.mp3");
+
+        // 显式用「共享读/写、但不共享删除/重命名」（FILE_SHARE_READ | FILE_SHARE_WRITE，不含 0x4）
+        // 的句柄占用文件（现代 Rust File::open 默认含 0x4，必须显式去掉才能真正挡住 Windows rename）
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let before_tag_title = crate::download::tagging::read_track_meta(&old_audio.to_string_lossy())
+                .and_then(|m| m.title);
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2)
+                .open(&old_audio)
+                .unwrap();
+            let res = update_song_meta_inner(
+                &state,
+                id.clone(),
+                Some("占用改名".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+            );
+            assert!(res.is_err(), "文件被无删除共享的句柄占用时 rename 必失败并返回 Err");
+
+            // 失败时：磁盘文件名没变、内嵌标签没变、索引也完全没变（100% 对得上）
+            assert!(old_audio.is_file(), "占用失败时原音频文件仍在原名");
+            assert!(!expect_audio.exists(), "占用失败时不应产生新文件名");
+            let tag_meta =
+                crate::download::tagging::read_track_meta(&old_audio.to_string_lossy()).unwrap();
+            assert_eq!(
+                tag_meta.title, before_tag_title,
+                "先改名失败即返回，内嵌标签绝不被提前改写（保持调用前原值）"
+            );
+            let (title, fp) = state.read(|d| {
+                let s = d.songs.iter().find(|s| s.id == id).unwrap();
+                (s.title.clone(), s.filepath.clone())
+            });
+            assert_eq!(title, "旧曲名");
+            assert_eq!(PathBuf::from(&fp), old_audio);
+        }
+
+        // 句柄释放后：正常改名一次成功
+        let snap = update_song_meta_inner(
+            &state,
+            id.clone(),
+            Some("占用改名".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .expect("after handle released, rename should succeed");
+        assert!(expect_audio.is_file());
+        let s = snap.songs.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(PathBuf::from(&s.filepath), expect_audio);
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn artist_only_edit_still_aligns_filename_lyric_and_writes_all_fields() {
+        // 用户 01:19 场景：磁盘文件叫 `旧曲名 - 测试歌手.mp3`、索引歌名已是「旧曲名」，
+        // 用户只改了歌手点保存 → 也要按弹窗内容把文件名改成 `旧曲名.mp3`、歌词改为 `旧曲名.lrc`，
+        // 标签 title/artist/album 全部按弹窗当前值重写。
+        let (dir, state, id, old_audio, old_lrc) = setup_env("artistalign");
+        let snap = update_song_meta_inner(
+            &state,
+            id.clone(),
+            Some("旧曲名".into()), // 前端全量传弹窗当前歌名（与旧索引歌名相同）
+            Some("新歌手乙".into()),
+            Some("新专辑丙".into()),
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .expect("save with unchanged title must still align disk filename");
+
+        let expect_audio = dir.join("旧曲名.mp3");
+        let expect_lrc = dir.join("旧曲名.lrc");
+        assert!(!old_audio.exists(), "磁盘文件名不是 歌名.mp3 时必须重命名对齐");
+        assert!(expect_audio.is_file());
+        assert!(!old_lrc.exists(), "勾选歌词同步时旧格式歌词名必须改名");
+        assert!(expect_lrc.is_file());
+
+        let meta = crate::download::tagging::read_track_meta(&expect_audio.to_string_lossy()).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("旧曲名"), "歌名按弹窗当前值写进内嵌标签");
+        assert_eq!(meta.artist.as_deref(), Some("新歌手乙"), "歌手按弹窗当前值写进内嵌标签");
+        assert_eq!(meta.album.as_deref(), Some("新专辑丙"), "专辑按弹窗当前值写进内嵌标签");
+
+        let s = snap.songs.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(s.title, "旧曲名");
+        assert_eq!(s.artist, "新歌手乙");
+        assert_eq!(s.album, "新专辑丙");
+        assert_eq!(PathBuf::from(&s.filepath), expect_audio);
+        assert_eq!(PathBuf::from(&s.lrc_path), expect_lrc);
+
+        // 验证曲库识别口径：文件名带 -五年 但标签无歌手时，歌手返回空而不猜「五年」
+        let (a, t) = crate::audio_meta::resolve_names_with_tags("某首歌-五年", None, None);
+        assert_eq!(a, "", "标签无歌手时不从文件名 - 后面猜歌手");
+        assert_eq!(t, "某首歌-五年", "无标签歌名时用完整文件名 stem 不砍 - 后内容");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn already_aligned_save_is_idempotent() {
+        let (dir, state, id, _old_audio, _old_lrc) = setup_env("idempotent");
+        // 第一次保存对齐为 `标准歌名.mp3` + `标准歌名.lrc`
+        update_song_meta_inner(
+            &state,
+            id.clone(),
+            Some("标准歌名".into()),
+            Some("歌手甲".into()),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        let target_audio = dir.join("标准歌名.mp3");
+        let target_lrc = dir.join("标准歌名.lrc");
+        assert!(target_audio.is_file() && target_lrc.is_file());
+
+        // 第二次原值再保存一次：不应报错（即使目标文件名已存在，因为是它自己），也不产生改名
+        let snap = update_song_meta_inner(
+            &state,
+            id.clone(),
+            Some("标准歌名".into()),
+            Some("歌手甲".into()),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .expect("saving identical values when already aligned must be a no-op");
+        assert!(target_audio.is_file() && target_lrc.is_file());
+        let s = snap.songs.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(PathBuf::from(&s.filepath), target_audio);
+
+        cleanup(&dir);
+    }
 }
 
 // ---------------------------------------------------------------- 歌单
@@ -3598,9 +4250,10 @@ pub fn sync_library_from_tags(state: &AppState) -> usize {
             meta.title.as_deref(),
             meta.artist.as_deref(),
         );
+        // 歌手/专辑等信息只在歌曲内嵌标签中识别：标签没写就不从其它来源猜（2026-12-30 拍板）
         let album = match meta.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(a) => a.to_string(),
-            None => c.album.clone(),
+            None => String::new(),
         };
         if title != c.title || artist != c.artist || album != c.album {
             planned.push((c.filepath, title, artist, album));

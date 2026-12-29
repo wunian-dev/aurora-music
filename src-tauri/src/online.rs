@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::download::http;
 use crate::download::Quality;
-use crate::state::{new_id, now_ts, AppState, OnlineMeta, Song};
+use crate::state::{new_id, now_ts, path_key, AppState, OnlineMeta, Song};
 
 /// 在线缓存目录
 pub fn stream_dir(data_dir: &Path) -> PathBuf {
@@ -169,6 +169,11 @@ fn online_add_impl(
     let nc = |s: &str| s.trim().to_lowercase();
 
     // 1) 已有同 online key 的在线歌？
+    // 🔴 2026-12-30 修复：缓存文件丢失时**绝不先删旧记录**。
+    //    旧做法是「先删库记录并 save_library → 再联网取链下载」，一旦取链/下载失败，
+    //    在线歌就从曲库和歌单里永久丢失；重建成功换新 id 也会让歌单里的旧 id 失效。
+    //    现在保留旧记录（reuse_old），复用原 id 下载，全部成功后才原位替换；失败原样保留。
+    let mut reuse_old: Option<Song> = None;
     if let Some(hit) = state.read(|d| {
         d.songs
             .iter()
@@ -178,9 +183,11 @@ fn online_add_impl(
         if !hit.filepath.is_empty() && Path::new(&hit.filepath).is_file() {
             return add_result_json("already", &hit, "已在歌曲列表中");
         }
-        // 缓存文件丢了：删掉旧记录，走下面重建
-        state.write(|d| d.songs.retain(|s| s.id != hit.id));
-        state.save_library();
+        crate::logger::log(&format!(
+            "[在线收听] 缓存暂缺，保留原在线索引尝试重新缓存：{} - {} (id={})",
+            hit.title, hit.artist, hit.id
+        ));
+        reuse_old = Some(hit);
     }
 
     // 2) 已有本地下载版（按 标题+歌手 匹配，且是本地歌）？
@@ -274,7 +281,11 @@ fn online_add_impl(
     };
 
     // 5) 流式下载到缓存文件（边下边播的数据源）
-    let id = new_id();
+    //    重建场景复用原 id：歌单 song_ids 里引用的就是这个 id，不变则歌单不断链。
+    let id = reuse_old
+        .as_ref()
+        .map(|s| s.id.clone())
+        .unwrap_or_else(new_id);
     let dir = stream_dir(&state.dir);
     let _ = std::fs::create_dir_all(&dir);
     let ext_clean = if ext.is_empty() { "mp3".to_string() } else { ext };
@@ -324,6 +335,7 @@ fn online_add_impl(
     let lrc_path_str = lrc_path.unwrap_or_default();
 
     // 6) 入库：在线歌（filepath 指向缓存文件）
+    //    重建场景原位更新同 id 记录并保留 added_at，歌单引用完全不受影响。
     let song = Song {
         id: id.clone(),
         filepath: dest.to_string_lossy().to_string(),
@@ -332,7 +344,7 @@ fn online_add_impl(
         album: album.to_string(),
         duration: duration_secs.saturating_mul(1000),
         lrc_path: lrc_path_str,
-        added_at: now_ts(),
+        added_at: reuse_old.as_ref().map(|o| o.added_at).unwrap_or_else(now_ts),
         online: Some(OnlineMeta {
             source_id: source_id.to_string(),
             track_id: track_id.to_string(),
@@ -341,8 +353,20 @@ fn online_add_impl(
             key: key.clone(),
         }),
     };
-    state.write(|d| d.songs.push(song.clone()));
+    state.write(|d| {
+        if let Some(existing) = d.songs.iter_mut().find(|s| s.id == id) {
+            *existing = song.clone();
+        } else {
+            d.songs.push(song.clone());
+        }
+    });
     state.save_library();
+    // 若重建后缓存扩展名变化导致路径不同，清理旧缓存残留（避免孤儿文件占 LRU 额度）
+    if let Some(old) = &reuse_old {
+        if !old.filepath.is_empty() && path_key(&old.filepath) != path_key(&song.filepath) {
+            remove_cache_files(&old.filepath);
+        }
+    }
     crate::logger::log(&format!(
         "[在线收听] 已缓存并入库 {} - {} · {} ({size} bytes) → {}",
         song.title, song.artist, key, dest.display()
@@ -439,14 +463,36 @@ pub fn enforce_cache_limit(state: &AppState) {
         }
     }
     if !removed_paths.is_empty() {
-        let removed_paths2 = removed_paths.clone();
+        // 🔴 2026-12-30 修复：原条件 `s.online.is_some() && !removed` 写反了，
+        //    会把所有本地歌（online=None）全删掉！正确条件是：
+        //    只移除「在线歌 且 缓存文件刚被淘汰」的记录，本地歌和未淘汰在线歌全部保留。
+        //    路径比较统一走 path_key（大小写/斜杠归一化），并同步剔除歌单里的失效引用。
+        let removed_keys: std::collections::HashSet<String> =
+            removed_paths.iter().map(|p| path_key(p)).collect();
+        let mut removed_desc: Vec<String> = Vec::new();
         state.write(|d| {
             d.songs.retain(|s| {
-                s.online.is_some() && !removed_paths2.iter().any(|p| p == &s.filepath)
+                let drop_me = s.online.is_some() && removed_keys.contains(&path_key(&s.filepath));
+                if drop_me {
+                    removed_desc.push(format!("{} - {}", s.title, s.artist));
+                }
+                !drop_me
             });
+            if !removed_desc.is_empty() {
+                let alive: std::collections::HashSet<String> =
+                    d.songs.iter().map(|s| s.id.clone()).collect();
+                for pl in &mut d.playlists {
+                    pl.song_ids.retain(|id| alive.contains(id));
+                }
+            }
         });
         state.save_library();
-        crate::logger::log(&format!("[在线收听] LRU 清理缓存 {} 个文件", removed_paths.len()));
+        crate::logger::log(&format!(
+            "[在线收听] LRU 清理缓存 {} 个文件，移除对应在线歌 {} 首（本地歌不动）：{}",
+            removed_paths.len(),
+            removed_desc.len(),
+            removed_desc.join("、")
+        ));
     }
 }
 
@@ -455,7 +501,6 @@ pub fn enforce_cache_limit(state: &AppState) {
 /// - 只有文件确实已删除（或本就不存在）时才移除对应库记录，避免「库里没了、文件还在」。
 pub fn clear_cache(state: &AppState) -> serde_json::Value {
     let dir = stream_dir(&state.dir);
-    let norm_key = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
     let mut removed = 0usize;
     let mut cleared_keys: Vec<String> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -469,15 +514,21 @@ pub fn clear_cache(state: &AppState) -> serde_json::Value {
             }
             if std::fs::remove_file(&p).is_ok() || !p.exists() {
                 removed += 1;
-                cleared_keys.push(norm_key(&p.to_string_lossy()));
+                cleared_keys.push(path_key(&p.to_string_lossy()));
             }
         }
     }
     let before = state.read(|d| d.songs.len());
     state.write(|d| {
         d.songs.retain(|s| {
-            !(s.online.is_some() && cleared_keys.iter().any(|k| k == &norm_key(&s.filepath)))
+            !(s.online.is_some() && cleared_keys.iter().any(|k| k == &path_key(&s.filepath)))
         });
+        // 同步剔除歌单中已移除在线歌的 id，本地歌与其他有效引用不动
+        let alive: std::collections::HashSet<String> =
+            d.songs.iter().map(|s| s.id.clone()).collect();
+        for pl in &mut d.playlists {
+            pl.song_ids.retain(|id| alive.contains(id));
+        }
     });
     state.save_library();
     let after = state.read(|d| d.songs.len());
@@ -503,7 +554,7 @@ pub fn cache_stats(state: &AppState) -> serde_json::Value {
             }
         }
     }
-    json!({ "bytes": bytes, "files": count, "limit": CACHE_LIMIT_BYTES })
+    json!({ "bytes": bytes, "files": count, "limit": CACHE_LIMIT_BYTES, "dir": dir.to_string_lossy() })
 }
 
 /// 下载完成后：若存在同 online key 的在线歌（用户下载了同一首的更高比特率/本地版），

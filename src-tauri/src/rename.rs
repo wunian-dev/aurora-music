@@ -294,7 +294,7 @@ pub fn plan_rename(songs: &[Song], ids: &[String], tpl: NameTemplate) -> Vec<Ren
 ///
 /// 返回执行结果与撤销记录（调用方负责把撤销记录写进设置）。
 /// 校验手改后的文件名是否合法（纯文件名、无 Windows 保留名/尾点/非法字符、扩展名不变）。
-fn validate_target_name(new_name: &str, old_path: &Path) -> Result<(), String> {
+pub(crate) fn validate_target_name(new_name: &str, old_path: &Path) -> Result<(), String> {
     if new_name.trim().is_empty() {
         return Err("新文件名不能为空".into());
     }

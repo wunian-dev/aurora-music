@@ -40,6 +40,8 @@ export function SongInfoDialog({ open, queue, onClose, onDone }: Props) {
   const [clearCover, setClearCover] = useState(false);
   /** 新的歌词文件路径；空 = 没改 */
   const [newLyric, setNewLyric] = useState("");
+  /** 同步修改关联的歌词名称（默认开启：歌词与音乐文件同名，方便自动识别） */
+  const [syncLyricName, setSyncLyricName] = useState(true);
   /** 选图后的原图（裁切器用）；null = 未进入裁切态 */
   const [cropSrc, setCropSrc] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -64,6 +66,7 @@ export function SongInfoDialog({ open, queue, onClose, onDone }: Props) {
     setNewCover(null);
     setClearCover(false);
     setNewLyric("");
+    setSyncLyricName(true);
     setCropSrc(null);
     initial.current = { title: song.title || "", artist: song.artist || "", album: song.album || "" };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -119,7 +122,12 @@ export function SongInfoDialog({ open, queue, onClose, onDone }: Props) {
     }
   };
 
-  /** 保存当前这首：只传改了字段 */
+  /**
+   * 保存当前这首（2026-12-30 用户拍板全量重写口径）：
+   * 只要歌名 / 歌手 / 专辑 / 封面任意一处有改动，就把弹窗当前的歌名、歌手、专辑全部传给后端重写内嵌标签，
+   * 并由后端检查磁盘文件名是否为「歌名.扩展名」、关联歌词是否为「歌名.lrc」（按复选框）——
+   * 不再用「跟旧值比没变就不传/不改名」的增量判断（否则旧文件名 `歌名 - 歌手.mp3` 永远无法通过保存修正）。
+   */
   const saveCurrent = async (): Promise<boolean> => {
     if (!song) return true;
     const edits: {
@@ -129,30 +137,53 @@ export function SongInfoDialog({ open, queue, onClose, onDone }: Props) {
       coverBase64?: string;
       clearCover?: boolean;
       lyricPath?: string;
+      syncLyricName?: boolean;
     } = {};
-    if (title !== initial.current.title) edits.title = title;
-    if (artist !== initial.current.artist) edits.artist = artist;
-    if (album !== initial.current.album) edits.album = album;
+    // 全量回写当前弹窗文本字段（后端失败会整体回滚并保持索引不变）
+    edits.title = title;
+    edits.artist = artist;
+    edits.album = album;
     if (newCover !== null) edits.coverBase64 = newCover;
     else if (clearCover) edits.clearCover = true;
     if (newLyric) edits.lyricPath = newLyric;
+    // 本地歌始终带上复选框状态，后端据此把关联歌词文件名对齐到「歌名.lrc」
+    if (!song.online) edits.syncLyricName = syncLyricName;
 
     if (Object.keys(edits).length === 0) return true; // 没改，直接过
 
     setSaving(true);
     try {
       const snap = await api.updateSongMeta(song.id, edits);
-      if (newCover !== null || clearCover) invalidateLocalCover(song.filepath);
+      const updated = snap.songs.find((s) => s.id === song.id);
+      // 路径若变了，新旧路径的封面缓存都失效一次
+      invalidateLocalCover(song.filepath);
+      if (updated && updated.filepath !== song.filepath) invalidateLocalCover(updated.filepath);
       useApp.getState().applySnapshot(snap);
-      if (edits.lyricPath) {
+
+      // 同步播放器内部队列与当前曲对象的路径/标签（只改 state 对象，不重新装载引擎、不打断播放）
+      if (updated) {
         const ps = usePlayer.getState();
+        usePlayer.setState({
+          queue: ps.queue.map((q) => (q.id === updated.id ? updated : q)),
+          playingSong: ps.playingSong?.id === updated.id ? updated : ps.playingSong,
+        });
         const curId = ps.playingSong?.id || ps.current()?.id;
-        if (curId === song.id) await ps.reloadLyricsFor(song.id, edits.lyricPath);
+        if (curId === song.id && (edits.lyricPath || song.lrcPath !== updated.lrcPath)) {
+          if (updated.lrcPath) await ps.reloadLyricsFor(song.id, updated.lrcPath);
+          else await ps.reloadLyrics(updated);
+        }
       }
       setSavedCount((n) => n + 1);
       return true;
     } catch (e) {
-      toast.error(`保存失败：${e}`);
+      // 后端保证失败时已回滚文件名且不更新索引；这里拉一次快照兜底确保界面与磁盘一致
+      toast.error(`保存失败，文件与索引保持原名：${e}`);
+      try {
+        const fresh = await api.snapshot();
+        useApp.getState().applySnapshot(fresh);
+      } catch {
+        // 忽略兜底快照失败
+      }
       return false;
     } finally {
       setSaving(false);
@@ -332,8 +363,29 @@ export function SongInfoDialog({ open, queue, onClose, onDone }: Props) {
             </div>
           </FieldRow>
 
+          {/* 同步修改关联的歌词名称：仅在本地歌场景显示（在线歌缓存文件名由在线模块管理，不动） */}
+          {!song?.online && (
+            <div className="flex items-start gap-2 pl-[60px] -mt-1">
+              <label className="flex cursor-pointer select-none items-center gap-2 text-[11px] font-medium text-ink-2">
+                <input
+                  type="checkbox"
+                  checked={syncLyricName}
+                  onChange={(e) => setSyncLyricName(e.target.checked)}
+                  className="h-3.5 w-3.5 cursor-pointer rounded accent-[var(--accent)]"
+                />
+                同步修改关联的歌词名称
+              </label>
+            </div>
+          )}
+
           <p className="text-[10px] leading-relaxed text-ink-3">
-            只保存你改动过的字段；歌名 / 歌手 / 专辑 / 封面会同时写回音频文件的内嵌标签。
+            {song?.online ? (
+              "在线歌曲只保存你改动过的字段并写回缓存内嵌标签（缓存文件名由软件管理，不重命名）。"
+            ) : (
+              <>
+                修改<strong className="font-semibold text-ink-2">歌名 / 歌手 / 专辑 / 封面</strong>任意一项保存时，都会按本弹窗当前内容重写内嵌标签；本地音乐文件若还不是<strong className="font-semibold text-ink-2">歌名.扩展名</strong>（如 歌名.mp3），会一并重命名对齐。勾选复选框时关联歌词同步改为歌名.lrc。同名冲突不覆盖，任一步失败还原文件名并保留原索引。
+              </>
+            )}
           </p>
         </div>
       )}

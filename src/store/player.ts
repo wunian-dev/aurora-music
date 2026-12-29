@@ -289,7 +289,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
 
   async playIndex(i) {
     const { queue } = get();
-    const song = queue[i];
+    let song = queue[i];
     if (!song) return;
 
     // 消费「播放记忆」的待续播位置：只在恢复后第一次起播（同一首歌）时生效。
@@ -338,6 +338,34 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     if (resumeMs > 0) suppressTailUntil = 0;
 
     try {
+      // 在线歌缓存自愈（2026-12-30）：在线索引与本地扫描解耦后长期保留，
+      // 万一某条在线歌的缓存文件被外部清理，起播前通过 onlineAdd 幂等确保缓存就绪。
+      // 缓存已在时后端只做一次 is_file 检查直接返回 already（不联网）；
+      // 若触发重新下载，后端复用原 song.id 原位更新索引，歌单引用不断。
+      if (song.online?.sourceId && song.online?.trackId) {
+        const r = await api
+          .onlineAdd({
+            sourceId: song.online.sourceId,
+            trackId: song.online.trackId,
+            title: song.title,
+            artist: song.artist,
+            album: song.album,
+            durationSecs: Math.max(0, Math.round((song.duration || 0) / 1000)),
+          })
+          .catch(() => null);
+        if (token !== loadToken) return;
+        if (r?.song?.filepath && (r.kind === "already" || r.kind === "added")) {
+          song = r.song;
+          const q = get().queue.slice();
+          q[i] = song;
+          set({ queue: q, playingSong: song });
+          prefetchLocalCover(song.filepath, {
+            name: song.title,
+            artist: song.artist,
+            album: song.album,
+          });
+        }
+      }
       const settings = useSettings.getState().values;
       const matchRate = Boolean(settings.matchSourceRate);
       // 开了"跟随"才去查采样率：这决定要不要为这首歌重开设备。

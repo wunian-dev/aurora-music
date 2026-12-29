@@ -1251,8 +1251,26 @@ fn build_resampler(src_rate: u32, out_rate: u32, src_channels: usize) -> Option<
     }
 }
 
+/// 以共享读/写/删除（含重命名）方式打开音频文件。
+///
+/// Windows 下 Rust 默认 `File::open` 只带 `FILE_SHARE_READ | FILE_SHARE_WRITE`，
+/// 不带 `FILE_SHARE_DELETE`。解码器在装载后会一直持有该句柄直到下一首或退出，
+/// 导致用户在「编辑歌曲信息」里给当前正在播/暂停的歌改文件名时 `fs::rename` 报拒绝访问。
+/// 加上 `FILE_SHARE_DELETE` 后，同目录重命名（只改目录项）不中断当前句柄继续读取数据，播放无感。
+fn open_audio_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (0x1) | FILE_SHARE_WRITE (0x2) | FILE_SHARE_DELETE (0x4)
+        opts.share_mode(0x1 | 0x2 | 0x4);
+    }
+    opts.open(path)
+}
+
 fn open_file(path: &Path) -> Result<LoadedFile, String> {
-    let file = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
+    let file = open_audio_file(path).map_err(|e| format!("打开文件失败: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     let mut hint = Hint::new();

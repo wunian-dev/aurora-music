@@ -180,6 +180,41 @@ export function estimatePosition(anchor: PlaybackAnchor, nowMs: number): number 
 }
 
 /**
+ * 平滑锚点更新（主界面 rAF 扫色专用）：
+ * - 暂停时直接对齐并冻结（不外推）；
+ * - 恢复播放 / 偏差超过 maxDriftMs（seek、切歌）时硬重锚，立即对齐；
+ * - 正常播放中按 absorb 比例吸收偏差（默认 25%），不每次把位置硬拉回 100ms 轮询采样值，
+ *   避免主扫色被周期性「往回拽一下」（一顿一顿的根源之一）。
+ */
+export function blendAnchor(
+  previous: PlaybackAnchor,
+  positionMs: number,
+  nowMs: number,
+  playing: boolean,
+  maxDriftMs = 220,
+  absorb = 0.25
+): PlaybackAnchor {
+  const ratio = Math.min(1, Math.max(0, absorb));
+  if (!playing) return makeAnchor(positionMs, nowMs, 1, false);
+  const predicted = estimatePosition(previous, nowMs);
+  if (!previous.playing || Math.abs(positionMs - predicted) > maxDriftMs) {
+    return makeAnchor(positionMs, nowMs, 1, true);
+  }
+  return makeAnchor(predicted + (positionMs - predicted) * ratio, nowMs, 1, true);
+}
+
+/**
+ * 整行严格匀速扫色比例（0..1）：
+ * 扫色分界点在整个行宽上按恒定速度推进（像素速度 = 行宽 / 行时长），
+ * 不按字数/能量峰分配每字速度，也绝不回退或停顿（只有夹在 0/1 的整行起点与终点）。
+ */
+export function uniformSweepRatio(elapsedMs: number, lineDurMs: number): number {
+  if (!(lineDurMs > 0)) return elapsedMs > 0 ? 1 : 0;
+  const r = elapsedMs / lineDurMs;
+  return r <= 0 ? 0 : r >= 1 ? 1 : r;
+}
+
+/**
  * 收到一次新的权威位置时更新锚点。
  *
  * `fromEvent` 为 false（只是播放状态或速度变了，位置没变）时，**沿已外推的

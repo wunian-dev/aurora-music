@@ -64,6 +64,7 @@ const targets = [
   { rel: "src/components/Visualizer.tsx", fn: "draw" },
   { rel: "src/components/FluidBackdrop.tsx", fn: "draw" },
   { rel: "src/LyricsWindow.tsx", fn: "frame" },
+  { rel: "src/components/LyricsPanel.tsx", fn: "frame" },
 ];
 for (const { rel, fn } of targets) {
   const src = fs.readFileSync(path.join(root, rel), "utf8");

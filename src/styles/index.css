@@ -1009,25 +1009,6 @@ input[type="range"].slider:active::-webkit-slider-thumb {
   mask-image: radial-gradient(circle at 50% 50%, #000 50%, rgba(0, 0, 0, 0.86) 72%, transparent 96%);
 }
 
-/* ---------- 歌词逐字入场（7）：新行变当前行时，每个字错峰淡入上浮 ----------
-   只用 opacity + translateY，一行最多 ~6 个错峰（由组件里 animationDelay 控制）。
-   动画结束后停在最终态，不循环、不重播。 */
-@keyframes lyric-char-in {
-  0%   { opacity: 0; transform: translateY(5px); }
-  100% { opacity: 1; transform: translateY(0); }
-}
-.lyric-char-in {
-  /* 用 backwards 而非 both：动画结束后不保留 fill 态 transform/opacity，
-     避免字节点常驻合成层或半透明层导致中文字笔画发虚。 */
-  animation: lyric-char-in 260ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
-}
-/* 减少动效偏好：直接结束，不给动画 */
-@media (prefers-reduced-motion: reduce) {
-  .lyric-char-in {
-    animation: none;
-  }
-}
-
 /* ------------------------------------------------------------------ 新版本提示 · 呼吸光晕
    质感做法（对照 lyric-dot-breathe 的慢节奏）：
    - 胶囊本体只做极轻的 scale（1 → 1.018），不做颜色闪烁、不做位移；

@@ -573,78 +573,30 @@ pub fn split_artist_title_with(stem: &str, aliases: &[String]) -> (String, Strin
     (String::new(), text.to_string())
 }
 
-fn norm_side(s: &str) -> String {
-    s.trim()
-        .trim_end_matches(['.', '·', ' '])
-        .to_lowercase()
-}
-
-/// 按「内嵌标签优先，没有标签项再按文件名解析兜底」合并出 `(artist, title)`。
+/// 曲库歌名 / 歌手识别口径（2026-12-30 用户拍板，覆盖 2026-12-25 旧规则）。
 ///
-/// 规则（2026-12-25 用户拍板）：
-/// - `tag_title` / `tag_artist` 非空时优先用对应标签值；
-/// - 标签缺一项时，若 `A - B` 分隔符两侧中的某一侧能与标签已给的 title 或 artist 对上，
-///   先用这个已知项定方向（`A - 已知歌手` → 歌名取 A，`已知歌名 - B` → 歌手取 B），
-///   对不上或没有分隔符再退回 `split_artist_title` 的通用解析。
+/// 🔴 铁律：
+/// - **歌手只从歌曲内嵌标签中识别**：`artist` 只取 `tag_artist`（trim 后），
+///   标签没写歌手就是空字符串，**绝不从文件名 `-` 前后或末尾猜歌手**；
+/// - **歌名 = 本地音频文件的名称（去扩展名）**：内嵌 `title` 标签非空时优先用标签值；
+///   标签缺 title 时直接用完整 `stem`，不按 `-` 截断或拆分。
+///
+/// 返回 `(artist, title)`。
 pub fn resolve_names_with_tags(
     stem: &str,
     tag_title: Option<&str>,
     tag_artist: Option<&str>,
 ) -> (String, String) {
-    let tag_t = tag_title.map(str::trim).filter(|s| !s.is_empty());
-    let tag_a = tag_artist.map(str::trim).filter(|s| !s.is_empty());
-    let (fallback_artist, fallback_title) = split_artist_title(stem);
-
-    let pair = [" - ", " – ", " — "]
-        .iter()
-        .find_map(|sep| stem.split_once(sep))
-        .map(|(a, b)| (a.trim(), b.trim()))
-        .filter(|(l, r)| !l.is_empty() && !r.is_empty());
-
-    let title = if let Some(t) = tag_t {
-        t.to_string()
-    } else if let Some((l, r)) = pair {
-        if let Some(ta) = tag_a {
-            let nta = norm_side(ta);
-            if norm_side(r) == nta {
-                l.to_string()
-            } else if norm_side(l) == nta {
-                r.to_string()
-            } else if fallback_title.trim().is_empty() {
-                stem.trim().to_string()
-            } else {
-                fallback_title
-            }
-        } else if fallback_title.trim().is_empty() {
-            stem.trim().to_string()
-        } else {
-            fallback_title
-        }
-    } else if fallback_title.trim().is_empty() {
-        stem.trim().to_string()
-    } else {
-        fallback_title
-    };
-
-    let artist = if let Some(a) = tag_a {
-        a.to_string()
-    } else if let Some((l, r)) = pair {
-        if let Some(tt) = tag_t {
-            let ntt = norm_side(tt);
-            if norm_side(l) == ntt {
-                r.to_string()
-            } else if norm_side(r) == ntt {
-                l.to_string()
-            } else {
-                fallback_artist
-            }
-        } else {
-            fallback_artist
-        }
-    } else {
-        fallback_artist
-    };
-
+    let title = tag_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| stem.trim().to_string());
+    let artist = tag_artist
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
     (artist, title)
 }
 
@@ -729,52 +681,40 @@ mod tests {
     }
 
     #[test]
-    fn tags_first_then_filename_fallback_per_field() {
-        // 1) 标签齐全 → 标签赢（即使用户文件名是 `歌名 - 歌手` 且长度启发式会判反）
+    fn artist_only_from_tag_and_title_is_filename_stem() {
+        // 2026-12-30 口径：歌手只在歌曲内信息中识别，文件名 `-` 后面绝不识别成歌手
+        // 1) 标签齐全 → 歌手与歌名都取标签
         assert_eq!(
-            resolve_names_with_tags("七剑战歌 - 川井憲次", Some("七剑战歌"), Some("川井憲次")),
+            resolve_names_with_tags("不觉得黑夜有多长-五年", Some("七剑战歌"), Some("川井憲次")),
             ("川井憲次".to_string(), "七剑战歌".to_string())
         );
+        // 2) 标签有歌名、无歌手 → 歌手必须为空，绝不从 `-五年` 猜出「五年」
         assert_eq!(
-            resolve_names_with_tags("Last Reunion - Peter Roe", Some("Last Reunion"), Some("Peter Roe")),
+            resolve_names_with_tags("不觉得黑夜有多长-五年", Some("不觉得黑夜有多长"), None),
+            (String::new(), "不觉得黑夜有多长".to_string())
+        );
+        assert_eq!(
+            resolve_names_with_tags("月亮代表我的心 - 邓丽君", Some("月亮代表我的心"), Some("   ")),
+            (String::new(), "月亮代表我的心".to_string())
+        );
+        // 3) 标签无歌名 → 歌名直接用完整文件名 stem（不去砍 `-` 后面的部分），歌手仍为空
+        assert_eq!(
+            resolve_names_with_tags("不觉得黑夜有多长-五年", None, None),
+            (String::new(), "不觉得黑夜有多长-五年".to_string())
+        );
+        assert_eq!(
+            resolve_names_with_tags("七剑战歌 - 川井憲次", None, None),
+            (String::new(), "七剑战歌 - 川井憲次".to_string())
+        );
+        // 4) 标签有歌手无歌名 → 歌手用标签、歌名用完整 stem
+        assert_eq!(
+            resolve_names_with_tags("Last Reunion", None, Some("Peter Roe")),
             ("Peter Roe".to_string(), "Last Reunion".to_string())
         );
-        // 2) 标签与文件名歌名不同 → 用户拍板「标签优先」，标签赢
+        // 5) 纯歌名文件名（歌名.mp3 场景）→ 歌名就是 stem、歌手为空
         assert_eq!(
-            resolve_names_with_tags("云上孤吟-五年", Some("弦上征途"), Some("五年")),
-            ("五年".to_string(), "弦上征途".to_string())
-        );
-        // 3) 标签缺 artist（含空白字符串）→ 歌名取标签、歌手按文件名解析兜底
-        assert_eq!(
-            resolve_names_with_tags("借漫天的雪 - 瓦特", Some("借漫天的雪(翻唱)"), Some("   ")),
-            ("瓦特".to_string(), "借漫天的雪(翻唱)".to_string())
-        );
-        assert_eq!(
-            resolve_names_with_tags("Last Reunion - Peter Roe", None, Some("Peter Roe")),
-            ("Peter Roe".to_string(), "Last Reunion".to_string())
-        );
-        // 反向：标签只有歌名时，按「已知歌名 - 另一側」定歌手，不被长度规则误导
-        assert_eq!(
-            resolve_names_with_tags("七剑战歌 - 川井憲次", Some("七剑战歌"), None),
-            ("川井憲次".to_string(), "七剑战歌".to_string())
-        );
-        assert_eq!(
-            resolve_names_with_tags("Children of the Dark - Mono Inc", None, Some("Mono Inc.")),
-            ("Mono Inc.".to_string(), "Children of the Dark".to_string())
-        );
-        // 4) 标签全空/读取失败 → 完整退回文件名解析
-        assert_eq!(
-            resolve_names_with_tags("Moon River - Frank Sinatra", None, None),
-            split_artist_title("Moon River - Frank Sinatra")
-        );
-        // 5) 哈希文件名无分隔符：有标签用标签；无标签歌名兜底为 stem 且歌手为空
-        assert_eq!(
-            resolve_names_with_tags("90dc1c64001", Some("海屿你"), Some("林希泽")),
-            ("林希泽".to_string(), "海屿你".to_string())
-        );
-        assert_eq!(
-            resolve_names_with_tags("90dc1c64001", None, None),
-            (String::new(), "90dc1c64001".to_string())
+            resolve_names_with_tags("不觉得黑夜有多长", None, None),
+            (String::new(), "不觉得黑夜有多长".to_string())
         );
     }
 

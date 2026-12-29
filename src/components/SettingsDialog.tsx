@@ -23,7 +23,6 @@ import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import { Switch } from "./ui/Switch";
 import { cn } from "@/lib/utils";
-import { resolveMotionFx, toggleMotionFx } from "@/lib/lyricFx";
 
 interface Props {
   open: boolean;
@@ -208,22 +207,11 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
       settings.get<number>("lyricHeldThresholdMs", HELD_THRESHOLD_DEFAULT)
     )
   );
-  // 歌词特效（2026-12-24，默认开，可单独关）
+  // 歌词特效（默认开，可单独关；逐字入场已移除，长音涟漪为独立开关）
   const fxGlow = settings.get<boolean>("lyricFxGlow", true);
   const fxFade = settings.get<boolean>("lyricFxFade", true);
   const fxBase = settings.get<boolean>("lyricFxBase", true);
-  // 逐字入场与长音涟漪互斥：开关显示与歌词面板实际生效状态都用同一份解析结果
-  const motionFx = resolveMotionFx(
-    settings.get("lyricFxEntrance", true),
-    settings.get("lyricFxHeld", true)
-  );
-  const applyMotionToggle = (kind: "entrance" | "held", next: boolean) => {
-    const st = useSettings.getState();
-    const cur = resolveMotionFx(st.get("lyricFxEntrance", true), st.get("lyricFxHeld", true));
-    const patch = toggleMotionFx(kind, next, cur);
-    st.set("lyricFxEntrance", patch.lyricFxEntrance);
-    st.set("lyricFxHeld", patch.lyricFxHeld);
-  };
+  const fxHeld = settings.get<boolean>("lyricFxHeld", true);
 
   const pickAccent = (key: string) => {
     applyAccent(key);
@@ -584,55 +572,32 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
               ))}
             </div>
 
-            {/* 字体重叠动效二选一：两者都作用在同一个字的位移/透明度上（CSS 入场动画会盖住涟漪），
-                放在同一个组合框内并互斥联动 —— 开这个，另一个自动关闭。 */}
-            <div className="mt-2 rounded-[12px] border border-accent/25 bg-accent-soft/35 p-1.5">
-              <div className="flex items-center justify-between px-1.5 pb-1 pt-0.5">
-                <span className="text-[10.5px] font-semibold text-ink-2">字体重叠动效</span>
-                <span className="rounded-full bg-white/60 px-1.5 py-0.5 text-[9px] font-semibold text-accent-deep">
-                  二选一 · 开一关一
-                </span>
+            {/* 长音涟漪：独立开关，不再与逐字入场互斥（逐字入场特效已移除） */}
+            <div className="mt-1 flex items-center gap-3 rounded-[10px] bg-white/35 px-2.5 py-1.5">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[11px] font-semibold text-ink-2">长音涟漪</p>
+                <p className="truncate text-[9.5px] text-ink-3">拖长音时泛起柔和亮色波</p>
               </div>
-              <div className="flex flex-col gap-1">
-                <div className="flex items-center gap-3 rounded-[10px] bg-white/45 px-2.5 py-1.5">
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-[11px] font-semibold text-ink-2">长音涟漪</p>
-                    <p className="truncate text-[9.5px] text-ink-3">拖长音的字抬起再落下</p>
-                  </div>
-                  <Switch
-                    checked={motionFx.held}
-                    onCheckedChange={(v) => applyMotionToggle("held", v)}
-                    label="长音涟漪"
-                  />
-                </div>
-                <div className="flex items-center gap-3 rounded-[10px] bg-white/45 px-2.5 py-1.5">
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-[11px] font-semibold text-ink-2">逐字入场</p>
-                    <p className="truncate text-[9.5px] text-ink-3">新行逐字错峰淡入上浮</p>
-                  </div>
-                  <Switch
-                    checked={motionFx.entrance}
-                    onCheckedChange={(v) => applyMotionToggle("entrance", v)}
-                    label="逐字入场"
-                  />
-                </div>
-              </div>
+              <Switch
+                checked={fxHeld}
+                onCheckedChange={(v) => settings.set("lyricFxHeld", v)}
+                label="长音涟漪"
+              />
             </div>
           </div>
 
-          {/* 长音涟漪：拖长音的那一个字会抬起来再落下。
-              判定依据是「这个字持续了多久」，阈值越高越不容易触发。
+          {/* 长音涟漪：判定依据是「这个字持续了多久」，阈值越高越不容易触发。
               灵敏度数值独立保存；涟漪开关关闭时记住数值、提示当前未生效，可一键切回。 */}
           <div
             className={cn(
               "rounded-inner border border-white/60 bg-white/40 p-3 transition-opacity",
-              !motionFx.held && "bg-white/25"
+              !fxHeld && "bg-white/25"
             )}
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <p className="text-[11.5px] font-semibold text-ink-2">长音涟漪灵敏度</p>
-                {!motionFx.held && (
+                {!fxHeld && (
                   <span className="rounded-[4px] bg-white/70 px-1.5 py-0.5 text-[9px] font-semibold text-ink-3 ring-1 ring-white/80">
                     未开启
                   </span>
@@ -657,7 +622,7 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
               onChange={(e) =>
                 settings.set("lyricHeldThresholdMs", Number(e.target.value))
               }
-              className={cn("slider mt-2 transition-opacity", !motionFx.held && "opacity-45")}
+              className={cn("slider mt-2 transition-opacity", !fxHeld && "opacity-45")}
             />
             {/* 刻度：左右标出极端值的效果，让人知道自己在往哪调 */}
             <div className="mt-1 flex justify-between text-[9.5px] text-ink-3">
@@ -674,14 +639,14 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
               >
                 恢复默认（{HELD_THRESHOLD_DEFAULT}ms）
               </button>
-              {!motionFx.held && (
+              {!fxHeld && (
                 <button
                   type="button"
                   className="rounded-full bg-accent-soft px-2.5 py-1 text-[10px] font-semibold text-accent-deep transition hover:brightness-95"
-                  onClick={() => applyMotionToggle("held", true)}
-                  title="开启长音涟漪并自动关闭逐字入场"
+                  onClick={() => settings.set("lyricFxHeld", true)}
+                  title="开启长音涟漪"
                 >
-                  开启长音涟漪（关闭逐字入场）
+                  开启长音涟漪
                 </button>
               )}
             </div>
@@ -995,7 +960,12 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
 
 /** 关于页「在线收听缓存」卡片：显示占用 + 清理按钮 */
 function OnlineCacheCard() {
-  const [stats, setStats] = useState<{ bytes: number; files: number; limit: number } | null>(null);
+  const [stats, setStats] = useState<{
+    bytes: number;
+    files: number;
+    limit: number;
+    dir?: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => {
     void api
@@ -1028,8 +998,16 @@ function OnlineCacheCard() {
         <div className="min-w-0">
           <p className="text-[11.5px] font-semibold text-ink-2">在线收听缓存</p>
           <p className="mt-0.5 text-[10px] leading-relaxed text-ink-3">
-            已用 {mb} · {stats?.files ?? 0} 个文件（上限 {stats ? Math.round(stats.limit / 1024 / 1024) : 1024} MB，超出自动淘汰最旧缓存）
+            已用 {mb} · {stats?.files ?? 0} 个文件（上限 {stats ? Math.round(stats.limit / 1024 / 1024) : 1024} MB，超出仅淘汰最旧在线缓存，不影响本地歌曲）
           </p>
+          {stats?.dir && (
+            <p
+              className="mt-1 select-all break-all rounded bg-white/50 px-1.5 py-0.5 font-mono text-[9.5px] leading-snug text-ink-2"
+              title={stats.dir}
+            >
+              缓存目录：{stats.dir}
+            </p>
+          )}
         </div>
         <Button variant="glass" size="xs" className="shrink-0 whitespace-nowrap" disabled={busy} onClick={() => void clear()}>
           {busy ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />} 清理在线缓存

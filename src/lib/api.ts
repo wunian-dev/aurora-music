@@ -203,6 +203,8 @@ export const api = {
       clearCover?: boolean;
       /** 新的歌词文件路径（空串 = 不改） */
       lyricPath?: string;
+      /** 是否同步重命名关联的歌词文件（本地歌改文件名时把歌词改为同 stem，默认 true） */
+      syncLyricName?: boolean;
     }
   ) =>
     invoke<Snapshot>("update_song_meta", {
@@ -213,6 +215,7 @@ export const api = {
       coverBase64: edits.coverBase64,
       clearCover: edits.clearCover,
       lyricPath: edits.lyricPath,
+      syncLyricName: edits.syncLyricName,
     }),
 
   createPlaylist: (name: string) =>
@@ -324,7 +327,8 @@ export const api = {
       }
     ),
   onlineClearCache: () => invoke<{ removed: number; removedSongs: number }>("online_clear_cache"),
-  onlineCacheStats: () => invoke<{ bytes: number; files: number; limit: number }>("online_cache_stats"),
+  onlineCacheStats: () =>
+    invoke<{ bytes: number; files: number; limit: number; dir?: string }>("online_cache_stats"),
   /** 在线歌再次播放时补全封面/歌词（只对在线歌生效） */
   onlineRepair: (songId: string) =>
     invoke<{ ok: boolean; cover: boolean; lyric: boolean; lrcPath?: string }>("online_repair", { songId }),
