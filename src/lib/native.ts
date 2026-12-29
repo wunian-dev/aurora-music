@@ -12,6 +12,7 @@
  *    仅在收到旧版 10 段数据时用 `foldGains10` 折叠（它自带 6 段幂等保护）。
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, type NativeStatus } from "@/lib/api";
 import { foldGains10 } from "@/lib/audio";
 
@@ -62,6 +63,13 @@ class NativeEngine {
   private started = false;
   private pendingSpectrum: { due: number; bands: number[] }[] = [];
   private spectrumTimer = 0;
+  /** 主窗当前是否可见且未最小化（隐藏到托盘 / 最小化时停频谱 FFT 与前端动画） */
+  private windowActive = true;
+  private activityListeners = new Set<(active: boolean) => void>();
+  private spectrumLifecycleBound = false;
+  private spectrumEnabledBackend: boolean | null = null;
+  private visibilityTimer = 0;
+  private unlistenResize: UnlistenFn | null = null;
   /** 最近一次 start 的参数，重建时复用 */
   private lastOptions = {
     device: null as string | null,
@@ -229,7 +237,12 @@ class NativeEngine {
   private startPolling() {
     window.clearInterval(this.pollTimer);
     let lastServed = -1;
-    let stuckTicks = 0;
+    // 帧停滞起始时刻（performance.now()），0 表示当前帧数在走。
+    // 用真实墙钟时长而非「次数」判定：音频回调每 ~60ms 才递增 frames_served，
+    // 若定时器/IPC 响应集中返回（几毫秒内连到多条），按次数会毫秒级误触发重建。
+    let stuckSince = 0;
+    // 看门狗 nativeDiag 防重入：上一轮未完成前不发起下一轮，杜绝请求积压后集中回包。
+    let diagPolling = false;
     // 独占恢复中标志，避免同一时刻发起多次重建
     let recoveringExclusive = false;
     // 防重入：上一轮位置/播完查询未完成前不发起下一轮，避免 IPC 慢时请求堆积、
@@ -270,12 +283,19 @@ class NativeEngine {
     // 🔴 必须先 clearInterval：否则重复调用会挂多个看门狗，叠加重建。
     window.clearInterval(this.watchdogTimer);
     this.watchdogTimer = window.setInterval(() => {
+      if (diagPolling) return;
+      diagPolling = true;
       void api
         .nativeDiag()
         .then((d) => {
+          if (this.rebuilding) {
+            lastServed = -1;
+            stuckSince = 0;
+            return;
+          }
           if (!d.playing) {
             lastServed = -1;
-            stuckTicks = 0;
+            stuckSince = 0;
             return;
           }
           // 独占模式：**只看 alive，不看帧数**。
@@ -288,7 +308,7 @@ class NativeEngine {
           if (this.exclusiveEngaged) {
             if (d.alive) {
               lastServed = -1;
-              stuckTicks = 0;
+              stuckSince = 0;
               return;
             }
             // 已被抑制：不再尝试独占，直接当共享模式处理。
@@ -296,7 +316,7 @@ class NativeEngine {
             // 看门狗会每 700ms 重复走一遍"发现失效 → 抑制"的分支，刷屏且无效。
             if (this.exclusiveSuppressed) {
               lastServed = -1;
-              stuckTicks = 0;
+              stuckSince = 0;
               return;
             }
             // 🔴 抖动风暴熔断（P0）。
@@ -334,20 +354,26 @@ class NativeEngine {
             return;
           }
           if (d.frames_served === lastServed) {
-            stuckTicks++;
-            if (stuckTicks >= 3) {
-              stuckTicks = 0;
+            const nowPerf = performance.now();
+            if (stuckSince === 0) {
+              stuckSince = nowPerf;
+            } else if (nowPerf - stuckSince >= 2100) {
+              const stuckMs = Math.round(nowPerf - stuckSince);
+              stuckSince = 0;
               void api.nativeLog(
-                `看门狗触发：帧 ${d.frames_served} / 错误 ${d.errors} / 存活 ${d.alive} / 设备 ${d.device} / 位置 ${d.position_ms} / playing ${d.playing}，开始重建`
+                `看门狗触发：帧 ${d.frames_served} 持续停滞 ${stuckMs}ms / 错误 ${d.errors} / 存活 ${d.alive} / 设备 ${d.device} / 位置 ${d.position_ms} / playing ${d.playing}，开始重建`
               );
               void this.rebuild();
             }
           } else {
-            stuckTicks = 0;
+            stuckSince = 0;
           }
           lastServed = d.frames_served;
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          diagPolling = false;
+        });
     }, 700);
   }
 
@@ -387,7 +413,9 @@ class NativeEngine {
     this.rebuildCount += 1;
 
     const opts = this.lastOptions;
-    const wasPlaying = this.lastKnownPlaying;
+    // 注意：不提前固化 wasPlaying —— 重建要耗时 1~3 秒，用户可能中途点了暂停/播放。
+    // 结束时统一读取实时的 this.lastKnownPlaying（play/pause 会立即更新它），
+    // 避免重建结束后把用户刚按下的「暂停」又强制 nativePlay() 回来。
     /**
      * 🔴 P2：重建恢复位置 —— **用户在重建期间拖过就以用户的为准**。
      *
@@ -437,8 +465,8 @@ class NativeEngine {
       // 重建后必须重新装载文件，否则解码线程没有内容可解
       if (this.lastPath) await api.nativeLoad(this.lastPath);
       if (pos > 0) await api.nativeSeek(pos);
-      // nativeLoad 后端语义会进入播放态：原本暂停时必须显式补 Pause
-      if (wasPlaying) await api.nativePlay();
+      // nativeLoad 后端语义会进入播放态：按重建完成时的最新用户意图恢复播放或暂停
+      if (this.lastKnownPlaying) await api.nativePlay();
       else await api.nativePause();
     } catch (e) {
       void api.nativeLog(`重建失败：${e}`);
@@ -468,15 +496,126 @@ class NativeEngine {
         if (this.pendingSpectrum.length > 120) this.pendingSpectrum.shift();
       }
     );
-    // 到点派发：delay_ms 的意义就在这里 —— 解码跑在前面，显示要等
-    window.clearInterval(this.spectrumTimer);
-    this.spectrumTimer = window.setInterval(() => {
-      const now = performance.now();
-      while (this.pendingSpectrum.length && this.pendingSpectrum[0].due <= now) {
-        const frame = this.pendingSpectrum.shift()!;
-        this.spectrumListeners.forEach((cb) => cb({ bands: frame.bands, delayMs: 0 }));
+    // 到点派发定时器由 syncSpectrumPower() 按需启停，不再常驻 16ms 空转
+    this.bindSpectrumLifecycle();
+    this.syncSpectrumPower();
+  }
+
+  /**
+   * 按需控制频谱链路的功耗，不改任何音频 / EQ 逻辑：
+   * - 后端 `spectrum_on` 只在「主窗可见且存在频谱订阅者」时开启；
+   *   隐藏到托盘 / 最小化 / 切到无频谱订阅者的页面时，解码线程直接跳过 FFT 与事件推送。
+   * - 前端的 16ms 到点派发定时器同步启停；关闭时清空队列，避免恢复可见瞬间补喷旧帧。
+   */
+  private bindSpectrumLifecycle() {
+    if (
+      this.spectrumLifecycleBound ||
+      typeof window === "undefined" ||
+      typeof document === "undefined" ||
+      typeof document.addEventListener !== "function" ||
+      typeof window.addEventListener !== "function"
+    ) {
+      return;
+    }
+    this.spectrumLifecycleBound = true;
+    const onVis = () => {
+      if (document.visibilityState === "hidden") {
+        this.applyWindowActive(false);
+      } else {
+        void this.refreshWindowActive();
       }
-    }, 16);
+    };
+    const onFocus = () => {
+      void this.refreshWindowActive();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", onFocus);
+    // 兜底同步（0.5 次 IPC/秒）：防个别系统最小化未触发 visibilitychange
+    window.clearInterval(this.visibilityTimer);
+    this.visibilityTimer = window.setInterval(() => {
+      void this.refreshWindowActive();
+    }, 2000);
+    let alive = true;
+    let offResize: (() => void) | null = null;
+    try {
+      void getCurrentWindow()
+        .onResized(() => void this.refreshWindowActive())
+        .then((fn) => {
+          if (alive) offResize = fn;
+          else fn();
+        })
+        .catch(() => {});
+    } catch {
+      // 非 Tauri 环境（自检 / 预览）忽略
+    }
+    this.unlistenResize = () => {
+      alive = false;
+      offResize?.();
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", onFocus);
+    };
+  }
+
+  private async refreshWindowActive(): Promise<void> {
+    if (typeof document === "undefined") return;
+    const docVisible = document.visibilityState === "visible";
+    let min = false;
+    try {
+      min = await getCurrentWindow().isMinimized();
+    } catch {
+      min = false;
+    }
+    this.applyWindowActive(docVisible && !min);
+  }
+
+  private applyWindowActive(active: boolean) {
+    if (active === this.windowActive) return;
+    this.windowActive = active;
+    if (typeof document !== "undefined" && document.documentElement) {
+      document.documentElement.classList.toggle("win-suspended", !active);
+    }
+    this.activityListeners.forEach((cb) => cb(active));
+    this.syncSpectrumPower();
+  }
+
+  onActivity(cb: (active: boolean) => void) {
+    this.activityListeners.add(cb);
+    cb(this.windowActive);
+    return () => {
+      this.activityListeners.delete(cb);
+    };
+  }
+
+  private syncSpectrumPower() {
+    if (typeof window === "undefined") return;
+    const want = this.windowActive && this.spectrumListeners.size > 0;
+    if (want && !this.spectrumTimer) {
+      this.spectrumTimer = window.setInterval(() => {
+        const now = performance.now();
+        while (this.pendingSpectrum.length && this.pendingSpectrum[0].due <= now) {
+          const frame = this.pendingSpectrum.shift()!;
+          this.spectrumListeners.forEach((cb) => cb({ bands: frame.bands, delayMs: 0 }));
+        }
+      }, 16);
+    } else if (!want && this.spectrumTimer) {
+      window.clearInterval(this.spectrumTimer);
+      this.spectrumTimer = 0;
+      this.pendingSpectrum = [];
+    }
+    if (
+      want !== this.spectrumEnabledBackend &&
+      typeof api.nativeSetSpectrum === "function"
+    ) {
+      this.spectrumEnabledBackend = want;
+      try {
+        void api.nativeSetSpectrum(want).catch(() => {
+          // 失败后清空缓存标记，下次状态变化或订阅变化时会重试
+          this.spectrumEnabledBackend = null;
+        });
+      } catch {
+        this.spectrumEnabledBackend = null;
+      }
+    }
   }
 
   onTick(cb: TickListener) {
@@ -510,9 +649,12 @@ class NativeEngine {
   }
 
   onSpectrum(cb: (f: SpectrumFrame) => void) {
+    this.bindSpectrumLifecycle();
     this.spectrumListeners.add(cb);
+    this.syncSpectrumPower();
     return () => {
       this.spectrumListeners.delete(cb);
+      this.syncSpectrumPower();
     };
   }
 
@@ -700,7 +842,13 @@ class NativeEngine {
   dispose() {
     window.clearInterval(this.pollTimer);
     window.clearInterval(this.spectrumTimer);
+    this.spectrumTimer = 0;
     window.clearInterval(this.watchdogTimer);
+    window.clearInterval(this.visibilityTimer);
+    this.spectrumLifecycleBound = false;
+    this.unlistenResize?.();
+    this.unlistenResize = null;
+    this.spectrumLifecycleBound = false;
     this.unlisten?.();
     this.unlisten = null;
     this.unlistenDeviceLost?.();

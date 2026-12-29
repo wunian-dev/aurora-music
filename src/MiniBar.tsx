@@ -54,7 +54,17 @@ export function MiniBar() {
         .catch((e) => console.warn(`[mini] 监听 ${event} 失败`, e));
     };
     sub<LinesPayload>("mini-lines", setInfo);
-    sub<TickPayload>("mini-tick", setTick);
+    sub<TickPayload>("mini-tick", (next) => {
+      // MiniBar 只渲染歌词行文本 / 行号 / 播放态，position 不参与渲染。
+      // 值未变时返回原 state 引用，React 直接跳过本次重渲染（暂停时尤其明显）。
+      setTick((prev) =>
+        prev.index === next.index &&
+        prev.playing === next.playing &&
+        prev.line === next.line
+          ? prev
+          : next
+      );
+    });
     // 首次挂载 / 主窗重载：向主窗报到，触发一次完整快照补发
     void emitTo("main", "mini-ready").catch((e) => console.warn("[mini] 发送 mini-ready 失败", e));
     return () => {

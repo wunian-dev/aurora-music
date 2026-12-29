@@ -184,6 +184,8 @@ export function LyricsWindow() {
     at: 0,
     playing: false,
   });
+  /** 唤醒逐字扫色 rAF 循环（窗口重新展示收到主窗 tick 时立即恢复） */
+  const wakeLoopRef = useRef<() => void>(() => {});
   const linesRef = useRef<LyricLine[]>([]);
   /** 当前行号的最新值（rAF 循环里读，避免闭包捕获旧值） */
   const indexRef = useRef(-1);
@@ -231,6 +233,9 @@ export function LyricsWindow() {
       // 若在这里 setIndex，会把 rAF 已经推进到的新行改回旧行，造成来回跳。
       // 行号统一由 rAF 按外推位置反查（见下面的逐帧推进 effect）。
       setPlaying(p);
+      // 主窗只在 lyricsWindowOpen=true 时每 80ms 推一次 tick；
+      // 收到 tick 说明窗口正在展示，立即唤醒 rAF（隐藏休眠后首次打开也能在 <80ms 内恢复）
+      wakeLoopRef.current();
 
       // **不要直接把 position 当作新锚点。**
       //
@@ -291,6 +296,7 @@ export function LyricsWindow() {
     const onVisible = () => {
       if (document.visibilityState === "visible") {
         wake();
+        wakeLoopRef.current();
         // 重新量一次宽度：窗口可能是被主窗口按钮唤起的，
         // 此时字号/歌词都没变，靠这个 tick 让尺寸 effect 再跑一次。
         setMeasureTick((t) => t + 1);
@@ -309,8 +315,20 @@ export function LyricsWindow() {
   // rAF 每帧算一次（约 16.7ms），位置是连续变化的，扫色就顺了。
   useEffect(() => {
     let raf = 0;
+    let running = false;
     let lastPaintKey = "";
     const frame = () => {
+      if (!running) return;
+      const now = performance.now();
+      // 🔴 隐藏/未展示时彻底停 rAF：Tauri 隐藏歌词窗只隐藏原生 HWND，WebView2 内
+      //    document.visibilityState 有时仍为 visible，导致旧版 120fps rAF 与 CSS 动画一直空转。
+      //    主窗只在 lyricsWindowOpen 时推 lyric-tick（80ms 一次）；超过 1.2s 无 tick 即判定未展示。
+      if (document.hidden || now - anchorRef.current.at > 1200) {
+        running = false;
+        raf = 0;
+        document.documentElement.classList.add("lyrics-hidden");
+        return;
+      }
       raf = requestAnimationFrame(frame);
       const a = anchorRef.current;
       const all = linesRef.current;
@@ -389,8 +407,21 @@ export function LyricsWindow() {
         acc += w;
       }
     };
-    raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
+    const startLoop = () => {
+      if (running) return;
+      running = true;
+      document.documentElement.classList.remove("lyrics-hidden");
+      lastPaintKey = "";
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(frame);
+    };
+    wakeLoopRef.current = startLoop;
+    startLoop();
+    return () => {
+      running = false;
+      wakeLoopRef.current = () => {};
+      cancelAnimationFrame(raf);
+    };
   }, []);
 
   // ---------- 窗口尺寸：按**这首歌最长的那句**自适应 ----------
@@ -587,20 +618,35 @@ export function LyricsWindow() {
   const hoverOutline = "rgba(255,255,255,0.85)";
   const hoverHalo = "rgba(0,0,0,0.22)";
   const hoverDash = "rgba(255,255,255,0.55)";
+
+  /**
+   * 按住窗口任意非按钮位置 → 立即调用系统原生拖动 startDragging()（WM_NCLBUTTONDOWN，1:1 跟手）。
+   *
+   * 为什么不用 `data-tauri-drag-region`（2026-12-29 按 tauri-2.13.0/src/window/scripts/drag.js 源码定位）：
+   *   1. 2.13 起裸属性只代表「仅点击该元素本身可拖」（attr='' 时要求 el === composedPath[0]），
+   *      歌词字 span 上没标属性，点在字上直接返回 false —— 只有点到字缝/空白才能拖；
+   *   2. 内置脚本要求 `e.detail === 1 || e.detail === 2`，同一位置快速连按第 3 次起直接被忽略。
+   * 两者叠加正是「经常按住拖不动，要多次长按换位置才有几率可拖」的根因。
+   *
+   * 这里直接在根节点 onMouseDown 处理：不判 e.detail（连按第 N 次照拖）、只看左键、
+   * 排除 button/[data-lyric-no-drag]；stopPropagation 阻止 document 上的内置脚本重复触发，
+   * 同时避免桌面歌词窗被双击触发 internal_toggle_maximize 最大化。
+   */
+  const onDragMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    wake();
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, [data-lyric-no-drag]")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void getCurrentWindow()
+      .startDragging()
+      .catch((err) => console.error("[lyrics] 原生拖动失败", err));
+  };
+
   return (
     <div
-      // 🔴 整个窗口都可拖动（原来只有顶部 28px 一条）。
-      //
-      //    Tauri 判定拖拽的方式：取事件目标，**向上找最近一个带
-      //    `data-tauri-drag-region` 的祖先**。它不会"向下继承"，
-      //    所以文字、歌词行这些内层元素若不标，点在上面就拖不动 ——
-      //    因此下面每一层都写了。
-      //
-      //    ⚠️ 反过来说：一旦某一层标了，它**所有子元素**都继承拖拽行为。
-      //    按钮就在这条链上，所以按钮必须自己阻止 pointerdown 冒泡
-      //    （见 GlyphBtn），否则按下即拖动、永远点不到。
-      data-tauri-drag-region
-      className="relative h-full w-full p-1.5"
+      className="relative h-full w-full cursor-grab p-1.5"
       onMouseMove={wake}
       onMouseEnter={() => {
         window.clearTimeout(leaveTimer.current);
@@ -613,10 +659,9 @@ export function LyricsWindow() {
         window.clearTimeout(leaveTimer.current);
         leaveTimer.current = window.setTimeout(() => setPointerInside(false), IDLE_MS);
       }}
-      onMouseDown={wake}
+      onMouseDown={onDragMouseDown}
     >
       <div
-        data-tauri-drag-region
         className="lyric-glass relative flex h-full w-full flex-col items-center justify-center overflow-hidden rounded-[20px]"
         style={{
           background: bg,
@@ -662,7 +707,9 @@ export function LyricsWindow() {
               exit={{ opacity: 0, y: -4 }}
               transition={{ duration: 0.18 }}
               // 按钮区：阻止冒泡，确保点击停在按钮组内部
-              className="absolute right-2 top-2 z-20 flex items-center gap-1"
+              className="absolute right-2 top-2 z-20 flex cursor-default items-center gap-1"
+              data-lyric-no-drag
+              data-tauri-drag-region="false"
               onPointerDown={(e) => e.stopPropagation()}
               onMouseDown={(e) => e.stopPropagation()}
             >
@@ -706,7 +753,7 @@ export function LyricsWindow() {
             左槽 / 右槽各一行，字号完全相同、上下排列，
             靠 alignment 区分：左槽靠左、右槽靠右。
             正在唱的那一行扫色，另一个槽位提前显示下一句。 */}
-        <div data-tauri-drag-region className="flex w-full flex-col gap-2 px-7">
+        <div className="flex w-full flex-col gap-2 px-7">
           {(["left", "right"] as const).map((slot) => {
             const text = slot === "left" ? leftText : rightText;
             const active = slot === activeSlot;
@@ -714,12 +761,10 @@ export function LyricsWindow() {
             return (
               <div
                 key={slot}
-                data-tauri-drag-region
                 className="w-full"
                 style={{ textAlign: slot === "left" ? "left" : "right" }}
               >
                 <span
-                  data-tauri-drag-region
                   className="inline-block max-w-full truncate align-bottom tracking-tight"
                   style={{
                     fontSize: style.fontSize,
@@ -851,13 +896,9 @@ function GlyphBtn({
     <button
       title={title}
       onClick={onClick}
-      // 🔴 整个歌词窗都标了 `data-tauri-drag-region`，Tauri 判定拖拽时
-      //    会从**事件目标向上找最近一个带该属性的祖先**。按钮是玻璃容器的
-      //    子元素，而玻璃容器带了该属性 → 不拦截的话按下即变拖窗口。
-      //
-      //    `data-tauri-drag-region="false"` 无效（Tauri 只认属性是否存在），
-      //    所以在 pointerdown / mousedown 两个阶段都阻止冒泡，
-      //    让事件停在按钮自身，够不到上层拖拽区。
+      // 根节点在 mousedown 统一处理原生拖动并排除 button；这里双重保险同时阻止冒泡，
+      // 确保按按钮（含快速连按）绝不触发窗口拖动。
+      data-lyric-no-drag
       data-tauri-drag-region="false"
       onPointerDown={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}

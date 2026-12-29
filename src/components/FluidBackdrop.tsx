@@ -257,6 +257,12 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const playingRef = useRef(playing);
   playingRef.current = playing;
+  const wakeRef = useRef<() => void>(() => {});
+
+  // 播放/暂停切换时唤醒循环（暂停时画完最后一帧稳定画面后自动停 rAF）
+  useEffect(() => {
+    wakeRef.current();
+  }, [playing]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -267,6 +273,7 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
     let w = 0;
     let h = 0;
     let raf = 0;
+    let running = false;
     let alive = true;
 
     /** 色团配置。初始用兜底色，封面取色完成后替换 */
@@ -291,6 +298,8 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
       h = Math.max(1, Math.floor(rect.height * SCALE));
       canvas.width = w;
       canvas.height = h;
+      // 尺寸变化会清空画布，暂停态也要重画一帧
+      wakeRef.current();
     };
     resize();
     const ro = new ResizeObserver(resize);
@@ -335,20 +344,20 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
     themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-accent", "class", "style"] });
 
     const draw = (now: number) => {
-      if (!alive) return;
-      raf = requestAnimationFrame(draw);
-
-      // 🔴 暂停时不要降帧到 4fps（2026-12-24 修复）：旧逻辑 `playing ? 0 : 250`
-      //    让色团每 250ms 才挪一次，肉眼就是「一卡一卡」。暂停态本身也在缓慢漂移，
-      //    降到 4fps 会把漂移切成幻灯片。现在暂停时压到 30fps（约 33ms），
-      //    既省到几乎等于没有的 GPU，又保持连续顺滑。
-      const minInterval = playingRef.current ? 0 : 33;
-      if (now - lastDraw < minInterval) return;
-      const dt = Math.min(64, now - lastDraw || 16); // 帧间隔（ms），供过渡用
-      lastDraw = now;
-
-      if (w <= 0 || h <= 0) return;
-      const t = (now - t0) / 1000;
+      if (!alive || !running) return;
+      // 🔴 铁律：draw 内只能有唯一一处 requestAnimationFrame(draw) 调用点（见 tools/check-raf.mjs）。
+      //    曾在顶部和节流分支各排一次 → 落入节流分支的回调按 2^n 指数翻倍，几秒内吃光数 GB 内存并卡死主线程。
+      let settled = false;
+      frame: {
+        // 🔴 不做 4fps（250ms）幻灯片：色团轨迹频率只有 0.05~0.1Hz（10~20s 一圈），
+        //    播放时 30fps（30ms 阈值，119Hz 屏稳定每 4 帧一画）足够连续；
+        //    暂停时按文件头既定设计「画完最后一帧后停 RAF，不空转」（避免画布
+        //    更新持续触发上方玻璃卡 backdrop-blur 重算）。
+        const minInterval = playingRef.current ? 30 : 80;
+        if (now - lastDraw < minInterval || w <= 0 || h <= 0) break frame;
+        const dt = Math.min(100, now - lastDraw || 16); // 帧间隔（ms），供过渡用
+        lastDraw = now;
+        const t = (now - t0) / 1000;
 
       // 颜色过渡推进（封面取色完成后）：基准色 + easeOutCubic 进度插值，绝不累加
       if (targetColors && mixFrom && colorMix < 1) {
@@ -404,8 +413,34 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
         ctx.fill();
       }
+
+        // 暂停且封面色过渡已完成 → 已画出稳定最后一帧，停止 rAF 不再空转
+        if (!playingRef.current && colorMix >= 1) settled = true;
+      }
+      if (settled || !alive || !running) {
+        running = false;
+        raf = 0;
+        return;
+      }
+      raf = requestAnimationFrame(draw);
     };
-    raf = requestAnimationFrame(draw);
+    const startLoop = () => {
+      if (running || !alive) return;
+      running = true;
+      lastDraw = 0;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(draw);
+    };
+    const stopLoop = () => {
+      running = false;
+      cancelAnimationFrame(raf);
+    };
+    wakeRef.current = startLoop;
+    const unsubActivity = native.onActivity((active) => {
+      if (active) startLoop();
+      else stopLoop();
+    });
+    startLoop();
 
     // 封面取色是异步的：完成后写入目标色，由 draw 做 800ms 平滑过渡（不瞬间跳色）
     if (coverUrl) {
@@ -415,12 +450,15 @@ export function FluidBackdrop({ coverUrl, playing, intensity = 100, className }:
         mixFrom = blobs.map((b) => ({ h: b.h, s: b.s, l: b.l }));
         targetColors = colors;
         colorMix = 0;
+        wakeRef.current();
       });
     }
 
     return () => {
       alive = false;
-      cancelAnimationFrame(raf);
+      wakeRef.current = () => {};
+      stopLoop();
+      unsubActivity();
       ro.disconnect();
       themeMo.disconnect();
       unsubSpectrum();

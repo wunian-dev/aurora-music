@@ -21,6 +21,7 @@
  * - `sendRequest(req, timeoutMs)` 取链，走 `requestKey` 关联响应
  * - 宿主超时 20s（与洛雪一致）
  */
+import { listen } from "@tauri-apps/api/event";
 import { api } from "@/lib/api";
 
 export interface ScriptRequest {
@@ -687,36 +688,46 @@ export async function bootSourcesRuntime(): Promise<void> {
   if (startedBoot) return;
   startedBoot = true;
 
-  // 轮询桥（串行防重入：上一轮 IPC 未回来时跳过本轮 tick）
-  let pollBusy = false;
-  window.setInterval(async () => {
-    if (pollBusy) return;
-    pollBusy = true;
+  // 事件驱动 + 低频兜底桥：
+  // - 后端 runtime::call 入队后立即 emit 到 main 的 `sources:bridge-wake`，这里收到立刻拉取（延迟 <5ms，比原 50ms 轮询更快）；
+  // - 兜底定时器 500ms：只在当前存在已加载脚本（iframe != null）时才轮询，未启用音源时 0 空转 IPC；
+  // - drainBridge 一次把待取队列拉空，按 slot 并发处理（保留原并发搜索行为）。
+  let drainBusy = false;
+  const runSlot = async (slotId: number, raw: string) => {
+    let ok = true;
+    let payload = "";
     try {
-      const polled = await api.sourcesBridgePoll();
-      if (!polled) return;
-      const [slotId, raw] = polled;
-      const run = async () => {
-        let ok = true;
-        let payload = "";
-        try {
-          const req = JSON.parse(raw) as ScriptRequest;
-          const res = await sendRequest(req);
-          payload = JSON.stringify(res);
-        } catch (e) {
-          ok = false;
-          payload = String((e as Error).message || e);
-        }
-        await api.sourcesBridgeRespond(slotId, ok, payload).catch(() => {});
-      };
-      // 按 slot 并发处理（并发搜索会同时来多条），不阻塞轮询
-      void run();
-    } catch {
-      // 轮询失败静默（下次再试），不打断前端
-    } finally {
-      pollBusy = false;
+      const req = JSON.parse(raw) as ScriptRequest;
+      const res = await sendRequest(req);
+      payload = JSON.stringify(res);
+    } catch (e) {
+      ok = false;
+      payload = String((e as Error).message || e);
     }
-  }, 50);
+    await api.sourcesBridgeRespond(slotId, ok, payload).catch(() => {});
+  };
+  const drainBridge = async () => {
+    if (drainBusy) return;
+    drainBusy = true;
+    try {
+      for (let n = 0; n < 16; n++) {
+        const polled = await api.sourcesBridgePoll();
+        if (!polled) break;
+        void runSlot(polled[0], polled[1]);
+      }
+    } catch {
+      // 拉取失败静默（兜底定时器 / 下次事件会再试），不打断前端
+    } finally {
+      drainBusy = false;
+    }
+  };
+  void listen("sources:bridge-wake", () => {
+    void drainBridge();
+  }).catch(() => {});
+  window.setInterval(() => {
+    if (!iframe) return;
+    void drainBridge();
+  }, 500);
 
   // 启动当前启用音源
   try {

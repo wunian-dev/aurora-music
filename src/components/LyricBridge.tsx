@@ -131,24 +131,31 @@ export function LyricBridge() {
   }, [lyrics, song?.title, song?.artist, songId, pushMini]);
 
   useEffect(() => {
+    let lastMiniSig = "";
     const timer = window.setInterval(() => {
       const p = usePlayer.getState();
-      const payload = {
-        position: p.position,
-        index: p.lyricIndex,
-        playing: p.playing,
-      };
       // 窗口隐藏时主进程会直接丢弃事件，但仍然逐帧序列化 —— 这里提前拦掉
       if (p.lyricsWindowOpen) {
-        void emitTo("lyrics", "lyric-tick", payload).catch(() => {});
+        void emitTo("lyrics", "lyric-tick", {
+          position: p.position,
+          index: p.lyricIndex,
+          playing: p.playing,
+        }).catch(() => {});
       }
-      // 暂停 / 刚切歌时 lyricIndex 可能是 -1，直接带当前行文本；
-      // 迷你条不依赖 index 自己取行，也避免 mini-lines 漏发时空白
+      // 迷你条只渲染歌词行文本 / 播放态：暂停时只在行或播放状态变化时推，
+      // 隐藏窗口重新可见后第一轮必定补推一次。播放中保持 80ms 原节奏。
       const idx = p.lyricIndex >= 0 ? p.lyricIndex : 0;
-      if (miniVisibleRef.current) {
+      const lineText = p.lyrics[idx]?.text;
+      const miniSig = `${p.lyricIndex}|${p.playing}|${lineText ?? ""}`;
+      if (!miniVisibleRef.current) {
+        lastMiniSig = "";
+      } else if (p.playing || miniSig !== lastMiniSig) {
+        lastMiniSig = miniSig;
         void emitTo("mini", "mini-tick", {
-          ...payload,
-          line: p.lyrics[idx]?.text,
+          position: p.position,
+          index: p.lyricIndex,
+          playing: p.playing,
+          line: lineText,
         }).catch(() => {});
       }
     }, 80);

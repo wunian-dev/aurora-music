@@ -81,12 +81,17 @@ export function VisualizerCard({
     const disp = new Float32Array(BARS);
     const frozenBuf = new Float32Array(BARS);
     let prevNow = 0;
-    // 原生引擎每 ~33ms 推一帧，先缓存，绘制帧按 60fps 跑
+    let lastDraw = 0;
+    // 原生引擎每 ~33ms 推一帧，复用预分配数组缓存（不再每帧 new Float32Array）
+    const latestBuf = new Float32Array(BARS);
     let latestBands: Float32Array | null = null;
     const unsubSpectrum = native.onSpectrum((frame) => {
-      latestBands = Float32Array.from(frame.bands);
+      latestBuf.set(frame.bands.slice(0, BARS));
+      latestBands = latestBuf;
     });
     let raf = 0;
+    let running = false;
+    let disposed = false;
     let width = 0;
     let height = 0;
 
@@ -111,9 +116,27 @@ export function VisualizerCard({
       };
     };
     let colors = readColors();
-    const colorTimer = window.setInterval(() => {
+    /** 渐变缓存：只在尺寸 / 颜色档位变化时重建（1px 档位对渐变无肉眼差异） */
+    const gradCache = new Map<string, CanvasGradient>();
+    const cachedGrad = (key: string, make: () => CanvasGradient): CanvasGradient => {
+      const hit = gradCache.get(key);
+      if (hit) return hit;
+      if (gradCache.size > 24) gradCache.clear();
+      const g = make();
+      gradCache.set(key, g);
+      return g;
+    };
+    const themeMo = new MutationObserver(() => {
       colors = readColors();
-    }, 1500);
+      gradCache.clear();
+    });
+    themeMo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-accent", "class", "style"],
+    });
+    /** 波形采样点坐标预分配，避免每帧分配 48 个 {x,y} 对象 */
+    const wx = new Float32Array(BARS);
+    const wy = new Float32Array(BARS);
 
     /** 冻结衰减进度（每帧在 draw 里更新，displayValues 读取） */
     let decayK = 0;
@@ -140,8 +163,14 @@ export function VisualizerCard({
       }
     };
 
-    const draw = () => {
+    const draw = (nowMs: number) => {
+      if (!running || disposed) return;
       raf = requestAnimationFrame(draw);
+      // 播放与暂停衰减期 30fps（原生频谱本身 ~30fps，30ms 阈值在 119/120Hz 下稳定每 4 帧一画）；
+      // 冻结衰减完成进入纯空闲呼吸后降到 12fps，肉眼仍柔和但绘制量再省一半以上。
+      const minGap = playingRef.current || decay < 1 ? 30 : 80;
+      if (nowMs - lastDraw < minGap) return;
+      lastDraw = nowMs;
       const w = width;
       const h = height;
       if (w <= 0 || h <= 0) return;
@@ -155,9 +184,7 @@ export function VisualizerCard({
       // 原生引擎推来的已经是 0..1 归一化后的频段（Rust 侧做过
       // 对数取峰值 / 电平跟随 / 软拐点），这里直接拿来用
       if (latestBands) {
-        const n = Math.min(BARS, latestBands.length);
-        for (let i = 0; i < n; i++) scaled[i] = latestBands[i];
-        for (let i = n; i < BARS; i++) scaled[i] = 0;
+        for (let i = 0; i < BARS; i++) scaled[i] = latestBands[i];
       } else {
         scaled.fill(0);
       }
@@ -229,11 +256,14 @@ export function VisualizerCard({
       // 基线落在画布底边，紧贴卡片底部分割线（border-t），不留空档
       const baseline = h;
 
-      const grad = ctx.createLinearGradient(0, baseline, 0, 8);
-      grad.addColorStop(0, c.deep + "66");
-      grad.addColorStop(0.45, c.deep + "99");
-      grad.addColorStop(0.82, c.accent + "ee");
-      grad.addColorStop(1, c.accent + "ff");
+      const grad = cachedGrad(`bars|${baseline}|${c.accent}|${c.deep}`, () => {
+        const g = ctx.createLinearGradient(0, baseline, 0, 8);
+        g.addColorStop(0, c.deep + "66");
+        g.addColorStop(0.45, c.deep + "99");
+        g.addColorStop(0.82, c.accent + "ee");
+        g.addColorStop(1, c.accent + "ff");
+        return g;
+      });
 
       const heightGain = (h > 380 ? Math.min(1.28, 1 + (h - 380) / 1400) : 1) * breathScale;
 
@@ -270,51 +300,60 @@ export function VisualizerCard({
       const usable = (h - 28) * breathScale;
       const stepX = (w - padX * 2) / (BARS - 1);
 
-      // 采样点
-      const pts: { x: number; y: number }[] = [];
+      // 采样点（写入预分配数组）
       for (let i = 0; i < BARS; i++) {
         const amp = Math.min(1, Math.pow(disp[i], 0.78));
-        pts.push({ x: padX + i * stepX, y: baseline - amp * usable });
+        wx[i] = padX + i * stepX;
+        wy[i] = baseline - amp * usable;
       }
 
       // 平滑曲线（中点二次贝塞尔）
       const tracePath = () => {
         ctx.beginPath();
-        ctx.moveTo(pts[0].x, baseline);
-        ctx.lineTo(pts[0].x, pts[0].y);
-        for (let i = 1; i < pts.length; i++) {
-          const prev = pts[i - 1];
-          const cur = pts[i];
-          const mx = (prev.x + cur.x) / 2;
-          const my = (prev.y + cur.y) / 2;
-          ctx.quadraticCurveTo(prev.x, prev.y, mx, my);
-          if (i === pts.length - 1) ctx.lineTo(cur.x, cur.y);
+        ctx.moveTo(wx[0], baseline);
+        ctx.lineTo(wx[0], wy[0]);
+        for (let i = 1; i < BARS; i++) {
+          const px = wx[i - 1], py = wy[i - 1];
+          const cx = wx[i], cy = wy[i];
+          const mx = (px + cx) / 2;
+          const my = (py + cy) / 2;
+          ctx.quadraticCurveTo(px, py, mx, my);
+          if (i === BARS - 1) ctx.lineTo(cx, cy);
         }
-        ctx.lineTo(pts[pts.length - 1].x, baseline);
+        ctx.lineTo(wx[BARS - 1], baseline);
         ctx.closePath();
       };
 
       // 填充区
-      const fillGrad = ctx.createLinearGradient(0, baseline - usable, 0, baseline);
-      fillGrad.addColorStop(0, c.accent + "55");
-      fillGrad.addColorStop(1, c.deep + "08");
+      const fillGrad = cachedGrad(
+        `wf|${Math.round(baseline - usable)}|${baseline}|${c.accent}|${c.deep}`,
+        () => {
+          const g = ctx.createLinearGradient(0, baseline - usable, 0, baseline);
+          g.addColorStop(0, c.accent + "55");
+          g.addColorStop(1, c.deep + "08");
+          return g;
+        }
+      );
       tracePath();
       ctx.fillStyle = fillGrad;
       ctx.fill();
 
       // 主线
-      const lineGrad = ctx.createLinearGradient(0, 0, w, 0);
-      lineGrad.addColorStop(0, c.accent);
-      lineGrad.addColorStop(1, c.accent + "cc");
+      const lineGrad = cachedGrad(`wl|${w}|${c.accent}`, () => {
+        const g = ctx.createLinearGradient(0, 0, w, 0);
+        g.addColorStop(0, c.accent);
+        g.addColorStop(1, c.accent + "cc");
+        return g;
+      });
       ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length; i++) {
-        const prev = pts[i - 1];
-        const cur = pts[i];
-        const mx = (prev.x + cur.x) / 2;
-        const my = (prev.y + cur.y) / 2;
-        ctx.quadraticCurveTo(prev.x, prev.y, mx, my);
-        if (i === pts.length - 1) ctx.lineTo(cur.x, cur.y);
+      ctx.moveTo(wx[0], wy[0]);
+      for (let i = 1; i < BARS; i++) {
+        const px = wx[i - 1], py = wy[i - 1];
+        const cx = wx[i], cy = wy[i];
+        const mx = (px + cx) / 2;
+        const my = (py + cy) / 2;
+        ctx.quadraticCurveTo(px, py, mx, my);
+        if (i === BARS - 1) ctx.lineTo(cx, cy);
       }
       ctx.strokeStyle = lineGrad;
       ctx.lineWidth = 2;
@@ -357,16 +396,22 @@ export function VisualizerCard({
       ctx.fill();
 
       // 上半：从基线向上生长（主色）
-      const upGrad = ctx.createLinearGradient(0, midY, 0, midY - halfH);
-      upGrad.addColorStop(0, c.deep + "cc");
-      upGrad.addColorStop(0.55, c.accent + "ee");
-      upGrad.addColorStop(1, c.accent + "ff");
+      const upGrad = cachedGrad(`mu|${Math.round(halfH)}|${Math.round(midY)}|${c.accent}|${c.deep}`, () => {
+        const g = ctx.createLinearGradient(0, midY, 0, midY - halfH);
+        g.addColorStop(0, c.deep + "cc");
+        g.addColorStop(0.55, c.accent + "ee");
+        g.addColorStop(1, c.accent + "ff");
+        return g;
+      });
 
       // 下半：镜像（淡一些、向下渐隐）
-      const downGrad = ctx.createLinearGradient(0, midY, 0, midY + halfH);
-      downGrad.addColorStop(0, c.accent + "aa");
-      downGrad.addColorStop(0.45, c.deep + "55");
-      downGrad.addColorStop(1, c.deep + "00");
+      const downGrad = cachedGrad(`md|${Math.round(halfH)}|${Math.round(midY)}|${c.accent}|${c.deep}`, () => {
+        const g = ctx.createLinearGradient(0, midY, 0, midY + halfH);
+        g.addColorStop(0, c.accent + "aa");
+        g.addColorStop(0.45, c.deep + "55");
+        g.addColorStop(1, c.deep + "00");
+        return g;
+      });
 
       for (let i = 0; i < BARS; i++) {
         const amp = Math.min(1, Math.pow(disp[i], 0.78));
@@ -389,12 +434,29 @@ export function VisualizerCard({
       }
     };
 
-    raf = requestAnimationFrame(draw);
+    const startLoop = () => {
+      if (running || disposed) return;
+      running = true;
+      prevNow = 0;
+      lastDraw = 0;
+      raf = requestAnimationFrame(draw);
+    };
+    const stopLoop = () => {
+      running = false;
+      cancelAnimationFrame(raf);
+    };
+    const unsubActivity = native.onActivity((active) => {
+      if (active) startLoop();
+      else stopLoop();
+    });
+    startLoop();
 
     return () => {
-      cancelAnimationFrame(raf);
+      disposed = true;
+      stopLoop();
+      unsubActivity();
       ro.disconnect();
-      window.clearInterval(colorTimer);
+      themeMo.disconnect();
       unsubSpectrum();
     };
   }, []);

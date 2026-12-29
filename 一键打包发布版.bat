@@ -4,7 +4,8 @@ cd /d "%~dp0"
 title Aurora Music - Release Build
 
 rem --- locate toolchain: node / cargo are often installed but NOT on PATH ---
-set "PATH=%LOCALAPPDATA%\Programs\nodejs;%ProgramFiles%\nodejs;%USERPROFILE%\.cargo\bin;%USERPROFILE%\.workbuddy\binaries\node\current;%PATH%"
+set "PATH=%ProgramFiles%\nodejs;%LOCALAPPDATA%\Programs\nodejs;%USERPROFILE%\.cargo\bin;%PATH%"
+call :ADD_WORKBUDDY_NODE
 
 echo ============================================================
 echo   Aurora Music - Release Build
@@ -67,3 +68,15 @@ goto FAIL
 echo.
 pause
 exit /b 1
+
+:ADD_WORKBUDDY_NODE
+set "WB_NODE_BASE=%USERPROFILE%\.workbuddy\binaries\node"
+if exist "%WB_NODE_BASE%\current\node.exe" set "PATH=%WB_NODE_BASE%\current;%PATH%"
+if not exist "%WB_NODE_BASE%\versions" exit /b 0
+for /f "delims=" %%D in ('dir /b /ad /o-n "%WB_NODE_BASE%\versions" 2^>nul') do (
+    if exist "%WB_NODE_BASE%\versions\%%D\node.exe" (
+        set "PATH=%WB_NODE_BASE%\versions\%%D;%PATH%"
+        exit /b 0
+    )
+)
+exit /b 0

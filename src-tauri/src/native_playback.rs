@@ -336,7 +336,10 @@ fn native_start_blocking<R: tauri::Runtime>(
 
     let app2 = app.clone();
     let on_spectrum = Box::new(move |bands: &[f32], delay_ms: u32| {
-        let _ = app2.emit(
+        // 频谱只在主窗口展示（Visualizer / FluidBackdrop 均只挂在 main）：
+        // 定向发给 main，避免每 33ms 唤醒隐藏中的 lyrics / mini 渲染进程。
+        let _ = app2.emit_to(
+            "main",
             "player:spectrum",
             serde_json::json!({ "bands": bands, "delay_ms": delay_ms }),
         );
@@ -681,7 +684,8 @@ fn play_file_blocking(path: String, gen: u64) -> Result<(), String> {
         ));
         let on_spectrum = Box::new(move |bands: &[f32], delay_ms: u32| {
             if let Some(app2) = app_handle() {
-                let _ = app2.emit(
+                let _ = app2.emit_to(
+                    "main",
                     "player:spectrum",
                     serde_json::json!({ "bands": bands, "delay_ms": delay_ms }),
                 );
@@ -1140,7 +1144,8 @@ fn on_spectrum<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Box<dyn Fn(&[f32], u32) + Send> {
     Box::new(move |bands: &[f32], delay_ms: u32| {
-        let _ = app.emit(
+        let _ = app.emit_to(
+            "main",
             "player:spectrum",
             serde_json::json!({ "bands": bands, "delay_ms": delay_ms }),
         );

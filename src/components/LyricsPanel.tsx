@@ -160,8 +160,24 @@ export function LyricsPanel({ className }: { className?: string }) {
     let anchor = makeAnchor(0, performance.now(), 1, false);
     let lastPos = -1;
     let lastPlaying = false;
+    /** 当前行各字上次写入的 color 字符串：值没变就不碰 DOM */
+    const lastColors: string[] = [];
+
+    // 当前行字级切分 / span / 长音 Map 缓存：只在切行、行时间轴或能量包络变化时重算，
+    // 不再每 100ms 重复分配数组和 Map。恢复可见后的第一轮 tick 会立即重绘。
+    let cachedKey: {
+      line: unknown;
+      end: number;
+      env: unknown;
+      held: unknown;
+      th: number;
+    } | null = null;
+    let cachedChars: string[] = [];
+    let cachedSpans: ReturnType<typeof splitCharSpans> = [];
+    let cachedHeldMap: Map<number, NonNullable<ReturnType<typeof heldAnimation>>[number]> | null = null;
 
     const off = native.onTick((pos, _dur, playing) => {
+      if (document.hidden) return;
       const lineList = usePlayer.getState().lyrics;
       if (!lineList.length) return;
 
@@ -187,64 +203,67 @@ export function LyricsPanel({ className }: { className?: string }) {
           hi = mid - 1;
         }
       }
-      if (found !== last) {
-        // 行切换：把上一行的扫色和涟漪全部复位。
-        // 单层方案下扫色靠 background-position，非活动行根本不拆字，
-        // 所以只需清掉字上的 transform / filter / opacity。
-        for (const key of Object.keys(charRefs.current)) {
-          const el = charRefs.current[key];
-          if (el) {
-            el.style.transform = "";
-            el.style.filter = "";
-            el.style.opacity = "";
+        if (found !== last) {
+          // 行切换：把上一行的字色、位移和光晕全部复位。
+          for (const key of Object.keys(charRefs.current)) {
+            const el = charRefs.current[key];
+            if (el) {
+              el.style.color = "";
+              el.style.transform = "";
+              el.style.textShadow = "";
+              el.style.filter = "";
+              el.style.opacity = "";
+            }
           }
+          lastColors.length = 0;
+          last = found;
         }
-        last = found;
-      }
       if (found >= 0) {
-        const lineStart = lineList[found].timeMs;
+        const curLine = lineList[found];
+        const lineStart = curLine.timeMs;
         const lineEnd = lineList[found + 1]?.timeMs ?? lineStart + 4500;
         const elapsed = estimated - lineStart;
-        const chars = splitChars(lineList[found].text || "");
-        const lineText = lineList[found].text || "";
+        const lineText = curLine.text || "";
         const lineDur = Math.max(0, lineEnd - lineStart);
-        // 🔴 优先用增强 LRC 的逐字时间（真实时间），没有才按字数平分估算。
-        // wordTimes 是「相对行首」，和 elapsed 同一坐标系，可直接用。
-        // 逐字时间的三个来源，按可靠度从高到低：
-        //  1. 增强 LRC 的 `<mm:ss.xx>` 标签（真实时间，最准）
-        //  2. 能量包络的 onset 检测（普通 LRC 也能用，能识别长音）
-        //  3. 按字数平分（最后的兜底）
-        const hasWordTimes = (lineList[found].wordTimes?.length ?? 0) > 0;
-        const sungCount = splitChars(lineText).length;
-        const spans =
-          (hasWordTimes
-            ? splitCharSpansFromTimes(lineText, lineList[found].wordTimes ?? [], lineDur)
-            : null) ??
-          allocateCharSpansByEnergy(
-            sungCount,
-            lineStart,
-            lineEnd,
-            envelopeRef.current ? { rms: envelopeRef.current.rms, stepMs: envelopeRef.current.stepMs } : null
-          ) ??
-          splitCharSpans(lineText, lineDur);
-        // 长音涟漪：只让**真正拖长的那个字**抬起来。
-        //
-        // 🔴 用 span 判定而不是 `heldAnimation(text, duration)`：
-        // 后者按"整行时长 ÷ 字数"算平均，只要有字拖长音、其余字唱得快，
-        // 平均就被拉低，涟漪永远不触发 —— 而这恰恰是长音最常见的形态。
-        // 现在逐字时间已知（增强 LRC），直接看每个字自己的长度。
-        // 只要有真实 span（逐字时间或能量检测）就用 span 判定；
-        // 只有最原始的平分估算才退到旧的整行平均公式。
-        // 长音涟漪关闭（例如开着逐字入场）时直接跳过计算，省掉每帧 Map 分配
+        const env = envelopeRef.current;
+        const heldOn = fxRef.current.held;
+        const heldTh = heldThresholdRef.current;
+        if (
+          !cachedKey ||
+          cachedKey.line !== curLine ||
+          cachedKey.end !== lineEnd ||
+          cachedKey.env !== env ||
+          cachedKey.held !== heldOn ||
+          cachedKey.th !== heldTh
+        ) {
+          cachedKey = { line: curLine, end: lineEnd, env, held: heldOn, th: heldTh };
+          cachedChars = splitChars(lineText);
+          const hasWordTimes = (curLine.wordTimes?.length ?? 0) > 0;
+          const spans =
+            (hasWordTimes
+              ? splitCharSpansFromTimes(lineText, curLine.wordTimes ?? [], lineDur)
+              : null) ??
+            allocateCharSpansByEnergy(
+              cachedChars.length,
+              lineStart,
+              lineEnd,
+              env ? { rms: env.rms, stepMs: env.stepMs } : null
+            ) ??
+            splitCharSpans(lineText, lineDur);
+          cachedSpans = spans;
+          const heldList = !heldOn
+            ? null
+            : hasWordTimes || env
+              ? heldAnimationFromSpans(lineText, spans, lineDur, heldTh)
+              : heldAnimation(lineText, lineDur, heldTh);
+          cachedHeldMap = heldList
+            ? new Map(heldList.map((a) => [a.charIndex, a]))
+            : null;
+        }
+        const chars = cachedChars;
+        const spans = cachedSpans;
         const heldMap = fxRef.current.held
-          ? (() => {
-              const heldList =
-                hasWordTimes || envelopeRef.current
-                  ? heldAnimationFromSpans(lineText, spans, lineDur, heldThresholdRef.current)
-                  : heldAnimation(lineText, lineDur, heldThresholdRef.current);
-              // 建 Map：每帧对每个字做 find 太浪费，字多的时候会卡
-              return heldList ? new Map(heldList.map((a) => [a.charIndex, a])) : null;
-            })()
+          ? cachedHeldMap
           : null;
 
         // ---- 唱完后的「保持 → 淡出」：用行级 CSS 变量驱动已唱行的透明度。
@@ -265,34 +284,29 @@ export function LyricsPanel({ className }: { className?: string }) {
           }
         }
 
-        // 逐字：每个字一条渐变背景，扫色 = 平移渐变分界点。
-        // background-size 是 200%，所以 position 从 100% → 0%
-        // 正好让分界点从字的右边走到左边，走完即整字着色。
+        // 逐字扫色：直接写普通实心 color，不用 background-clip:text。
+        // 原因（2026-12-29 截图实证）：color:transparent + 渐变裁切在字盒边界留红丝，
+        // 再叠加 filter/drop-shadow/scale 后 Chromium 走离屏位图合成，未唱灰字出现团块脏斑。
+        // 直接插值 color 让字形始终走原生文本光栅化，边缘干净；渐变分界只体现在字色深浅变化。
         for (let ci = 0; ci < chars.length; ci++) {
           const el = charRefs.current[`${found}:${ci}`];
           if (!el) continue;
           const r = spanRatio(spans[ci], elapsed);
-          const posPct = (1 - r) * 100;
+          const nextColor =
+            r <= 0.001
+              ? "var(--lyric-base)"
+              : r >= 0.999
+                ? "var(--lyric-sung)"
+                : `color-mix(in srgb, var(--lyric-sung) ${(r * 100).toFixed(1)}%, var(--lyric-base))`;
 
-          // ---- 扫色 = 平移两段渐变的分界点（background-size 200%）。
-          el.style.backgroundImage =
-            "linear-gradient(90deg, var(--lyric-sung) 50%, var(--lyric-base) 50%)";
-          el.style.backgroundSize = "200% 100%";
-          el.style.backgroundPosition = `${posPct.toFixed(1)}% 0`;
-
-          // ---- 逐字弹性发光（1）：扫到但未唱完的字给外发光；
-          //      用 r 决定强度（0..1，靠近 0.5 时最亮），唱完即收。
-          let glowAmt = 0;
+          // 发光与长音涟漪都做成「颜色提亮波」，不对字形做 transform / text-shadow / filter。
+          // 非整数 DPI（125%/150%）下任何亚像素 translateY 或光晕滤镜都会让中文字笔画发虚。
+          let sheen = 0;
           if (fxRef.current.glow && r > 0 && r < 1) {
-            glowAmt = Math.sin(Math.PI * r); // 0→1→0
+            sheen = Math.sin(Math.PI * r) * 0.16; // 当前扫色字轻微提亮
           }
-
-          // 涟漪：只对"唱出来的字"生效（heldMap 只在 held 开启时存在）
           const anim = heldMap?.get(ci);
-          let nextTransform = "";
-          let nextOpacity = "";
-          let nextFilter = "";
-          if (anim) {
+          if (anim && r >= 0.999) {
             const { durationMs, delayMs } = heldLetterTiming(
               anim.index,
               anim.total,
@@ -300,29 +314,28 @@ export function LyricsPanel({ className }: { className?: string }) {
               elapsed,
               1
             );
-            // 进度 0..1：延迟未到 = 0，走完 = 1
             const t = Math.min(
               1,
               Math.max(0, (elapsed - delayMs) / Math.max(1, durationMs))
             );
-            // 抬升曲线：正弦拱形，中段最高
-            const lift = Math.sin(Math.PI * t) * anim.strength;
-            nextTransform = `translateY(${(-5 * lift).toFixed(2)}px) scale(${(1 + 0.07 * lift).toFixed(3)})`;
-            nextOpacity = String(1 - 0.18 * lift);
-            const bright = 1 + 0.35 * lift;
-            if (lift > 0.02) {
-              nextFilter = `drop-shadow(0 0 ${(6 * lift).toFixed(1)}px rgba(255,255,255,0.55)) brightness(${bright.toFixed(2)})`;
-            }
-          } else if (glowAmt > 0.02) {
-            nextFilter = `drop-shadow(0 0 ${(4 * glowAmt).toFixed(1)}px rgba(255,255,255,${(
-              0.5 * glowAmt
-            ).toFixed(2)})`;
+            // 长音波峰：已唱字在涟漪经过时短暂提亮，视觉上仍是一道从左到右的波浪
+            const wave = Math.sin(Math.PI * t) * anim.strength;
+            sheen = Math.max(sheen, wave * 0.24);
           }
-          // 逐字入场开启时这里 transform/opacity 恒为 ""（内联不干预 CSS 入场动画）；
-          // 从涟漪切到入场/关闭时下一帧立即清掉残留位移，不会卡在偏字上。
-          if (el.style.transform !== nextTransform) el.style.transform = nextTransform;
-          if (el.style.opacity !== nextOpacity) el.style.opacity = nextOpacity;
-          if (el.style.filter !== nextFilter) el.style.filter = nextFilter;
+          const finalColor =
+            sheen > 0.01
+              ? `color-mix(in srgb, var(--lyric-sung) ${(100 - sheen * 100).toFixed(1)}%, #ffffff)`
+              : nextColor;
+          const finalColorKey = `${nextColor}|${finalColor}`;
+          if (lastColors[ci] !== finalColorKey) {
+            el.style.color = finalColor;
+            lastColors[ci] = finalColorKey;
+          }
+          if (el.style.transform) el.style.transform = "";
+          if (el.style.textShadow) el.style.textShadow = "";
+          // 逐字入场 CSS 动画控制 opacity；非入场态保持 1，绝不写半透明压灰字色
+          if (!fxRef.current.entrance && el.style.opacity) el.style.opacity = "";
+          if (el.style.filter) el.style.filter = "";
         }
       }
     });
@@ -457,15 +470,10 @@ export function LyricsPanel({ className }: { className?: string }) {
                       aria-hidden
                     />
                   )}
-                  {/* ---------- 单层文字 + 渐变扫色 ----------
-                      旧做法是「底色层 + 绝对定位的彩色层」叠两个文字层，
-                      靠 clip-path 揭开上层。问题：
-                        · 两层各自排版，字号/字距有亚像素差 → 重影
-                        · 涟漪要位移，两层必须同步，稍一遗漏就错位
-                      现在只用**一层**文字：每个字自带一条渐变背景
-                      （高亮色 → 底色），用 background-clip:text 让
-                      背景只显现在字形上。扫色 = 移动渐变的分界点，
-                      字形本身只画一次，物理上不可能重影。 */}
+                  {/* ---------- 单层实心文字 + color 插值扫色 ----------
+                      每个字就是一个普通 color 文字节点：未唱纯底色、唱到按进度与已唱色插值。
+                      不使用 background-clip:text / color:transparent / filter 光晕，
+                      从根上避免字盒边界色丝与离屏位图合成造成的灰字脏斑。 */}
                   <span
                     className={cn(
                       "block whitespace-nowrap transition-[font-size] duration-300 ease-soft",
@@ -489,25 +497,18 @@ export function LyricsPanel({ className }: { className?: string }) {
                           <span
                             key={ci}
                             ref={(el) => {
-                              charRefs.current[`${i}:${ci}`] = el;
+                              if (el) charRefs.current[`${i}:${ci}`] = el;
+                              else delete charRefs.current[`${i}:${ci}`];
                             }}
                             className={cn(
-                              "inline-block whitespace-pre will-change-transform",
+                              "inline-block whitespace-pre",
                               // 7 · 逐字入场：新行每个字错峰淡入上浮（120ms 内错峰，30ms/字）
                               //    仅在「这一行刚变成当前行」时生效；靠 key 变化触发一次性动画。
                               fx.entrance && "lyric-char-in"
                             )}
                             style={{
-                              // 两段渐变：左段高亮色、右段底色。
-                              // 用 background-size 拉宽到一个字宽，
-                              // 再靠 background-position 平移分界点。
-                              backgroundImage:
-                                "linear-gradient(90deg, var(--lyric-sung) 50%, var(--lyric-base) 50%)",
-                              backgroundSize: "200% 100%",
-                              backgroundPosition: "100% 0",
-                              WebkitBackgroundClip: "text",
-                              backgroundClip: "text",
-                              color: "transparent",
+                              lineHeight: 1.5,
+                              color: "var(--lyric-base)",
                               // 逐字入场的错峰延迟（第 5 个之后不再加，防止行太长等太久）
                               animationDelay: fx.entrance ? `${Math.min(ci, 6) * 22}ms` : undefined,
                             }}

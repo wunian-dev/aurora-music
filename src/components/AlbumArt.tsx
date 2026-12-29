@@ -79,27 +79,26 @@ export function AlbumArt({ song, playing = false, className, rounded = "rounded-
         </>
       )}
 
-      {/* 唱片轴心（有封面时弱化成小圆点，避免挡住画面） */}
+      {/* 唱片轴心（有封面时弱化成小圆点，避免挡住画面）。
+          用纯 CSS 合成层 transform 旋转替代 Framer Motion 每帧 JS 改内联样式，
+          避免播放时每秒 ~100 次主线程样式重算与合成提交。 */}
       <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-        <motion.div
-          animate={playing ? { rotate: 360 } : { rotate: 0 }}
-          transition={
-            playing
-              ? { repeat: Infinity, duration: 22, ease: "linear" }
-              : { duration: 0.6, ease: "easeOut" }
-          }
+        <div
           className={cn(
-            "flex items-center justify-center rounded-full border border-white/40 bg-white/22 backdrop-blur-[3px]",
+            "aurora-spindle flex items-center justify-center rounded-full border border-white/40 bg-white/22 backdrop-blur-[3px]",
             displayUrl ? "h-[16%] w-[16%] opacity-70" : "h-[38%] w-[38%]"
           )}
-          style={{ boxShadow: "inset 0 1px 0 rgba(255,255,255,0.6)" }}
+          style={{
+            boxShadow: "inset 0 1px 0 rgba(255,255,255,0.6)",
+            animationPlayState: playing ? "running" : "paused",
+          }}
         >
           <Music4
             size={displayUrl ? 12 : 22}
             className="text-white/85"
             strokeWidth={1.7}
           />
-        </motion.div>
+        </div>
       </div>
 
       {/* 高光 / 压暗：有封面时用底部渐隐保证播放指示器可读 */}
@@ -111,16 +110,15 @@ export function AlbumArt({ song, playing = false, className, rounded = "rounded-
 
       {playing && (
         <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-end gap-[3px]">
+          {/* 固定 14px 高 + transform: scaleY（与 4/12/6/14/5px 关键帧像素高度一致），
+              不再用 height 布局动画触发每帧 reflow */}
           {[0, 1, 2, 3].map((i) => (
-            <motion.span
+            <span
               key={i}
-              className="w-[3px] rounded-full bg-white/85"
-              animate={{ height: [4, 12, 6, 14, 5] }}
-              transition={{
-                repeat: Infinity,
-                duration: 1.1 + i * 0.14,
-                ease: "easeInOut",
-                delay: i * 0.08,
+              className="eq-bar-lg h-[14px] w-[3px] rounded-full bg-white/85"
+              style={{
+                animationDuration: `${1.1 + i * 0.14}s`,
+                animationDelay: `${i * 0.08}s`,
               }}
             />
           ))}

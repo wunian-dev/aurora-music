@@ -72,6 +72,8 @@ try {
     ["LyricsPanel 计算涟漪 heldMap 受 fxRef.current.held 约束", /heldMap\s*=\s*fxRef\.current\.held\s*\n?\s*\?/.test(panelSrc)],
     ["SettingsDialog 通过 toggleMotionFx 写入互斥开关", dialogSrc.includes("toggleMotionFx(")],
     ["SettingsDialog 开关展示使用解析后的互斥状态而非裸存储值", !dialogSrc.includes('value: fxEntrance')],
+    ["LyricsPanel 逐字扫色使用实心 color 插值，不回退到 background-clip:text 透明字（防边界色丝/滤镜脏斑）",
+      !panelSrc.includes("WebkitBackgroundClip") && !panelSrc.includes("drop-shadow(")],
   ];
   for (const [name, ok] of srcChecks) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}`);

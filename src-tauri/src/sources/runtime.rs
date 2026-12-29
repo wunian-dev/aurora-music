@@ -155,6 +155,12 @@ pub fn call(req: ScriptRequest) -> Result<ScriptResult, String> {
         });
         id
     };
+    // 事件唤醒前端立即拉取（替代 50ms 空转轮询）：释放 SLOTS 锁后再 emit，
+    // 前端收到 sources:bridge-wake 会调 sources_bridge_poll 取走请求。
+    // 前端另保留低频兜底轮询，即便本事件在页面重载瞬间丢失也不会卡住取链。
+    if let Some(app) = crate::native_playback::app_handle_pub() {
+        let _ = tauri::Emitter::emit_to(&app, "main", "sources:bridge-wake", ());
+    }
     let timeout = Duration::from_millis(crate::sources::protocol::REQUEST_TIMEOUT_MS);
     match rx.recv_timeout(timeout) {
         Ok((true, raw)) => {

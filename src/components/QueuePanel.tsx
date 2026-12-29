@@ -1448,11 +1448,10 @@ function SongRow({
                 {playing ? (
                   <span className="flex items-end gap-[2px]">
                     {[0, 1, 2].map((i) => (
-                      <motion.span
+                      <span
                         key={i}
-                        className="w-[2.5px] rounded-full bg-white"
-                        animate={{ height: [4, 11, 6, 12, 4] }}
-                        transition={{ repeat: Infinity, duration: 1 + i * 0.16, ease: "easeInOut" }}
+                        className="eq-bar-sm h-[12px] w-[2.5px] rounded-full bg-white"
+                        style={{ animationDuration: `${1 + i * 0.16}s` }}
                       />
                     ))}
                   </span>
@@ -1467,11 +1466,10 @@ function SongRow({
           <span className="flex items-end gap-[2px]">
             {playing ? (
               [0, 1, 2].map((i) => (
-                <motion.span
+                <span
                   key={i}
-                  className="w-[2.5px] rounded-full bg-accent-deep"
-                  animate={{ height: [4, 11, 6, 12, 4] }}
-                  transition={{ repeat: Infinity, duration: 1 + i * 0.16, ease: "easeInOut" }}
+                  className="eq-bar-sm h-[12px] w-[2.5px] rounded-full bg-accent-deep"
+                  style={{ animationDuration: `${1 + i * 0.16}s` }}
                 />
               ))
             ) : (

@@ -33,9 +33,9 @@
      用于 AlbumArt / Avatar / NowPlaying 里 hsl() 的饱和度部分。 */
   --hue-sat: 1;
 
-  /* 歌词扫色用的两个端点（background-clip:text 一层字方案） */
-  --lyric-sung: var(--accent-deep);          /* 已唱：深紫 */
-  --lyric-base: rgba(139, 144, 162, 0.4);    /* 未唱：浅灰（= ink-3/40） */
+  /* 歌词扫色用的两个端点（逐字实心 color / color-mix 插值方案） */
+  --lyric-sung: var(--accent-deep);          /* 已唱：主题深色 */
+  --lyric-base: rgba(139, 144, 162, 0.55);   /* 未唱：干净浅灰，避免过淡发虚 */
 }
 
 /* ================================================================== 黑白灰主题
@@ -62,7 +62,7 @@
   /* accent 的主值由 JS 设置（#0a0a0a），这里补上 JS 不管的几个 */
   --accent-2: #5c5c5c;
   --lyric-sung: var(--accent-deep);
-  --lyric-base: rgba(70, 70, 70, 0.5);
+  --lyric-base: rgba(70, 70, 70, 0.58);
 
   /* 按哈希生成的封面 / 头像 / 光晕全部去饱和度 → 黑白灰渐变 */
   --hue-sat: 0;
@@ -129,7 +129,7 @@
   --ink-2: #57452f;
   --ink-3: #7d6a50;
   --accent-2: #c08a4a;
-  --lyric-base: rgba(125, 106, 80, 0.42);
+  --lyric-base: rgba(125, 106, 80, 0.56);
 }
 [data-accent="warm"] .aurora-canvas {
   background:
@@ -182,7 +182,7 @@
   --ink-2: #34465e;
   --ink-3: #566880;
   --accent-2: #6d8ab8;
-  --lyric-base: rgba(86, 104, 128, 0.42);
+  --lyric-base: rgba(86, 104, 128, 0.56);
 }
 [data-accent="slate"] .aurora-canvas {
   background:
@@ -263,10 +263,67 @@ body {
 .aurora-blob {
   position: absolute;
   border-radius: 999px;
-  filter: blur(60px);
+  /* 色团背景本身已是全透明径向渐变（AmbientBackground 渐变铺到 ~88%），
+     去掉额外 filter: blur(60px) 后无需再跑大半径模糊滤镜通道，
+     贴图直接作为静态合成层做纯 transform 位移。 */
   opacity: 0.55;
   pointer-events: none;
   will-change: transform;
+}
+
+/* 主窗隐藏到托盘 / 最小化（native.ts 切根节点 .win-suspended）时暂停 CSS 合成动画 */
+.win-suspended .animate-drift,
+.win-suspended .animate-breathe,
+.win-suspended .aurora-spindle,
+.win-suspended .eq-bar-lg,
+.win-suspended .eq-bar-sm {
+  animation-play-state: paused !important;
+}
+
+/* 桌面歌词窗原生 HWND 隐藏后 WebView2 内 document.hidden 仍为 false，无限 CSS 动画会让合成器持续出帧；
+   进入休眠循环时加 .lyrics-hidden 暂停全部 CSS 动画，重新展示收到 tick 时同步移除。 */
+.lyrics-hidden *,
+.lyrics-hidden *::before,
+.lyrics-hidden *::after {
+  animation-play-state: paused !important;
+}
+
+/* 唱片轴心纯合成层旋转（替代 Framer Motion 主线程逐帧写 transform） */
+@keyframes aurora-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.aurora-spindle {
+  animation: aurora-spin 22s linear infinite;
+}
+
+/* 均衡器小条：固定高度 + scaleY（transform-origin: bottom），
+   高度轨迹与原 Framer Motion [4,12,6,14,5] / [4,11,6,12,4] 像素值完全一致，
+   但走合成器线程，不触发每帧 Layout/Layerize。 */
+@keyframes eq-bounce-lg {
+  0% { transform: scaleY(0.2857); }
+  25% { transform: scaleY(0.8571); }
+  50% { transform: scaleY(0.4286); }
+  75% { transform: scaleY(1); }
+  100% { transform: scaleY(0.3571); }
+}
+@keyframes eq-bounce-sm {
+  0% { transform: scaleY(0.3333); }
+  25% { transform: scaleY(0.9167); }
+  50% { transform: scaleY(0.5); }
+  75% { transform: scaleY(1); }
+  100% { transform: scaleY(0.3333); }
+}
+.eq-bar-lg,
+.eq-bar-sm {
+  transform-origin: bottom center;
+  will-change: transform;
+}
+.eq-bar-lg {
+  animation: eq-bounce-lg 1.1s cubic-bezier(0.42, 0, 0.58, 1) infinite;
+}
+.eq-bar-sm {
+  animation: eq-bounce-sm 1s cubic-bezier(0.42, 0, 0.58, 1) infinite;
 }
 
 /* ------------------------------------------------------------------ 玻璃层 */
@@ -729,18 +786,43 @@ input[type="range"].slider:active::-webkit-slider-thumb {
   100% {
     opacity: 0.35;
     transform: scale(0.82);
-    box-shadow: 0 0 1px currentColor;
   }
   50% {
     opacity: 1;
     transform: scale(1.12);
-    box-shadow: 0 0 10px currentColor;
+  }
+}
+/* 光晕改为独立伪元素：box-shadow 固定不随帧重绘，只对光晕的 opacity/scale 做合成层动画。
+   旧版直接对 box-shadow 做 120fps 插值，每帧强制软件 paint，歌词窗隐藏后仍在烧 GPU/CPU。 */
+@keyframes lyric-dot-halo {
+  0%,
+  100% {
+    opacity: 0.15;
+    transform: scale(0.6);
+  }
+  50% {
+    opacity: 0.85;
+    transform: scale(1.25);
   }
 }
 .lyric-dot-breathe {
   /* 呼吸周期 3.6s（原 2.2s）：慢一点更接近「呼吸」而不是「闪」 */
+  position: relative;
+  display: inline-block;
   animation: lyric-dot-breathe 3.6s ease-in-out infinite;
   will-change: opacity, transform;
+}
+.lyric-dot-breathe::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  box-shadow: 0 0 10px 2px currentColor;
+  opacity: 0.15;
+  transform: scale(0.6);
+  animation: lyric-dot-halo 3.6s ease-in-out infinite;
+  will-change: opacity, transform;
+  pointer-events: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -774,7 +856,7 @@ input[type="range"].slider:active::-webkit-slider-thumb {
 
   --accent-2: #a89bff;
   --lyric-sung: #cfc8ff;
-  --lyric-base: rgba(180, 184, 204, 0.45);
+  --lyric-base: rgba(180, 184, 204, 0.55);
 }
 [data-accent="night"] .aurora-canvas {
   background:
@@ -935,7 +1017,9 @@ input[type="range"].slider:active::-webkit-slider-thumb {
   100% { opacity: 1; transform: translateY(0); }
 }
 .lyric-char-in {
-  animation: lyric-char-in 260ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+  /* 用 backwards 而非 both：动画结束后不保留 fill 态 transform/opacity，
+     避免字节点常驻合成层或半透明层导致中文字笔画发虚。 */
+  animation: lyric-char-in 260ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
 }
 /* 减少动效偏好：直接结束，不给动画 */
 @media (prefers-reduced-motion: reduce) {
