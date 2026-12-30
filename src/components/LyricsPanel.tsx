@@ -1,6 +1,8 @@
 import { FileMusic, Music2, Subtitles, Type, Info } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { api } from "@/lib/api";
+import type { EnergyEnvelope } from "@/lib/types";
 import { useLocalCover } from "@/lib/cover";
 import { native } from "@/lib/native";
 import { FluidBackdrop } from "./FluidBackdrop";
@@ -19,8 +21,14 @@ import {
   blendAnchor,
   estimatePosition,
   makeAnchor,
-  heldAnimation,
-  heldLetterTiming,
+  splitChars,
+  splitCharSpans,
+  splitCharSpansFromTimes,
+  allocateCharSpansByEnergy,
+  computeHeldRipplePlan,
+  fillHeldRippleIntensities,
+  heldRippleColor,
+  type HeldRipplePlan,
   uniformSweepRatio,
   HELD_THRESHOLD_DEFAULT,
   HELD_THRESHOLD_MAX,
@@ -59,6 +67,16 @@ function readFx(settings: ReturnType<typeof useSettings.getState>) {
 
 /** 唱完一行的「保持满对比度」时长（ms），之后才开始淡出 */
 const FADE_HOLD_MS = 1500;
+
+/** 能量包络跨组件缓存（最多 8 首，避免切回上一首重复整曲解码）：仅用于长音涟漪判定，绝不参与扫色 */
+const envelopeCache = new Map<string, EnergyEnvelope>();
+function cacheEnvelope(path: string, env: EnergyEnvelope): void {
+  if (envelopeCache.size >= 8 && !envelopeCache.has(path)) {
+    const first = envelopeCache.keys().next().value;
+    if (first !== undefined) envelopeCache.delete(first);
+  }
+  envelopeCache.set(path, env);
+}
 
 export function LyricsPanel({ className }: { className?: string }) {
   const song = usePlayer((s) => s.current());
@@ -114,12 +132,55 @@ export function LyricsPanel({ className }: { className?: string }) {
   const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
   /** 当前行上层高亮文字层（实心 color，靠 clipPath 匀速揭开） */
   const sweepOverlayRef = useRef<HTMLSpanElement | null>(null);
+  /** 长音涟漪叠加层（默认全透明，仅对长音字及邻字写纯色 color 波，不动 transform/filter） */
+  const rippleLayerRef = useRef<HTMLSpanElement | null>(null);
+  /** 当前歌曲能量包络：仅供长音涟漪识别「哪个字拖长」，主扫色仍严格匀速 */
+  const envelopeRef = useRef<EnergyEnvelope | null>(null);
   /** 当前渲染的 active 行下标：帧循环只画已挂载的 active 行，避免和 store 更新错位 */
   const lyricIndexRef = useRef(lyricIndex);
   lyricIndexRef.current = lyricIndex;
   /** 切行 / 改字号 / 改特效开关时置脏，下一帧一次性重建缓存并重绘 */
   const dirtyRef = useRef(true);
   const wakeLoopRef = useRef<() => void>(() => {});
+
+  // 能量包络后台分析（只在开启长音涟漪时拉取；工作线程解码 0.3~0.8s，前端按曲路径缓存）
+  const songPath = song?.filepath ?? "";
+  useEffect(() => {
+    if (!fx.held || !songPath) {
+      envelopeRef.current = null;
+      dirtyRef.current = true;
+      wakeLoopRef.current();
+      return;
+    }
+    const hit = envelopeCache.get(songPath);
+    if (hit) {
+      envelopeRef.current = hit;
+      dirtyRef.current = true;
+      wakeLoopRef.current();
+      return;
+    }
+    envelopeRef.current = null;
+    let cancelled = false;
+    try {
+      void api
+        .analyzeEnergy(songPath)
+        .then((env) => {
+          if (cancelled || !env) return;
+          cacheEnvelope(songPath, env);
+          envelopeRef.current = env;
+          dirtyRef.current = true;
+          wakeLoopRef.current();
+        })
+        .catch((e) => {
+          console.warn("[lyrics] 能量包络分析失败，长音涟漪回退到平分估算", e);
+        });
+    } catch (e) {
+      console.warn("[lyrics] analyzeEnergy 调用异常", e);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [songPath, fx.held]);
 
   // 行切换 → 居中滚动
   useEffect(() => {
@@ -144,15 +205,18 @@ export function LyricsPanel({ className }: { className?: string }) {
     let lastClip = "";
     let lastOverlayColor = "";
     const lastFades: Record<number, string> = {};
+    const lastRippleColors: string[] = [];
+    let rippleBuf = new Float32Array(64);
 
-    // 当前行长音波缓存：只在切行或参数变化时重算
+    // 当前行长音涟漪计划缓存：只在切行、包络到达或参数变化时重算
     let cachedKey: {
       line: unknown;
       end: number;
       held: boolean;
       th: number;
+      env: unknown;
     } | null = null;
-    let cachedHeldList: NonNullable<ReturnType<typeof heldAnimation>> | null = null;
+    let cachedHeldPlan: HeldRipplePlan | null = null;
 
     const frame = (now: number) => {
       if (!running) return;
@@ -176,6 +240,7 @@ export function LyricsPanel({ className }: { className?: string }) {
         if (dirtyRef.current) {
           lastClip = "";
           lastOverlayColor = "";
+          lastRippleColors.length = 0;
           cachedKey = null;
           dirtyRef.current = false;
         }
@@ -188,17 +253,35 @@ export function LyricsPanel({ className }: { className?: string }) {
         const lineDur = Math.max(0, lineEnd - lineStart);
         const heldOn = fxRef.current.held;
         const heldTh = heldThresholdRef.current;
+        const env = heldOn ? envelopeRef.current : null;
         if (
           !cachedKey ||
           cachedKey.line !== curLine ||
           cachedKey.end !== lineEnd ||
           cachedKey.held !== heldOn ||
-          cachedKey.th !== heldTh
+          cachedKey.th !== heldTh ||
+          cachedKey.env !== env
         ) {
-          cachedKey = { line: curLine, end: lineEnd, held: heldOn, th: heldTh };
-          cachedHeldList = !heldOn ? null : heldAnimation(lineText, lineDur, heldTh);
+          cachedKey = { line: curLine, end: lineEnd, held: heldOn, th: heldTh, env };
+          cachedHeldPlan = null;
+          if (heldOn) {
+            // 逐字时间来源（仅供长音涟漪判定，绝不参与主扫色）：
+            // 增强 LRC wordTimes → 能量包络 onset 切分 → 行内平分兜底
+            let spans: ReturnType<typeof splitCharSpans> | null = null;
+            if ((curLine.wordTimes?.length ?? 0) > 0) {
+              spans = splitCharSpansFromTimes(lineText, curLine.wordTimes!, lineDur);
+            }
+            if (!spans && env) {
+              spans = allocateCharSpansByEnergy(splitChars(lineText).length, lineStart, lineEnd, {
+                rms: env.rms,
+                stepMs: env.stepMs,
+              });
+            }
+            if (!spans) spans = splitCharSpans(lineText, lineDur);
+            cachedHeldPlan = computeHeldRipplePlan(lineText, spans, lineDur, heldTh);
+          }
         }
-        const heldMap = fxRef.current.held ? cachedHeldList : null;
+        const heldPlan = fxRef.current.held ? cachedHeldPlan : null;
 
         // 唱完后的「保持 → 淡出」：值没变不写 DOM
         if (fxRef.current.fade) {
@@ -229,24 +312,9 @@ export function LyricsPanel({ className }: { className?: string }) {
             lastClip = nextClip;
           }
 
-          // 长音 / 发光改为整条已唱文字的极缓慢亮度起伏（周期以秒计，绝不逐字脉冲）
+          // 发光：已唱层轻微提亮（长音涟漪走下方独立逐字层，不再和整行混白混在一起）
           let sheen = 0;
           if (fxRef.current.glow && p > 0 && p < 1) sheen = 0.06;
-          if (heldMap && heldMap.length) {
-            let waveMax = 0;
-            for (const anim of heldMap) {
-              const { durationMs, delayMs } = heldLetterTiming(
-                anim.index,
-                anim.total,
-                lineDur,
-                elapsed,
-                1
-              );
-              const t = Math.min(1, Math.max(0, (elapsed - delayMs) / Math.max(1, durationMs)));
-              waveMax = Math.max(waveMax, Math.sin(Math.PI * t) * anim.strength);
-            }
-            sheen = Math.max(sheen, waveMax * 0.14);
-          }
           const nextOverlayColor =
             sheen > 0.005
               ? `color-mix(in srgb, var(--lyric-sung) ${(100 - sheen * 100).toFixed(1)}%, #ffffff)`
@@ -254,6 +322,25 @@ export function LyricsPanel({ className }: { className?: string }) {
           if (nextOverlayColor !== lastOverlayColor) {
             overlay.style.color = nextOverlayColor;
             lastOverlayColor = nextOverlayColor;
+          }
+        }
+
+        // 长音涟漪：逐字纯色波写在独立叠加层上（不动 transform/filter，字形保持原生光栅化不发虚）。
+        // 未命中处写 transparent（或空串）露出下层严格匀速扫色结果；只有颜色变化才碰 DOM。
+        const rLayer = rippleLayerRef.current;
+        if (rLayer) {
+          const count = rLayer.children.length;
+          if (count > rippleBuf.length) rippleBuf = new Float32Array(count * 2);
+          if (heldPlan) fillHeldRippleIntensities(heldPlan, rippleBuf, elapsed);
+          else rippleBuf.fill(0, 0, count);
+          for (let ci = 0; ci < count; ci++) {
+            const el = rLayer.children.item(ci) as HTMLSpanElement | null;
+            if (!el) continue;
+            const nextColor = heldPlan ? heldRippleColor(rippleBuf[ci]) : "";
+            if (lastRippleColors[ci] !== nextColor) {
+              el.style.color = nextColor;
+              lastRippleColors[ci] = nextColor;
+            }
           }
         }
       }
@@ -485,6 +572,20 @@ export function LyricsPanel({ className }: { className?: string }) {
                         >
                           {text}
                         </span>
+                        {/* 长音涟漪层：与上下两层完全相同的字体/字距排版（普通 inline 字素簇 span，无 transform），
+                            默认 color: transparent 完全不可见，帧循环只点亮正处于长音波纹上的字 */}
+                        {fx.held && (
+                          <span
+                            ref={rippleLayerRef}
+                            aria-hidden
+                            className="pointer-events-none absolute inset-0 block whitespace-nowrap"
+                            style={{ color: "transparent" }}
+                          >
+                            {splitChars(text).map((ch, ci) => (
+                              <span key={ci}>{ch}</span>
+                            ))}
+                          </span>
+                        )}
                       </>
                     ) : (
                       text

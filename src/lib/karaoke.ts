@@ -561,3 +561,121 @@ export function heldAnimation(
   }
   return anims.length ? anims : null;
 }
+
+// ---------------------------------------------------------------- 逐字长音涟漪（主界面 rAF 帧循环用）
+
+/**
+ * 单个长音字的波纹参数（时间均相对行首，单位 ms）：
+ * - `centerMs` = 该字真实时间跨度的中点（峰值正好落在拖长音正唱的时段，而不是整行统一泛白）；
+ * - `durationMs` 为完整正弦波（0 → 1 → 0）宽度，`startMs = centerMs - durationMs/2`，故峰值时刻 = `startMs + 0.5*durationMs`。
+ * 注意与上面 `heldLetterTiming` 区分：那个返回 CSS `animation-delay` 语义，不能直接代入 `(elapsed - delayMs)`。
+ */
+export interface HeldRippleItem {
+  /** 字素簇下标（与 `splitChars(text)` 及渲染层逐字 span 下标一致） */
+  charIndex: number;
+  /** 在会唱字中的序号（0..sungTotal-1），用于向邻近字扩散波纹 */
+  sungIndex: number;
+  /** 波峰时刻（相对行首 ms） */
+  centerMs: number;
+  /** 波纹起点（相对行首 ms） */
+  startMs: number;
+  /** 波纹完整时长（ms） */
+  durationMs: number;
+  /** 振幅 0.65..1（保底振幅确保刚达阈值的长音也肉眼可见） */
+  amplitude: number;
+}
+
+export interface HeldRipplePlan {
+  items: HeldRippleItem[];
+  /** 长度 = `splitChars(text).length`：每个字素簇对应的「会唱序号」，标点/空格为 -1（不参与涟漪） */
+  charSungIndex: number[];
+}
+
+/**
+ * 计算一行的长音涟漪计划。
+ * - 按**单字时长**（传入的 `spans`，可来自增强 LRC wordTimes 或能量包络）找拖长的字，而不是整行平均：
+ *   「前 10 字正常唱、最后 1 字拖 2.5s」也能准确命中最后一个字（2.6.7 退化为整行平均导致这种长音不触发）。
+ * - 门槛 `max(perLetter, maxLen*0.6)` 避免相邻两字一起抬变成「整段闪烁」。
+ */
+export function computeHeldRipplePlan(
+  text: string,
+  spans: CharSpan[],
+  lineDurationMs: number,
+  heldThresholdMs?: number
+): HeldRipplePlan | null {
+  const perLetter =
+    heldThresholdMs && heldThresholdMs > 0 ? heldThresholdMs : HELD_MS_PER_LETTER;
+  if (!(lineDurationMs >= HELD_MIN_MS)) return null;
+  if (/[:：]/.test(text)) return null;
+
+  const segments = splitChars(text);
+  const charSungIndex: number[] = new Array(segments.length).fill(-1);
+  let sungTotal = 0;
+  for (let i = 0; i < segments.length; i++) {
+    if (SUNG.test(segments[i])) charSungIndex[i] = sungTotal++;
+  }
+  if (sungTotal === 0 || spans.length < segments.length) return null;
+
+  let maxLen = 0;
+  for (let i = 0; i < segments.length; i++) {
+    if (charSungIndex[i] < 0) continue;
+    const len = spans[i].endMs - spans[i].startMs;
+    if (len > maxLen) maxLen = len;
+  }
+  if (maxLen < perLetter) return null;
+
+  const gate = Math.max(perLetter, maxLen * 0.6);
+  const items: HeldRippleItem[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const sungIdx = charSungIndex[i];
+    if (sungIdx < 0) continue;
+    const len = spans[i].endMs - spans[i].startMs;
+    if (!(len >= gate)) continue;
+    const rawCenter = (spans[i].startMs + spans[i].endMs) / 2;
+    const centerMs = Math.min(lineDurationMs * 0.95, Math.max(0, rawCenter));
+    const durationMs = Math.min(3200, Math.max(1200, len * 1.4));
+    const startMs = centerMs - durationMs / 2;
+    const amplitude = 0.65 + 0.35 * heldStrength(len);
+    items.push({ charIndex: i, sungIndex: sungIdx, centerMs, startMs, durationMs, amplitude });
+  }
+  return items.length ? { items, charSungIndex } : null;
+}
+
+/**
+ * 填充当前帧每个字素簇的涟漪强度（0..1），原地写入 `out`（零分配）。
+ * 时间包络 = `sin(πt)`（t 严格按 `(elapsed - startMs)/durationMs` 计算，不再出现 `2*elapsed` 前半段提前归零）；
+ * 空间扩散 = 以拖长字为中心的柔和邻字光晕（高斯权重，向左右各扩散约 2~3 字形成「波纹」而非单字闪烁）。
+ */
+export function fillHeldRippleIntensities(
+  plan: HeldRipplePlan,
+  out: Float32Array,
+  elapsedMs: number
+): void {
+  const n = Math.min(out.length, plan.charSungIndex.length);
+  out.fill(0, 0, n);
+  if (!(elapsedMs >= 0)) return;
+  const spread2 = 2 * 1.5 * 1.5; // σ=1.5 个会唱字
+  for (let ci = 0; ci < n; ci++) {
+    const sungIdx = plan.charSungIndex[ci];
+    if (sungIdx < 0) continue; // 标点/空格恒为 0
+    let best = 0;
+    for (const it of plan.items) {
+      const d = Math.abs(sungIdx - it.sungIndex);
+      if (d > 4) continue; // 4 字以外高斯权重已 <0.03，直接跳过
+      const t = (elapsedMs - it.startMs) / Math.max(1, it.durationMs);
+      if (t <= 0 || t >= 1) continue;
+      const bell = Math.sin(Math.PI * t);
+      const spatial = Math.exp(-(d * d) / spread2);
+      const v = bell * spatial * it.amplitude;
+      if (v > best) best = v;
+    }
+    out[ci] = best;
+  }
+}
+
+/** 涟漪强度 → 纯色 color（向白混合提亮；低于阈值返回 transparent，由下层匀速扫色层原样显示） */
+export function heldRippleColor(w: number): string {
+  if (w < 0.02) return "transparent";
+  const mix = Math.min(80, w * 72);
+  return `color-mix(in srgb, #ffffff ${mix.toFixed(1)}%, var(--lyric-sung))`;
+}

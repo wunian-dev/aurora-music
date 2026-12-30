@@ -28,6 +28,7 @@ if (!existsSync(file)) throw new Error("karaoke.js not produced");
 const {
   splitChars, splitCharSpans, spanRatio, makeAnchor, estimatePosition, advanceAnchor,
   isHeldNote, heldStrength, heldLetterTiming,
+  computeHeldRipplePlan, fillHeldRippleIntensities, heldRippleColor,
   uniformSweepRatio, blendAnchor,
 } = await import("file://" + file.replace(/\\/g, "/"));
 
@@ -131,6 +132,69 @@ const pz = blendAnchor(makeAnchor(12345, 0, 1, true), 12400, 100, false);
 check("blendAnchor 暂停冻结不外推", estimatePosition(pz, 5000) === 12400);
 const sk = blendAnchor(makeAnchor(10000, 0, 1, true), 20000, 100, true, 220, 0.25);
 check("blendAnchor 偏差 >220ms（seek/切歌）立即硬对齐", estimatePosition(sk, 100) === 20000);
+
+// 9. 逐字长音涟漪（2026-12-31 修复回归：不再整行平均过滤、不再 2*elapsed 前半段提前归零、不再是整行混白）
+{
+  // 9a. 「前 10 字正常唱 3s + 最后 1 字拖 2.5s」：整行平均 500ms/字 < 700 阈值，但末字是真实长音
+  const text = "一二三四五六七八九十啊";
+  const lineDur = 5500;
+  const oneCharSpans = splitChars(text).map((_, i) => (i < 10 ? { startMs: i * 300, endMs: (i + 1) * 300 } : { startMs: 3000, endMs: 5500 }));
+  const plan = computeHeldRipplePlan(text, oneCharSpans, lineDur, 700);
+  check("逐字判定：整行平均被拉低时仍能识别出最后一个拖长字（旧整行平均判定漏检）",
+    isHeldNote(text, lineDur, 700) === false && plan !== null && plan.items.length === 1 && plan.items[0].charIndex === 10,
+    `isHeldNote=${isHeldNote(text, lineDur, 700)} items=${plan ? plan.items.map((x) => x.charIndex).join(",") : "null"}`);
+
+  if (plan) {
+    const out = new Float32Array(32);
+    fillHeldRippleIntensities(plan, out, plan.items[0].centerMs);
+    check("空间波纹：波峰落在长音字本身，强度向邻近字柔和衰减，远处字不受影响",
+      out[10] > 0.8 && out[10] > out[9] && out[9] > out[8] && out[8] > 0 && out[0] === 0,
+      `out[10]=${out[10].toFixed(2)} out[9]=${out[9].toFixed(2)} out[8]=${out[8].toFixed(2)} out[0]=${out[0]}`);
+    const peakColor = heldRippleColor(out[10]);
+    check("涟漪亮度肉眼可见（峰值混白 >50%，无波处 transparent 露出下层扫色）",
+      peakColor.startsWith("color-mix(") && parseFloat(peakColor.match(/#ffffff ([\d.]+)%/)?.[1] ?? "0") > 50 && heldRippleColor(0) === "transparent",
+      peakColor);
+
+    // 时间包络：峰值中心归 1 峰，远离窗口归 0，波形不在后半段提前死寂
+    fillHeldRippleIntensities(plan, out, 0);
+    const before = out[10];
+    fillHeldRippleIntensities(plan, out, lineDur + 5000);
+    const after = out[10];
+    check("时间包络：波前与波后归零（t 按 elapsed-startMs 正确计算，无双倍速提前归零）",
+      before === 0 && after === 0,
+      `before=${before} after=${after}`);
+  }
+
+  // 9b. 多字慢唱行：波峰沿左→右顺序推进，行中点（elapsed=lineDur/2）仍有活跃波纹
+  const slowText = "风穿过山谷";
+  const slowDur = 8000;
+  const slowSpans = splitCharSpans(slowText, slowDur);
+  const slowPlan = computeHeldRipplePlan(slowText, slowSpans, slowDur, 700);
+  const buf = new Float32Array(16);
+  const peakIdxAt = (t) => {
+    fillHeldRippleIntensities(slowPlan, buf, t);
+    let bi = -1, bv = 0.02;
+    for (let i = 0; i < slowText.length; i++) if (buf[i] > bv) { bv = buf[i]; bi = i; }
+    return bi;
+  };
+  const idx1 = peakIdxAt(1000), idxMid = peakIdxAt(4000), idxLate = peakIdxAt(7000);
+  fillHeldRippleIntensities(slowPlan, buf, 4000);
+  check("行进波纹：波峰从左向右依次推进，且行后半段（elapsed≥lineDur/2）依然可见（无 2*elapsed 压缩 bug）",
+    slowPlan !== null && idx1 >= 0 && idxMid >= idx1 && idxLate >= idxMid && idxLate > idx1 && buf[2] > 0.4,
+    `peak idx @1s/4s/7s = ${idx1}/${idxMid}/${idxLate}, mid out[2]=${buf[2].toFixed(2)}`);
+
+  // 9c. 标点/元信息/未达阈值保护
+  const pText = "啊，想你";
+  const pSpans = splitCharSpans(pText, 6000);
+  const pPlan = computeHeldRipplePlan(pText, pSpans, 6000, 700);
+  const pOut = new Float32Array(8);
+  fillHeldRippleIntensities(pPlan, pOut, 2000);
+  check("标点不参与涟漪（charSungIndex=-1 且强度恒 0），元信息行与未达阈值行不生成计划",
+    pPlan !== null && pPlan.charSungIndex[1] === -1 && pOut[1] === 0 &&
+      computeHeldRipplePlan("作词：某某", splitCharSpans("作词：某某", 8000), 8000, 700) === null &&
+      computeHeldRipplePlan("你好世界", splitCharSpans("你好世界", 3000), 3000, 1400) === null,
+    `comma idx=${pPlan?.charSungIndex[1]} w=${pOut[1]}`);
+}
 
 rmSync(out, { recursive: true, force: true });
 
