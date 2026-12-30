@@ -588,7 +588,7 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
             <div className="mt-1 flex items-center gap-3 rounded-[10px] bg-white/35 px-2.5 py-1.5">
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[11px] font-semibold text-ink-2">长音涟漪</p>
-                <p className="truncate text-[9.5px] text-ink-3">拖长音时泛起柔和亮色波</p>
+                <p className="truncate text-[9.5px] text-ink-3">开启时关闭均匀扫色，长音字抬升成波</p>
               </div>
               <Switch
                 checked={fxHeld}

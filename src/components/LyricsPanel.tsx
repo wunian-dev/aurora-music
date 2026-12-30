@@ -21,14 +21,14 @@ import {
   blendAnchor,
   estimatePosition,
   makeAnchor,
+  spanRatio,
   splitChars,
   splitCharSpans,
   splitCharSpansFromTimes,
   allocateCharSpansByEnergy,
-  computeHeldRipplePlan,
-  fillHeldRippleIntensities,
-  heldRippleColor,
-  type HeldRipplePlan,
+  computeLiftRipplePlan,
+  fillLiftRippleIntensities,
+  type LiftRipplePlan,
   uniformSweepRatio,
   HELD_THRESHOLD_DEFAULT,
   HELD_THRESHOLD_MAX,
@@ -53,7 +53,7 @@ const FONT_STEPS = [
  *   glow · 逐字提亮（扫到的字颜色轻微提亮）
  *   fade · 唱过淡出（唱完先保持、再渐隐）
  *   base · 当前行精致底座（竖条 + 内阴影 + 内边框）
- *   held · 长音涟漪（长音经过时泛起柔和亮色波）
+ *   held · 长音涟漪（与均匀扫色互斥：开启时关闭均匀扫色，改逐字推进 + 长音字抬升波）
  * 逐字入场特效已于 2026-12-30 按用户要求移除（不再有任何入场动画与互斥逻辑）。
  */
 function readFx(settings: ReturnType<typeof useSettings.getState>) {
@@ -132,8 +132,8 @@ export function LyricsPanel({ className }: { className?: string }) {
   const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
   /** 当前行上层高亮文字层（实心 color，靠 clipPath 匀速揭开） */
   const sweepOverlayRef = useRef<HTMLSpanElement | null>(null);
-  /** 长音涟漪叠加层（默认全透明，仅对长音字及邻字写纯色 color 波，不动 transform/filter） */
-  const rippleLayerRef = useRef<HTMLSpanElement | null>(null);
+  /** 长音涟漪模式下的逐字容器（与均匀扫色互斥：只在 fx.held=true 时挂载，此时不渲染均匀扫色 overlay） */
+  const rippleCharsRef = useRef<HTMLSpanElement | null>(null);
   /** 当前歌曲能量包络：仅供长音涟漪识别「哪个字拖长」，主扫色仍严格匀速 */
   const envelopeRef = useRef<EnergyEnvelope | null>(null);
   /** 当前渲染的 active 行下标：帧循环只画已挂载的 active 行，避免和 store 更新错位 */
@@ -205,10 +205,10 @@ export function LyricsPanel({ className }: { className?: string }) {
     let lastClip = "";
     let lastOverlayColor = "";
     const lastFades: Record<number, string> = {};
-    const lastRippleColors: string[] = [];
-    let rippleBuf = new Float32Array(64);
+    const lastCharKeys: string[] = [];
+    let liftBuf = new Float32Array(64);
 
-    // 当前行长音涟漪计划缓存：只在切行、包络到达或参数变化时重算
+    // 当前行逐字时间 / 长音涟漪计划缓存：只在切行、包络到达或参数变化时重算
     let cachedKey: {
       line: unknown;
       end: number;
@@ -216,7 +216,8 @@ export function LyricsPanel({ className }: { className?: string }) {
       th: number;
       env: unknown;
     } | null = null;
-    let cachedHeldPlan: HeldRipplePlan | null = null;
+    let cachedSpans: ReturnType<typeof splitCharSpans> = [];
+    let cachedLiftPlan: LiftRipplePlan | null = null;
 
     const frame = (now: number) => {
       if (!running) return;
@@ -240,7 +241,7 @@ export function LyricsPanel({ className }: { className?: string }) {
         if (dirtyRef.current) {
           lastClip = "";
           lastOverlayColor = "";
-          lastRippleColors.length = 0;
+          lastCharKeys.length = 0;
           cachedKey = null;
           dirtyRef.current = false;
         }
@@ -263,10 +264,11 @@ export function LyricsPanel({ className }: { className?: string }) {
           cachedKey.env !== env
         ) {
           cachedKey = { line: curLine, end: lineEnd, held: heldOn, th: heldTh, env };
-          cachedHeldPlan = null;
+          cachedSpans = [];
+          cachedLiftPlan = null;
           if (heldOn) {
-            // 逐字时间来源（仅供长音涟漪判定，绝不参与主扫色）：
-            // 增强 LRC wordTimes → 能量包络 onset 切分 → 行内平分兜底
+            // 涟漪模式（均匀扫色已关）用旧逐字时间推进上色：
+            // 增强 LRC wordTimes → 能量包络切分 → 行内平分兜底
             let spans: ReturnType<typeof splitCharSpans> | null = null;
             if ((curLine.wordTimes?.length ?? 0) > 0) {
               spans = splitCharSpansFromTimes(lineText, curLine.wordTimes!, lineDur);
@@ -278,10 +280,10 @@ export function LyricsPanel({ className }: { className?: string }) {
               });
             }
             if (!spans) spans = splitCharSpans(lineText, lineDur);
-            cachedHeldPlan = computeHeldRipplePlan(lineText, spans, lineDur, heldTh);
+            cachedSpans = spans;
+            cachedLiftPlan = computeLiftRipplePlan(lineText, spans, lineDur, heldTh);
           }
         }
-        const heldPlan = fxRef.current.held ? cachedHeldPlan : null;
 
         // 唱完后的「保持 → 淡出」：值没变不写 DOM
         if (fxRef.current.fade) {
@@ -300,46 +302,65 @@ export function LyricsPanel({ className }: { className?: string }) {
           }
         }
 
-        // 真正的「匀速扫色」：一条空间分界线按 uniformSweepRatio 从 0 → 100% 严格线性扫过整行。
-        // 底层纯底色文字 + 上层纯高亮实心文字，同一字符串同一盒模型（字形逐像素对齐），
-        // 上层仅做 clip-path 横向裁切。无 background-clip、无滤镜、无逐字闪烁/提色脉冲。
-        const overlay = sweepOverlayRef.current;
-        if (overlay) {
-          const p = uniformSweepRatio(elapsed, lineDur);
-          const nextClip = `inset(0 ${((1 - p) * 100).toFixed(3)}% 0 0)`;
-          if (nextClip !== lastClip) {
-            overlay.style.clipPath = nextClip;
-            lastClip = nextClip;
-          }
+        if (!heldOn) {
+          // ===== 模式 A：均匀扫色（长音涟漪关闭时启用，与长音涟漪互斥）=====
+          // 双层整串文字 + 上层 clipPath 按 uniformSweepRatio 严格匀速横向揭开，不拆字、不做逐字位移。
+          const overlay = sweepOverlayRef.current;
+          if (overlay) {
+            const p = uniformSweepRatio(elapsed, lineDur);
+            const nextClip = `inset(0 ${((1 - p) * 100).toFixed(3)}% 0 0)`;
+            if (nextClip !== lastClip) {
+              overlay.style.clipPath = nextClip;
+              lastClip = nextClip;
+            }
 
-          // 发光：已唱层轻微提亮（长音涟漪走下方独立逐字层，不再和整行混白混在一起）
-          let sheen = 0;
-          if (fxRef.current.glow && p > 0 && p < 1) sheen = 0.06;
-          const nextOverlayColor =
-            sheen > 0.005
-              ? `color-mix(in srgb, var(--lyric-sung) ${(100 - sheen * 100).toFixed(1)}%, #ffffff)`
-              : "var(--lyric-sung)";
-          if (nextOverlayColor !== lastOverlayColor) {
-            overlay.style.color = nextOverlayColor;
-            lastOverlayColor = nextOverlayColor;
+            let sheen = 0;
+            if (fxRef.current.glow && p > 0 && p < 1) sheen = 0.06;
+            const nextOverlayColor =
+              sheen > 0.005
+                ? `color-mix(in srgb, var(--lyric-sung) ${(100 - sheen * 100).toFixed(1)}%, #ffffff)`
+                : "var(--lyric-sung)";
+            if (nextOverlayColor !== lastOverlayColor) {
+              overlay.style.color = nextOverlayColor;
+              lastOverlayColor = nextOverlayColor;
+            }
           }
-        }
-
-        // 长音涟漪：逐字纯色波写在独立叠加层上（不动 transform/filter，字形保持原生光栅化不发虚）。
-        // 未命中处写 transparent（或空串）露出下层严格匀速扫色结果；只有颜色变化才碰 DOM。
-        const rLayer = rippleLayerRef.current;
-        if (rLayer) {
-          const count = rLayer.children.length;
-          if (count > rippleBuf.length) rippleBuf = new Float32Array(count * 2);
-          if (heldPlan) fillHeldRippleIntensities(heldPlan, rippleBuf, elapsed);
-          else rippleBuf.fill(0, 0, count);
-          for (let ci = 0; ci < count; ci++) {
-            const el = rLayer.children.item(ci) as HTMLSpanElement | null;
-            if (!el) continue;
-            const nextColor = heldPlan ? heldRippleColor(rippleBuf[ci]) : "";
-            if (lastRippleColors[ci] !== nextColor) {
-              el.style.color = nextColor;
-              lastRippleColors[ci] = nextColor;
+        } else {
+          // ===== 模式 B：长音涟漪（开启时关闭均匀扫色，不画 clipPath 覆盖层）=====
+          // 按以前的方法：逐字 inline-block span，逐字纯色推进上色 + 长音字 translateY/scale/brightness 抬升波纹。
+          // 只写普通实心 color（不用 backgroundClip/透明渐变字），避免 2.6.6 离屏合成脏斑。
+          const rLayer = rippleCharsRef.current;
+          if (rLayer) {
+            const count = rLayer.children.length;
+            if (count > liftBuf.length) liftBuf = new Float32Array(count * 2);
+            const plan = cachedLiftPlan;
+            if (plan) fillLiftRippleIntensities(plan, liftBuf, elapsed);
+            else liftBuf.fill(0, 0, count);
+            for (let ci = 0; ci < count; ci++) {
+              const el = rLayer.children.item(ci) as HTMLSpanElement | null;
+              if (!el) continue;
+              const r = spanRatio(cachedSpans[ci], elapsed);
+              const nextColor =
+                r <= 0.001
+                  ? "var(--lyric-base)"
+                  : r >= 0.999
+                    ? "var(--lyric-sung)"
+                    : `color-mix(in srgb, var(--lyric-sung) ${(r * 100).toFixed(1)}%, var(--lyric-base))`;
+              const lift = liftBuf[ci];
+              const on = lift > 0.02;
+              const tf = on
+                ? `translateY(${(-5 * lift).toFixed(2)}px) scale(${(1 + 0.07 * lift).toFixed(3)})`
+                : "";
+              const op = on ? (1 - 0.18 * lift).toFixed(3) : "";
+              const flt = on ? `brightness(${(1 + 0.35 * lift).toFixed(2)})` : "";
+              const key = `${nextColor}|${tf}|${op}|${flt}`;
+              if (lastCharKeys[ci] !== key) {
+                el.style.color = nextColor;
+                el.style.transform = tf;
+                el.style.opacity = op;
+                el.style.filter = flt;
+                lastCharKeys[ci] = key;
+              }
             }
           }
         }
@@ -560,33 +581,31 @@ export function LyricsPanel({ className }: { className?: string }) {
                     }}
                   >
                     {active ? (
-                      <>
-                        <span className="block whitespace-nowrap" style={{ color: "var(--lyric-base)" }}>
-                          {text}
+                      fx.held ? (
+                        /* 长音涟漪模式（互斥）：均匀扫色 overlay 不挂载；逐字 inline-block span 由帧循环写纯色与抬升样式 */
+                        <span ref={rippleCharsRef} className="block whitespace-nowrap">
+                          {splitChars(text).map((ch, ci) => (
+                            <span key={ci} className="inline-block whitespace-pre will-change-transform">
+                              {ch}
+                            </span>
+                          ))}
                         </span>
-                        <span
-                          ref={sweepOverlayRef}
-                          aria-hidden
-                          className="pointer-events-none absolute inset-0 block whitespace-nowrap"
-                          style={{ color: "var(--lyric-sung)", clipPath: "inset(0 100% 0 0)" }}
-                        >
-                          {text}
-                        </span>
-                        {/* 长音涟漪层：与上下两层完全相同的字体/字距排版（普通 inline 字素簇 span，无 transform），
-                            默认 color: transparent 完全不可见，帧循环只点亮正处于长音波纹上的字 */}
-                        {fx.held && (
+                      ) : (
+                        /* 均匀扫色模式（长音涟漪关闭）：双层整串文字 + clip-path 匀速空间扫色 */
+                        <>
+                          <span className="block whitespace-nowrap" style={{ color: "var(--lyric-base)" }}>
+                            {text}
+                          </span>
                           <span
-                            ref={rippleLayerRef}
+                            ref={sweepOverlayRef}
                             aria-hidden
                             className="pointer-events-none absolute inset-0 block whitespace-nowrap"
-                            style={{ color: "transparent" }}
+                            style={{ color: "var(--lyric-sung)", clipPath: "inset(0 100% 0 0)" }}
                           >
-                            {splitChars(text).map((ch, ci) => (
-                              <span key={ci}>{ch}</span>
-                            ))}
+                            {text}
                           </span>
-                        )}
-                      </>
+                        </>
+                      )
                     ) : (
                       text
                     )}

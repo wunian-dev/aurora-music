@@ -26,16 +26,18 @@ const checks = [
   ["index.css 不再残留 lyric-char-in 动画", !cssSrc.includes("lyric-char-in")],
   ["SettingsDialog 长音涟漪为直接读写的独立开关",
     dialogCode.includes('settings.get<boolean>("lyricFxHeld", true)') && dialogCode.includes('settings.set("lyricFxHeld", v)') && dialogCode.includes('label="长音涟漪"')],
-  ["LyricsPanel 计算 heldPlan 受 fxRef.current.held 约束", /heldPlan\s*=\s*fxRef\.current\.held\s*\n?\s*\?/.test(panelCode)],
+  ["LyricsPanel 长音涟漪开启时切换逐字渲染分支（rippleCharsRef，受 fx.held 控制）",
+    /fx\.held\s*\?\s*\([\s\S]{0,320}<span ref=\{rippleCharsRef\}/.test(panelCode) && panelCode.includes("sweepOverlayRef")],
   ["LyricsPanel 使用 rAF 帧循环推进扫色（非 100ms onTick 直刷）",
     /const\s+frame\s*=\s*\(now:\s*number\)\s*=>/.test(panelCode) && panelCode.includes("raf = requestAnimationFrame(frame)")],
   ["onTick 只通过 blendAnchor 更新平滑锚点，不用 advanceAnchor 每 100ms 硬重置",
     panelCode.includes("blendAnchor(") && !panelCode.includes("advanceAnchor(")],
-  ["主扫色按 uniformSweepRatio 整行严格匀速推进（clipPath 分界 p 只由 uniformSweepRatio 决定，不用 spanRatio 切字）",
-    panelCode.includes("const p = uniformSweepRatio(elapsed, lineDur)") && !panelCode.includes("spanRatio(")],
-  ["长音涟漪走独立逐字叠加层（computeHeldRipplePlan 按单字时长识别 + fillHeldRippleIntensities 逐字写 color，非整行统一混白）",
-    panelCode.includes("rippleLayerRef") && panelCode.includes("computeHeldRipplePlan(") &&
-      panelCode.includes("fillHeldRippleIntensities(") && panelCode.includes("heldRippleColor(") &&
+  ["均匀扫色保留且只在长音涟漪关闭时驱动（if (!heldOn) 分支内 uniformSweepRatio + clipPath）",
+    /if\s*\(!heldOn\)\s*\{[\s\S]*?uniformSweepRatio\(elapsed,\s*lineDur\)/.test(panelCode)],
+  ["长音涟漪与均匀扫色互斥：开启时走旧逐字抬升机制（spanRatio 上色 + translateY/scale/brightness），不画均匀扫色层",
+    panelCode.includes("spanRatio(") && panelCode.includes("computeLiftRipplePlan(") &&
+      panelCode.includes("fillLiftRippleIntensities(") && panelCode.includes("translateY(") &&
+      panelCode.includes("scale(") && panelCode.includes("brightness(") &&
       !panelCode.includes("heldLetterTiming(")],
   ["暂停态画完最后一帧后 rAF 休眠（非永久空转）",
     panelCode.includes("if (anchor.playing) {\n        raf = requestAnimationFrame(frame)")],

@@ -562,47 +562,42 @@ export function heldAnimation(
   return anims.length ? anims : null;
 }
 
-// ---------------------------------------------------------------- 逐字长音涟漪（主界面 rAF 帧循环用）
+// ---------------------------------------------------------------- 长音抬升涟漪（旧逐字机制，与均匀扫色互斥）
 
 /**
- * 单个长音字的波纹参数（时间均相对行首，单位 ms）：
- * - `centerMs` = 该字真实时间跨度的中点（峰值正好落在拖长音正唱的时段，而不是整行统一泛白）；
- * - `durationMs` 为完整正弦波（0 → 1 → 0）宽度，`startMs = centerMs - durationMs/2`，故峰值时刻 = `startMs + 0.5*durationMs`。
- * 注意与上面 `heldLetterTiming` 区分：那个返回 CSS `animation-delay` 语义，不能直接代入 `(elapsed - delayMs)`。
+ * 单个长音字的抬升波源（时间均相对行首，单位 ms）。
+ * 波从该字开始被唱的时刻（startMs）起起伏，覆盖整个拖长时段，避免提前抬或唱到一半提前归零。
  */
-export interface HeldRippleItem {
-  /** 字素簇下标（与 `splitChars(text)` 及渲染层逐字 span 下标一致） */
+export interface LiftRippleItem {
+  /** 字素簇下标（与 `splitChars(text)` 一致） */
   charIndex: number;
-  /** 在会唱字中的序号（0..sungTotal-1），用于向邻近字扩散波纹 */
+  /** 在会唱字中的序号（0..sungTotal-1） */
   sungIndex: number;
-  /** 波峰时刻（相对行首 ms） */
-  centerMs: number;
-  /** 波纹起点（相对行首 ms） */
+  /** 该字时间跨度起点（相对行首 ms），涟漪从这里开始起 */
   startMs: number;
-  /** 波纹完整时长（ms） */
-  durationMs: number;
-  /** 振幅 0.65..1（保底振幅确保刚达阈值的长音也肉眼可见） */
+  /** 该字时间跨度终点（相对行首 ms） */
+  endMs: number;
+  /** 振幅 0.75..1（保底振幅确保刚达阈值也明显抬起） */
   amplitude: number;
 }
 
-export interface HeldRipplePlan {
-  items: HeldRippleItem[];
-  /** 长度 = `splitChars(text).length`：每个字素簇对应的「会唱序号」，标点/空格为 -1（不参与涟漪） */
+export interface LiftRipplePlan {
+  items: LiftRippleItem[];
+  /** 长度 = `splitChars(text).length`：每个字素簇的「会唱序号」，标点/空格为 -1（不参与涟漪） */
   charSungIndex: number[];
 }
 
 /**
- * 计算一行的长音涟漪计划。
- * - 按**单字时长**（传入的 `spans`，可来自增强 LRC wordTimes 或能量包络）找拖长的字，而不是整行平均：
- *   「前 10 字正常唱、最后 1 字拖 2.5s」也能准确命中最后一个字（2.6.7 退化为整行平均导致这种长音不触发）。
- * - 门槛 `max(perLetter, maxLen*0.6)` 避免相邻两字一起抬变成「整段闪烁」。
+ * 计算一行的抬升涟漪波源（按单字时长判定，不做整行平均）。
+ * - `spans` 可来自增强 LRC wordTimes、能量包络切分或平分兜底；
+ * - 门槛 `max(perLetter, maxLen*0.6)`：只抬真正拖长的字，避免相邻两字同时抬成「一块抖动」。
  */
-export function computeHeldRipplePlan(
+export function computeLiftRipplePlan(
   text: string,
   spans: CharSpan[],
   lineDurationMs: number,
   heldThresholdMs?: number
-): HeldRipplePlan | null {
+): LiftRipplePlan | null {
   const perLetter =
     heldThresholdMs && heldThresholdMs > 0 ? heldThresholdMs : HELD_MS_PER_LETTER;
   if (!(lineDurationMs >= HELD_MIN_MS)) return null;
@@ -625,57 +620,54 @@ export function computeHeldRipplePlan(
   if (maxLen < perLetter) return null;
 
   const gate = Math.max(perLetter, maxLen * 0.6);
-  const items: HeldRippleItem[] = [];
+  const items: LiftRippleItem[] = [];
   for (let i = 0; i < segments.length; i++) {
     const sungIdx = charSungIndex[i];
     if (sungIdx < 0) continue;
     const len = spans[i].endMs - spans[i].startMs;
     if (!(len >= gate)) continue;
-    const rawCenter = (spans[i].startMs + spans[i].endMs) / 2;
-    const centerMs = Math.min(lineDurationMs * 0.95, Math.max(0, rawCenter));
-    const durationMs = Math.min(3200, Math.max(1200, len * 1.4));
-    const startMs = centerMs - durationMs / 2;
-    const amplitude = 0.65 + 0.35 * heldStrength(len);
-    items.push({ charIndex: i, sungIndex: sungIdx, centerMs, startMs, durationMs, amplitude });
+    items.push({
+      charIndex: i,
+      sungIndex: sungIdx,
+      startMs: spans[i].startMs,
+      endMs: spans[i].endMs,
+      amplitude: 0.75 + 0.25 * heldStrength(len),
+    });
   }
   return items.length ? { items, charSungIndex } : null;
 }
 
 /**
- * 填充当前帧每个字素簇的涟漪强度（0..1），原地写入 `out`（零分配）。
- * 时间包络 = `sin(πt)`（t 严格按 `(elapsed - startMs)/durationMs` 计算，不再出现 `2*elapsed` 前半段提前归零）；
- * 空间扩散 = 以拖长字为中心的柔和邻字光晕（高斯权重，向左右各扩散约 2~3 字形成「波纹」而非单字闪烁）。
+ * 填充当前帧每个字素簇的抬升强度（0..1），原地写入 `out`（零分配）。
+ * - 时间：`t = (elapsed - localStart) / localDur`，正弦拱形 `sin(πt)`（不用 CSS delay 公式，避免 2*elapsed 提前归零）；
+ * - 空间：以拖长字为波心向两侧扩散，每远一个会唱字延迟 110ms 起波（有先后、像涟漪荡开），
+ *   空间权重按高斯衰减（波心 1.0，邻字约 0.86，隔一字约 0.49）。
  */
-export function fillHeldRippleIntensities(
-  plan: HeldRipplePlan,
+export function fillLiftRippleIntensities(
+  plan: LiftRipplePlan,
   out: Float32Array,
   elapsedMs: number
 ): void {
   const n = Math.min(out.length, plan.charSungIndex.length);
   out.fill(0, 0, n);
   if (!(elapsedMs >= 0)) return;
-  const spread2 = 2 * 1.5 * 1.5; // σ=1.5 个会唱字
+  const SPREAD_MS = 110;
+  const SIGMA2 = 2 * 1.8 * 1.8;
   for (let ci = 0; ci < n; ci++) {
     const sungIdx = plan.charSungIndex[ci];
-    if (sungIdx < 0) continue; // 标点/空格恒为 0
+    if (sungIdx < 0) continue;
     let best = 0;
     for (const it of plan.items) {
       const d = Math.abs(sungIdx - it.sungIndex);
-      if (d > 4) continue; // 4 字以外高斯权重已 <0.03，直接跳过
-      const t = (elapsedMs - it.startMs) / Math.max(1, it.durationMs);
-      if (t <= 0 || t >= 1) continue;
-      const bell = Math.sin(Math.PI * t);
-      const spatial = Math.exp(-(d * d) / spread2);
-      const v = bell * spatial * it.amplitude;
+      if (d > 4) continue;
+      const localDur = Math.max(900, it.endMs - it.startMs + 200);
+      const localStart = it.startMs + d * SPREAD_MS;
+      const u = (elapsedMs - localStart) / localDur;
+      if (u <= 0 || u >= 1) continue;
+      const spatial = Math.exp(-(d * d) / SIGMA2);
+      const v = Math.sin(Math.PI * u) * spatial * it.amplitude;
       if (v > best) best = v;
     }
     out[ci] = best;
   }
-}
-
-/** 涟漪强度 → 纯色 color（向白混合提亮；低于阈值返回 transparent，由下层匀速扫色层原样显示） */
-export function heldRippleColor(w: number): string {
-  if (w < 0.02) return "transparent";
-  const mix = Math.min(80, w * 72);
-  return `color-mix(in srgb, #ffffff ${mix.toFixed(1)}%, var(--lyric-sung))`;
 }
