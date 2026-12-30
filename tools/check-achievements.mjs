@@ -138,14 +138,36 @@ try {
   check("h9 四季留声：4 个不同月份有播放即达成（无需连续）", m.checkHidden("h9", months4) === true);
 
   // 5. 旧镜像迁移与历史最高单日
-  const legacy = m.normalizeData({
+  const legacyRaw = {
     unlocked: { s2: 12345 },
-    hidden: { h6: 12345, h15: 888 },
-    seen: { h6: true },
+    hidden: { h6: 12345, h7: 12345, h15: 888 },
+    seen: { h6: true, h7: true },
     counters: { dayMs: { "2026-05-01": 50_000 } },
-  });
-  check("旧版 h6 镜像记录被清理而普通段位 s2 保留、h15 不受影响",
-    !legacy.hidden.h6 && !legacy.seen.h6 && legacy.unlocked.s2 === 12345 && legacy.hidden.h15 === 888);
+  };
+  const legacy = m.normalizeData(legacyRaw);
+  check("旧版（无 earlyMorningMs 字段）h6/h7 镜像记录只清理一次，普通段位 s2 与新彩蛋 h15 保留",
+    !legacy.hidden.h6 && !legacy.seen.h6 && !legacy.hidden.h7 && !legacy.seen.h7 &&
+      legacy.unlocked.s2 === 12345 && legacy.hidden.h15 === 888);
+
+  // 5b. 回归守护（2026-12-31）：2.7.0+ 已落盘的 h6~h12 新彩蛋解锁/已读记录，重启再次 normalize 绝不能被删
+  const restartTs = 1798600000000;
+  const newFileRaw = JSON.parse(JSON.stringify({
+    ...legacy,
+    hidden: { ...legacy.hidden, h7: restartTs, h9: restartTs },
+    seen: { ...legacy.seen, h7: true, h9: true },
+    counters: {
+      ...legacy.counters,
+      dayMs: { ...legacy.counters.dayMs, [satKey]: 3 * HOUR, "2026-02-10": 60_000, "2026-03-10": 60_000, "2026-04-10": 60_000 },
+    },
+  }));
+  const afterRestart1 = m.normalizeData(newFileRaw);
+  const afterRestart2 = m.normalizeData(JSON.parse(JSON.stringify(afterRestart1)));
+  check("2.7.0+ 落盘的 h7/h9 解锁与已读记录重启后保留（不被当作旧镜像删除）",
+    afterRestart1.hidden.h7 === restartTs && afterRestart1.hidden.h9 === restartTs &&
+      afterRestart1.seen.h7 === true && afterRestart1.seen.h9 === true &&
+      afterRestart2.hidden.h7 === restartTs && afterRestart2.hidden.h9 === restartTs);
+  check("已解锁的 h7/h9 条件仍满足时，重启后首播 evaluateUnlocks 不再重复弹窗",
+    m.evaluateUnlocks(afterRestart2, now).filter((e) => e.id === "h7" || e.id === "h9").length === 0);
   check("旧数据 bestDay 由 dayMs 初始化，且 400 天裁剪后不丢失历史最高单日",
     legacy.bestDayMs === 50_000 && legacy.bestDayKey === "2026-05-01" && (() => {
       for (let i = 1; i <= 410; i++) legacy.counters.dayMs[`2025-01-${String((i % 28) + 1).padStart(2, "0")}_${i}`] = 1000;

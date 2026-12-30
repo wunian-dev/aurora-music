@@ -82,8 +82,9 @@ export const EMPTY_DATA: AchievementData = {
   counters: { dayMs: {}, daySongs: {}, songPlays: {}, songMs: {} },
 };
 
-/** h6~h12 历史上是公开段位的同名镜像，现替换为独立彩蛋：清理 hidden/seen 中的旧镜像 id，
- *  普通段位奖杯在 unlocked 中原样保留（不回收用户荣誉、也不留幽灵红点）。 */
+/** h6~h12 在 2.7.0 前是公开段位的同名镜像，2.7.0 起替换为独立彩蛋。
+ *  迁移只对「2.7.0 之前落盘的文件」执行一次：旧格式没有 earlyMorningMs 字段，
+ *  而 2.7.0+ 每次写盘必带 earlyMorningMs。绝不可每次 normalize 都删（否则重启后首播重复弹窗）。 */
 const LEGACY_MIRROR_HIDDEN_IDS = ["h6", "h7", "h8", "h9", "h10", "h11", "h12"];
 
 /** 容错归一化：磁盘上的脏数据（缺字段 / 类型不对）一律补齐，绝不抛错 */
@@ -124,9 +125,11 @@ export function normalizeData(raw: unknown): AchievementData {
   const hidden = numRec(o.hidden);
   const seen: Record<string, boolean> = {};
   for (const [k, x] of Object.entries(rec(o.seen))) if (x) seen[k] = true;
-  for (const id of LEGACY_MIRROR_HIDDEN_IDS) {
-    delete hidden[id];
-    delete seen[id];
+  if (!("earlyMorningMs" in o)) {
+    for (const id of LEGACY_MIRROR_HIDDEN_IDS) {
+      delete hidden[id];
+      delete seen[id];
+    }
   }
   let bestMs = num(o.bestDayMs);
   let bestKey = str(o.bestDayKey);
