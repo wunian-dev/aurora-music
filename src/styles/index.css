@@ -1064,3 +1064,28 @@ input[type="range"].slider:active::-webkit-slider-thumb {
     animation: none;
   }
 }
+
+/* ---------------- 歌词栏自定义背景柔光罩 ---------------- */
+/*
+  与开场背景同模型：背景图 <img> 自身 opacity 恒为 1，本柔光罩 opacity = 1 - 滑块比例，
+  因此滑块 30% = 恰好 30% 插画 + 70% 柔光，图片占比严格等于滑块值。
+  浅色主题用柔和白雾保护深色歌词文字；night 暗黑主题歌词文字是浅灰白，必须换成深色柔雾。
+*/
+.lyrics-bg-veil,
+.spectrum-bg-veil {
+  background: radial-gradient(
+    110% 100% at 50% 38%,
+    #ffffff 0%,
+    #ffffff 60%,
+    #fbfcfe 100%
+  );
+}
+[data-accent="night"] .lyrics-bg-veil,
+[data-accent="night"] .spectrum-bg-veil {
+  background: radial-gradient(
+    110% 100% at 50% 38%,
+    #202334 0%,
+    #1f2232 55%,
+    #1d202e 100%
+  );
+}

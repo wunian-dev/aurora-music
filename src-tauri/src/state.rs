@@ -73,6 +73,11 @@ pub struct Song {
     /// 「在线收听」的歌：在线来源信息（None = 本地歌曲）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online: Option<OnlineMeta>,
+    /// 本地歌曲软失效标记（2026-12-30 无效索引分层拍板）：文件暂不在原位置时置 true，
+    /// 保留原 id 与所有歌单引用不物理删除；文件放回原路径或重定位成功后恢复 false。
+    /// 在线歌（online.is_some()）恒为 false（缓存缺失走按需重新下载）。
+    #[serde(default)]
+    pub missing: bool,
 }
 
 /// 在线歌的元信息（随 Song 持久化到 library.json，缓存文件删了也记得它是在线歌）
@@ -165,6 +170,24 @@ impl LibraryData {
                 }
             }
             pl.song_ids = next;
+        }
+        removed
+    }
+
+    /// 清理歌单中指向已不在曲库里的歌曲的悬空 id，以及同一歌单内的重复 id。
+    ///
+    /// 保持剩余条目的相对顺序不变；只清理歌单引用，绝不删除 `songs` 中的歌曲记录。
+    /// 返回清理掉的引用个数（供启动/扫描判断是否需要落盘）。
+    pub fn compact_playlist_ids(&mut self) -> usize {
+        let alive: std::collections::HashSet<String> =
+            self.songs.iter().map(|s| s.id.clone()).collect();
+        let mut removed = 0usize;
+        for pl in &mut self.playlists {
+            let before = pl.song_ids.len();
+            let mut seen = std::collections::HashSet::new();
+            pl.song_ids
+                .retain(|id| alive.contains(id.as_str()) && seen.insert(id.clone()));
+            removed += before - pl.song_ids.len();
         }
         removed
     }
@@ -275,6 +298,11 @@ impl AppState {
         if dup > 0 {
             crate::logger::log(&format!("[库维护] 按路径去重清理 {dup} 条重复歌曲记录"));
         }
+        // 清理历史遗留的歌单悬空引用（例如 online_remove 只删了 songs 未清歌单）与重复 id
+        let dangling = data.compact_playlist_ids();
+        if dangling > 0 {
+            crate::logger::log(&format!("[库维护] 清理歌单悬空/重复引用 {dangling} 处"));
+        }
         if data.current_id.is_empty() {
             data.current_id = LIBRARY_ID.to_string();
         }
@@ -315,7 +343,7 @@ impl AppState {
             ..Default::default()
         };
         let dir_now = dir.clone();
-        let credentials = std::sync::Arc::new(crate::download::CredentialStore::new());
+        let credentials = std::sync::Arc::new(crate::download::CredentialStore::new_with_dir(Some(dir.join("vault"))));
         let downloads = crate::download::DownloadManager::new(
             dl_settings,
             dir_now.join("cache").join("songs"),
@@ -336,6 +364,8 @@ impl AppState {
                 downloads.set_settings(s);
             }
         }
+        // 第三批：下载队列持久化（放在 save_dir 应用之后，确保孤儿 .part 扫描目录正确）
+        downloads.enable_persistence(dir_now.join("downloads.json"));
 
         let state = Self {
             dir,
@@ -795,6 +825,7 @@ fn migrate_legacy(new_dir: &Path) -> Option<LibraryData> {
                         .unwrap_or_default(),
                     added_at: now_ts(),
                     online: None,
+                    missing: false,
                 });
             }
         }
@@ -872,6 +903,7 @@ mod tests {    use super::*;
                 lrc_path: String::new(),
                 added_at: 0,
                 online: None,
+                missing: false,
             });
         });
         st.save_library();
@@ -910,6 +942,24 @@ mod tests {    use super::*;
         assert_eq!(d.songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["a1", "b1", "o1"]);
         // 重复 id 原位映射到保留 id，且去重
         assert_eq!(d.playlists[0].song_ids, vec!["a1", "b1"]);
+    }
+
+    #[test]
+    fn compact_playlist_ids_removes_dangling_and_duplicates_only() {
+        let mk = |id: &str| Song { id: id.into(), ..Default::default() };
+        let mut d = LibraryData {
+            songs: vec![mk("a1"), mk("a2"), mk("online1")],
+            playlists: vec![Playlist {
+                id: "p1".into(),
+                name: "P".into(),
+                song_ids: vec!["gone".into(), "a2".into(), "online1".into(), "a2".into(), "lost2".into()],
+            }],
+            current_id: LIBRARY_ID.into(),
+        };
+        assert_eq!(d.compact_playlist_ids(), 3);
+        assert_eq!(d.playlists[0].song_ids, vec!["a2", "online1"], "在线歌等有效引用保留且去重");
+        assert_eq!(d.songs.len(), 3, "绝不删除曲库歌曲记录");
+        assert_eq!(d.compact_playlist_ids(), 0, "第二次幂等为 0");
     }
 
     #[test]

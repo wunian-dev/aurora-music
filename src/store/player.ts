@@ -7,7 +7,7 @@ import type { LyricLine, Song } from "@/lib/types";
 import { useSettings } from "./settings";
 import { toast } from "./toast";
 // 听歌成就（纯娱乐统计；独立模块，失败不影响播放）
-import { notePause, noteSongStart, noteTick } from "./achievements";
+import { notePause, noteSongStart, noteTick, noteTrackFinished } from "./achievements";
 import { useSleepTimer } from "./sleepTimer";
 
 export type PlayMode = "sequence" | "repeat_all" | "repeat_one" | "shuffle";
@@ -80,10 +80,12 @@ interface PlayerState {
   setQueue(songs: Song[], sourceId: string, preferredId?: string): void;
   /** 只准备好曲目（加载源与歌词），不自动播放 —— 用于启动恢复。
    *  resumeMs > 0 时恢复上次播放进度（仅显示 + 记录待续播位置，真正 seek 在起播时做）。 */
-  prepare(songId: string, resumeMs?: number): Promise<void>;
+  prepare(songId: string, resumeMs?: number, allSongs?: Song[]): Promise<void>;
   /** 播放记忆的待续播位置（prepare 设入，playIndex 消费后清零） */
   pendingResumeMs: number;
   playIndex(i: number): Promise<void>;
+  /** 从指定可见列表点播某曲（以该列表作为本次播放上下文队列，按 id 定位，避免过滤后索引错位） */
+  playFromList(list: Song[], songId: string, sourceId?: string): Promise<void>;
   playSong(song: Song): Promise<void>;
   toggle(): void;
   stop(): void;
@@ -143,6 +145,8 @@ function savePlaybackMemory(songId: string, posMs: number, immediate = false): v
 
 /** 播放记忆：tick 时按 3s 节流写 lastPosition，避免每 100ms 都刷设置 */
 let lastMemoryWrite = 0;
+/** 引擎最近一次实际起播成功的曲目 id：成就记账只认它，避免起播准备/下载期旧歌时长串给新歌 */
+let committedPlaySongId = "";
 function notePlaybackProgress(songId: string, posMs: number): void {
   if (!songId) return;
   const now = performance.now();
@@ -263,11 +267,21 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     set({ queue: songs, queueSourceId: sourceId, index });
   },
 
-  async prepare(songId, resumeMs = 0) {
-    const { queue } = get();
-    const i = queue.findIndex((s) => s.id === songId);
+  async prepare(songId, resumeMs = 0, allSongs) {
+    let q = get().queue;
+    let i = q.findIndex((s) => s.id === songId);
+    // 浏览视图与播放队列解耦后：上次听的歌未必落在「上次浏览的歌单」里。
+    // 若当前队列找不到，回退到全曲库作为播放上下文恢复上次曲目，保证播放记忆不丢。
+    if (i < 0 && allSongs && allSongs.length > 0) {
+      const ai = allSongs.findIndex((s) => s.id === songId);
+      if (ai >= 0) {
+        q = allSongs.slice();
+        i = ai;
+        set({ queue: q, queueSourceId: "__library__" });
+      }
+    }
     if (i < 0) return;
-    const song = queue[i];
+    const song = q[i];
     // 续播位置：仅当在歌曲时长内（留 3s 余量）才接受；否则按从头处理
     const dur = song.duration || 0;
     const resume = resumeMs > 0 && (dur <= 0 || resumeMs < dur - 3000) ? Math.round(resumeMs) : 0;
@@ -291,10 +305,12 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     const { queue } = get();
     let song = queue[i];
     if (!song) return;
+    // 注：即使索引里带着旧的 missing 标记也不直接拒绝——用户可能已把文件放回原处或移到其它已导入目录，
+    // 统一交给下方 try 内的 resolveSongForPlay 按磁盘实况判定（能 relink 就直接播，找不到才标灰提醒）。
 
     // 消费「播放记忆」的待续播位置：只在恢复后第一次起播（同一首歌）时生效。
     // 用户主动点另一首歌不会带这个值（prepare 时只对 lastSongId 设过）。
-    const resumeMs =
+    let resumeMs =
       get().pendingResumeMs > 0 && get().playingSong?.id === song.id
         ? get().pendingResumeMs
         : 0;
@@ -338,11 +354,77 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     if (resumeMs > 0) suppressTailUntil = 0;
 
     try {
+      // 本地歌起播实时预检（2026-12-30）：
+      // 软件开着时外部移动/删除文件，内存索引可能还是旧状态。起播前先核实磁盘实况：
+      // - 原路径在 / 已恢复到原路径 → 正常播（顺带清旧 missing 标灰）；
+      // - 移到了其它已导入文件夹 → 后端自动 relink 保原 id，这里换用新路径直接播；
+      // - 确实缺失 → 引擎硬暂停静音 + 列表同步置灰 + 明确提醒，绝不投递给引擎空转播出杂音。
+      if (!song.online && typeof api.resolveSongForPlay === "function") {
+        const r = await api.resolveSongForPlay(song.id).catch((e) => {
+          void native.log(`resolveSongForPlay 调用失败: ${e}`);
+          return null;
+        });
+        if (token !== loadToken) return;
+        if (r) {
+          if (r.status === "missing" || (r.song?.missing && !r.song?.online)) {
+            await native.pause().catch(() => {});
+            if (token !== loadToken) return;
+            switchWindowUntil = 0;
+            suppressTailUntil = 0;
+            const { useApp } = await import("./app");
+            if (token !== loadToken) return;
+            useApp.getState().applySnapshot(r.snapshot);
+            usePlayer.setState({
+              playing: false,
+              position: 0,
+              audioError: null,
+            });
+            void native.log(`playIndex 拦截缺失文件（已标灰并硬暂停）: ${song.filepath}`);
+            toast.error(`「${song.title}」音频文件缺失，已在列表标灰（可右键重新定位，或点底部「刷新曲库」自动查找）`);
+            return;
+          }
+          if (r.status === "relocated" && r.song && r.song.filepath) {
+            song = r.song;
+            resumeMs = 0;
+            const { useApp } = await import("./app");
+            useApp.getState().applySnapshot(r.snapshot);
+            if (token !== loadToken) return;
+            const q = get().queue.slice();
+            let targetIdx = q.findIndex((s) => s.id === song.id);
+            if (targetIdx < 0 && i >= 0 && i < q.length) {
+              q[i] = song;
+              targetIdx = i;
+            } else if (targetIdx >= 0) {
+              q[targetIdx] = song;
+            }
+            set({
+              queue: q,
+              index: targetIdx >= 0 ? targetIdx : i,
+              playingId: song.id,
+              playingSong: song,
+              duration: song.duration || 0,
+              position: 0,
+              pendingResumeMs: 0,
+            });
+            suppressTailUntil = performance.now() + 1500;
+            switchWindowUntil = performance.now() + 2500;
+            toast.info(`已自动定位到「${song.title}」的新位置并播放`);
+          } else if (r.song && song.missing !== r.song.missing) {
+            const { useApp } = await import("./app");
+            useApp.getState().applySnapshot(r.snapshot);
+            if (token !== loadToken) return;
+            song = r.song;
+            set({ playingSong: song });
+          }
+        }
+      }
+
       // 在线歌缓存自愈（2026-12-30）：在线索引与本地扫描解耦后长期保留，
       // 万一某条在线歌的缓存文件被外部清理，起播前通过 onlineAdd 幂等确保缓存就绪。
       // 缓存已在时后端只做一次 is_file 检查直接返回 already（不联网）；
       // 若触发重新下载，后端复用原 song.id 原位更新索引，歌单引用不断。
       if (song.online?.sourceId && song.online?.trackId) {
+        const onlineStartAt = performance.now();
         const r = await api
           .onlineAdd({
             sourceId: song.online.sourceId,
@@ -354,11 +436,36 @@ export const usePlayer = create<PlayerState>((set, get) => ({
           })
           .catch(() => null);
         if (token !== loadToken) return;
-        if (r?.song?.filepath && (r.kind === "already" || r.kind === "added")) {
-          song = r.song;
+        // 重新下载缓存若耗时较久，旧曲可能仍在引擎里继续播放：重置切歌/残留窗口，
+        // 并靠 committedPlaySongId 保证这段时间的听歌时长仍记给引擎实际播放的旧曲。
+        if (performance.now() - onlineStartAt > 250) {
+          switchWindowUntil = performance.now() + 2500;
+          if (resumeMs <= 0) suppressTailUntil = performance.now() + 1500;
+        }
+        if (r?.song?.filepath && (r.kind === "already" || r.kind === "added" || r.kind === "exists_local")) {
+          const nextSong = r.song;
+          const prevId = song.id;
+          song = nextSong;
           const q = get().queue.slice();
-          q[i] = song;
-          set({ queue: q, playingSong: song });
+          if (nextSong.id !== prevId) {
+            // exists_local：后端复用了已有的本地歌曲目，切换播放上下文位置到本地歌，避免 id 错位
+            const existingIdx = q.findIndex((s) => s.id === nextSong.id);
+            if (existingIdx >= 0) {
+              i = existingIdx;
+              set({ index: i, queue: q, playingId: song.id, playingSong: song, duration: song.duration || 0 });
+            } else {
+              q[i] = song;
+              set({ queue: q, index: i, playingId: song.id, playingSong: song, duration: song.duration || 0 });
+            }
+            // 换了不同的文件，不再沿用在旧缓存上记的半截续播位置
+            if (resumeMs > 0) {
+              resumeMs = 0;
+              set({ pendingResumeMs: 0, position: 0 });
+            }
+          } else {
+            q[i] = song;
+            set({ queue: q, playingSong: song });
+          }
           prefetchLocalCover(song.filepath, {
             name: song.title,
             artist: song.artist,
@@ -409,7 +516,8 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       // 起播成功：切歌过渡窗口留 400ms 余量再结束 —— LoadAndPlay 是异步入队，
       // 解码线程处理完前 native_position 可能还返回旧曲残留值，过早恢复绘制会闪一下。
       switchWindowUntil = performance.now() + 400;
-      noteSongStart(song.id);
+      committedPlaySongId = song.id;
+      noteSongStart(song.id, song.title, song.artist);
       lastMemoryWrite = performance.now();
       savePlaybackMemory(song.id, resumeMs, true);
       // 续播：playFile 装载并起播后，再 seek 到上次位置（放在起播后，
@@ -436,6 +544,17 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         audioError: softRetry ? null : `无法打开音频：${e}`,
         playing: false,
       });
+      // 🔴 失败必须显式把引擎输出硬暂停：不能只改前端 playing=false 而放任声卡继续输出（防残留缓冲杂音）
+      void native.pause().catch(() => {});
+      // 极端竞态：预检通过后到引擎投递前文件又被外部移走 → 再核一次并同步标灰列表
+      if ((msg.includes("不存在") || msg.includes("已被移动")) && typeof api.resolveSongForPlay === "function") {
+        void api
+          .resolveSongForPlay(song.id)
+          .then((rr) => {
+            void import("./app").then(({ useApp }) => useApp.getState().applySnapshot(rr.snapshot));
+          })
+          .catch(() => {});
+      }
       void native.log(`playIndex 失败: ${e}`);
       return;
     }
@@ -470,7 +589,17 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     }
   },
 
+  async playFromList(list, songId, sourceId) {
+    const idx = list.findIndex((s) => s.id === songId);
+    if (idx < 0) return;
+    // 🔴 禁止在此按前端缓存的 missing 标记直接拦截返回！文件可能已被用户放回原处或移到其它目录，
+    //    必须放行到 playIndex → resolveSongForPlay 按磁盘实况判定（能播直接播 / 自动 relink / 真缺失才标灰）。
+    set({ queue: list.slice(), queueSourceId: sourceId ?? get().queueSourceId });
+    return get().playIndex(idx);
+  },
+
   async playSong(song) {
+    // 同上：不在此按 song.missing 提前拦截，统一走 playIndex 的实时磁盘核查。
     const idx = get().queue.findIndex((s) => s.id === song.id);
     if (idx >= 0) return get().playIndex(idx);
     set({ queue: [...get().queue, song] });
@@ -478,11 +607,37 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   },
 
   toggle() {
-    const { playing, index, queue, playingId } = get();
-    if (queue.length === 0) return;
+    const { playing, index, queue, playingId, playingSong } = get();
+    if (queue.length === 0) {
+      // 播放队列已空但引擎里还有已装载的暂停曲目时，点播放恢复它；
+      // 若 playingSong 与引擎实际装载路径不一致或带缺失标记，必须走 playSong 重新核查装载，绝不盲恢复旧曲。
+      if (!playing && playingSong && native.isRunning()) {
+        if (!canResumeEngineFor(playingSong)) {
+          void get().playSong(playingSong);
+          return;
+        }
+        void native.play().then(() => set({ playing: true })).catch(() => set({ playing: false }));
+      }
+      return;
+    }
     if (index < 0) {
       const remembered = playingId ? queue.findIndex((s) => s.id === playingId) : -1;
-      void get().playIndex(remembered >= 0 ? remembered : 0);
+      if (remembered >= 0) {
+        void get().playIndex(remembered);
+        return;
+      }
+      // 在播歌不在当前浏览队列中且引擎流仍在（暂停中）：核对引擎装载路径一致才恢复它，绝不突然改播队列第 1 首
+      if (!playing && playingSong && native.isRunning()) {
+        if (!canResumeEngineFor(playingSong)) {
+          void get().playSong(playingSong);
+          return;
+        }
+        void native.play().then(() => set({ playing: true })).catch(() => set({ playing: false }));
+        return;
+      }
+      const firstPlayable = findNextPlayableIndex(queue, -1, 1, true);
+      if (firstPlayable >= 0) void get().playIndex(firstPlayable);
+      else toast.info("当前列表中的本地文件暂不可用");
       return;
     }
     if (playing) {
@@ -493,10 +648,9 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       set({ playing: false });
       return;
     }
-    // 引擎还没起来（冷启动时 prepare 只设了 index，没开引擎）：
-    // 这时 `native.play()` 会投给一个不存在的解码线程并被静默丢弃，
-    // 表现就是"点了播放毫无反应"。必须走完整的 playIndex 走启动流程。
-    if (!native.isRunning()) {
+    // 引擎未运行，或引擎里实际装载的文件不是当前选中的这首歌（例如上次缺失拦截只暂停了旧歌），
+    // 都必须走 playIndex 完整装载目标曲目（含 resolveSongForPlay 磁盘核查与自动 relink）。
+    if (!native.isRunning() || !canResumeEngineFor(queue[index])) {
       void get().playIndex(index);
       return;
     }
@@ -532,55 +686,47 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       set({ position: 0, lyricIndex: 0, playing: true });
       return;
     }
+    const playable = (s: Song) => !(s.missing && !s.online);
     if (mode === "shuffle") {
-      if (queue.length === 1) {
-        void get().playIndex(0);
+      const playableIdx: number[] = [];
+      queue.forEach((s, i) => { if (playable(s)) playableIdx.push(i); });
+      if (playableIdx.length === 0) {
+        void native.pause().catch(() => {});
+        set({ playing: false });
         return;
       }
-      let i = index;
-      while (i === index) i = Math.floor(Math.random() * queue.length);
-      void get().playIndex(i);
+      const others = playableIdx.filter((i) => i !== index);
+      const pool = others.length > 0 ? others : playableIdx;
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      void get().playIndex(pick);
       return;
     }
     // 「下一首」方向：正序 = 下标 +1；列表倒序（listDesc）= 下标 -1（列表里下一行）。
-    // queue 数组本身永远是正序，只改取下标的方向，正序行为与原来完全一致。
-    const dir = useSettings.getState().get<boolean>("listDesc", false) ? -1 : 1;
-    const nextIdx = index + dir;
-    if (nextIdx < 0 || nextIdx >= queue.length) {
-      if (mode === "repeat_all") {
-        // 回绕：正序从头（0），倒序从尾（length-1）
-        void get().playIndex(dir > 0 ? 0 : queue.length - 1);
-      } else {
-        void native.pause().catch((e) => console.warn("[player] 列表末尾暂停失败", e));
-        // 顺序播完停在最后一首（保留当前曲目高亮与歌词，仅回到 0 位置并停止）
-        set({ playing: false, position: 0 });
-        savePlaybackMemory(get().playingId, 0, true);
-      }
+    // 自动跳过 missing 软标记的本地曲目；index=-1 或到边界时按 repeatAll 回绕或停在末尾。
+    const dir: 1 | -1 = useSettings.getState().get<boolean>("listDesc", false) ? -1 : 1;
+    const nextIdx = findNextPlayableIndex(queue, index, dir, mode === "repeat_all");
+    if (nextIdx >= 0) {
+      void get().playIndex(nextIdx);
       return;
     }
-    void get().playIndex(nextIdx);
+    void native.pause().catch((e) => console.warn("[player] 列表末尾暂停失败", e));
+    // 顺序播完停在当前位置（保留当前曲目高亮与歌词，仅回到 0 位置并停止）
+    set({ playing: false, position: 0 });
+    savePlaybackMemory(get().playingId, 0, true);
   },
 
   /**
-   * 上一首：直接跳，不再有「播放超过 3 秒先重播当前歌」的阈值。
-   * 方向随列表正/倒序：正序 = 下标 -1，倒序 = 下标 +1。
-   * 保留 force 参数仅为兼容已有调用点（现在无实际差别）。
+   * 上一首：直接跳，方向随列表正/倒序：正序 = 下标 -1，倒序 = 下标 +1，跳过缺失曲目。
    */
   prev() {
     const { queue, index, mode } = get();
     if (queue.length === 0) return;
-    const dir = useSettings.getState().get<boolean>("listDesc", false) ? -1 : 1;
-    // prev 的方向 = 与 next 相反：正序 -1，倒序 +1
-    let i = index - dir;
-    if (i < 0 || i >= queue.length) {
-      i =
-        mode === "repeat_all" || mode === "shuffle"
-          ? i < 0
-            ? queue.length - 1
-            : 0
-          : Math.max(0, Math.min(queue.length - 1, i));
+    const dir: 1 | -1 = useSettings.getState().get<boolean>("listDesc", false) ? -1 : 1;
+    const prevDir: 1 | -1 = dir === 1 ? -1 : 1;
+    const i = findNextPlayableIndex(queue, index, prevDir, mode === "repeat_all" || mode === "shuffle");
+    if (i >= 0) {
+      void get().playIndex(i);
     }
-    void get().playIndex(i);
   },
 
   seek(ms) {
@@ -915,7 +1061,7 @@ native.onTick((pos, dur, playing, ended) => {
   // 暂停/切歌/拖动期间调 notePause 重置采样时钟，不把停顿算进时长。
   const achievePlaying =
     playing && !ended && !(now < suppressTailUntil && dur > 0 && pos >= dur - 80);
-  if (achievePlaying) noteTick(true, state.playingId || state.current()?.id || "", pos);
+  if (achievePlaying) noteTick(true, committedPlaySongId || state.playingId || state.current()?.id || "", pos, dur);
   else notePause();
 
   // 播放记忆：播放中节流保存进度（切歌/暂停/seek/退出时另有立即写盘）
@@ -1000,6 +1146,51 @@ native.onTick((pos, dur, playing, ended) => {
   }
 });
 
+/** 沿方向 dir 寻找下一个非 missing 的曲目下标（纯函数便于测试）：
+ *  - `index < 0`（在播项不在当前队列中）时：正序从队首找、倒序从队尾找；
+ *  - 越界时 `repeatAll=true` 回绕一圈，`false` 返回 -1（表示到末尾）；最多扫描一圈绝不死循环。 */
+export function findNextPlayableIndex(
+  queue: Song[],
+  index: number,
+  dir: 1 | -1,
+  repeatAll: boolean
+): number {
+  const len = queue.length;
+  if (len === 0) return -1;
+  const ok = (i: number) => Boolean(queue[i]) && !(queue[i].missing && !queue[i].online);
+  if (index < 0 || index >= len) {
+    for (let step = 0; step < len; step++) {
+      const idx = dir === 1 ? step : len - 1 - step;
+      if (ok(idx)) return idx;
+    }
+    return -1;
+  }
+  for (let step = 1; step <= len; step++) {
+    let idx = index + dir * step;
+    if (idx < 0 || idx >= len) {
+      if (!repeatAll) return -1;
+      idx = ((idx % len) + len) % len;
+    }
+    if (ok(idx)) return idx;
+  }
+  return -1;
+}
+
+/**
+ * 判断「恢复引擎播放（native.play / Resume）」是否安全地对应目标曲目 song。
+ * 🔴 防止「列表显示在播 B、声音却在播引擎里残留的 A」：
+ *    只有当引擎正在运行、当前歌未被标缺失、且引擎已装载路径与 song.filepath 一致时，才能直接 Resume；
+ *    否则必须走 playIndex 完整重新核查并装载目标文件。
+ */
+function canResumeEngineFor(song: Song | null | undefined): boolean {
+  if (!song || !native.isRunning()) return false;
+  if (song.missing && !song.online) return false;
+  const loaded = native.getLoadedPath ? native.getLoadedPath() : null;
+  if (!loaded || !song.filepath) return false;
+  const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+  return norm(loaded) === norm(song.filepath);
+}
+
 function handleEnded() {
   const { index, queue, mode } = usePlayer.getState();
   // 睡眠定时「播完当前歌」：曲终即暂停，不切下一首 / 不重播
@@ -1010,6 +1201,8 @@ function handleEnded() {
     toast.info("睡眠定时：已暂停播放");
     return;
   }
+  // 自然播完（非手动切歌）：结算本轮会话，保证短曲完整听完也计一次有效播放与「听过」
+  noteTrackFinished(usePlayer.getState().playingId || usePlayer.getState().current()?.id || "");
   if (mode === "repeat_one") {
     // 单曲循环：seek(0) 会把后端的 drained/ended 清掉并重新起播，
     // 但前端状态必须同步置回"在播"—— 否则轮询下一拍又把

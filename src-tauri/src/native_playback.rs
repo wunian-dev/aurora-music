@@ -624,6 +624,13 @@ static WANT_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 ///    中间不再有「释放锁后被新任务/暂停插队」的窗口；锁在阻塞线程池里等，不占主线程。
 #[tauri::command]
 pub async fn native_play_file(path: String) -> Result<(), String> {
+    // 🔴 起播硬前置检查（在改 PLAY_GEN / WANT_PLAYING / LAST_PATH 之前）：
+    //    文件不存在直接返回 Err，绝不投递 LoadAndPlay、绝不污染引擎装载路径记录。
+    //    原代码只异步投递命令就返回 Ok，前端误以为起播成功，实际解码器打开失败后空转。
+    if !std::path::Path::new(&path).is_file() {
+        crate::logger::log(&format!("playFile 拒绝：目标文件不存在或已被移动: {path}"));
+        return Err("音频文件不存在或已被移动（可在右键菜单重新定位，或点底部「刷新曲库」自动查找）".to_string());
+    }
     // 切歌清空上一首暂存的 seek（避免把旧歌 41.9s 套到新歌上）
     let _ = take_pending_seek();
     let gen = PLAY_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -707,6 +714,12 @@ fn play_file_blocking(path: String, gen: u64) -> Result<(), String> {
     }
 
     let p = std::path::PathBuf::from(&path);
+    // 二次检查防 TOCTOU（预检后到拿锁重建期间文件被外部移走）：宁可报错静音也绝不投递无效装载
+    if !p.is_file() {
+        let _ = e.send(DecoderCommand::Pause);
+        crate::logger::log(&format!("playFile 二次检查发现文件已消失，已发送 Pause: {path}"));
+        return Err("音频文件不存在或已被移动（可在右键菜单重新定位，或点底部「刷新曲库」自动查找）".to_string());
+    }
     let autoplay = WANT_PLAYING.load(Ordering::SeqCst);
     e.send(if autoplay {
         DecoderCommand::LoadAndPlay(p)
@@ -819,6 +832,36 @@ fn last_loaded_path() -> Option<String> {
 /// 供其它模块（删除本地文件前的「在播保护」）查询当前装载的文件。
 pub fn loaded_path() -> Option<String> {
     last_loaded_path()
+}
+
+/// 本地音频文件在磁盘上改名成功后调用：
+/// 若当前引擎装载的正是旧路径，同步把 `LAST_PATH` 更新为新路径。
+///
+/// 解码器打开文件带 `FILE_SHARE_DELETE`，改名后句柄继续指向同一文件、可不打断出声；
+/// 但若不更新 `LAST_PATH`，之后看门狗重建、切换输出设备/独占重建（`restore_after_rebuild`）
+/// 以及删除前按 `loaded_path` 判断在播文件的检查都会拿到已不存在的旧路径。
+pub fn on_file_renamed(old_path: &str, new_path: &str) {
+    if old_path.is_empty() || new_path.is_empty() || old_path == new_path {
+        return;
+    }
+    if let Ok(mut g) = LAST_PATH.lock() {
+        let hit = g
+            .as_deref()
+            .map(|lp| {
+                if cfg!(windows) {
+                    lp.eq_ignore_ascii_case(old_path)
+                } else {
+                    lp == old_path
+                }
+            })
+            .unwrap_or(false);
+        if hit {
+            *g = Some(new_path.to_string());
+            crate::logger::log(&format!(
+                "[播放] 在播文件路径已同步更新（改名）: {old_path} → {new_path}"
+            ));
+        }
+    }
 }
 
 /// 引擎是否正在出声。取不到状态时保守返回 `false`（放行），
@@ -991,16 +1034,17 @@ pub async fn native_eq_state() -> (bool, Vec<f32>) {
     (false, vec![0.0; BAND_COUNT])
 }
 
+/// 频谱 FFT 开关（2026-12-30 方案 A 根因修复）：
+/// **同步命令 + 全局无锁原子写**（不 spawn_blocking、不拿 engine 锁）。
+///
+/// 旧实现每次 `spawn_blocking` 去抢 `engine` Mutex：Tauri 并发 IPC 在线程池里无执行顺序保证，
+/// dev StrictMode / 窗口快速最小化还原产生的背靠背 true→false→true，一旦 false 最后落锁，
+/// 后端 `spectrum_on` 就永久停在 false 不再发 FFT，而前端缓存以为 true 永不补发 → 有声音频谱不动。
+/// 同步命令按 IPC 到达顺序执行原子 store，且与 Engine 重建后的解码线程共享同一个全局 Arc。
 #[tauri::command]
-pub async fn native_set_spectrum(enabled: bool) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let e = engine().lock().map_err(|_| "引擎锁损坏".to_string())?;
-        e.spectrum_on
-            .store(enabled, std::sync::atomic::Ordering::Release);
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("频谱开关任务异常退出: {e}"))?
+pub fn native_set_spectrum(enabled: bool) -> Result<(), String> {
+    crate::audio::spectrum_on_nowait().store(enabled, std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1286,6 +1330,20 @@ mod rebuild_restore_tests {
     fn loaded_path_survives_for_restore() {
         with_temp_last_path("C:/music/test.flac", || {
             assert_eq!(last_loaded_path().as_deref(), Some("C:/music/test.flac"));
+        });
+    }
+
+    #[test]
+    fn on_file_renamed_only_updates_matching_loaded_path() {
+        with_temp_last_path("C:/Music/Old Name.flac", || {
+            // 非在播文件改名：不影响当前装载路径
+            super::on_file_renamed("C:/Music/Other.flac", "C:/Music/OtherNew.flac");
+            assert_eq!(last_loaded_path().as_deref(), Some("C:/Music/Old Name.flac"));
+            // 在播文件改名（Windows 大小写不敏感匹配）：同步为新路径
+            super::on_file_renamed("c:/music/old name.FLAC", "C:/Music/New Name.flac");
+            if cfg!(windows) {
+                assert_eq!(last_loaded_path().as_deref(), Some("C:/Music/New Name.flac"));
+            }
         });
     }
 

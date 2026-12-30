@@ -5,7 +5,10 @@
   "windows": [
     "main",
     "lyrics",
-    "mini"
+    "mini",
+    "music-login-netease",
+    "music-login-qqmusic",
+    "music-login-kugou"
   ],
   "permissions": [
     "core:default",

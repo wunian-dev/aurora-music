@@ -226,6 +226,10 @@ pub struct SearchResult {
     pub effective_quality: Option<Quality>,
     /// 是否发生了降级（requested != effective）
     pub downgraded: bool,
+    /// 不可下载或需要注意时的具体原因（后端按实测结果给出，如未登录/VIP权益受限/脚本未声明该平台；
+    /// 前端优先展示它，不再笼统把 QQ 标成「需登录」、把酷我/咪咕标成「未启用脚本」）。空串 = 无补充说明。
+    #[serde(default)]
+    pub note: String,
 }
 
 impl SearchResult {
@@ -244,6 +248,7 @@ impl SearchResult {
             requested_quality: Quality::Lossless,
             effective_quality: None,
             downgraded: false,
+            note: String::new(),
         }
     }
 

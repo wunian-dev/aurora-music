@@ -26,7 +26,8 @@ interface Props {
  * 歌曲信息编辑弹窗（逐首队列式）。
  *
  * 五个可改字段：歌名 / 歌手 / 专辑 / 封面（本地选图 + 裁切） / 歌词文件。
- * 🔴 只写用户改过的字段：未改动的字段传 `undefined`，后端不会动它。
+ * 🔴 2026-12-30 拍板全量回写口径：保存时始终回传弹窗当前的 title/artist/album，
+ * 后端写内嵌标签并把本地文件名对齐为「歌名.扩展名」（同名冲突不覆盖，失败完整回滚标签与文件名）。
  */
 export function SongInfoDialog({ open, queue, onClose, onDone }: Props) {
   /** 队列里的进度（当前第几首） */

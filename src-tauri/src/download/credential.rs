@@ -121,12 +121,16 @@ impl PlatformCredential {
         let who = if self.account.is_empty() {
             "已登录".to_string()
         } else {
-            // 账号只露头尾，中间打码
-            let a = &self.account;
-            if a.len() <= 4 {
-                a.clone()
+            // 账号只露头尾，中间打码。🔴 必须按 Unicode 字符切分，绝不能按字节切片
+            // （2026-12-30 事故：网易 account 用中文昵称，字节切片 &a[..2] 切在汉字中间直接 panic，
+            //  导致后台登录线程在写库前暴毙、不关窗不发事件）。
+            let chars: Vec<char> = self.account.chars().collect();
+            if chars.len() <= 4 {
+                self.account.clone()
             } else {
-                format!("{}***{}", &a[..2], &a[a.len() - 2..])
+                let head: String = chars.iter().take(2).collect();
+                let tail: String = chars[chars.len() - 2..].iter().collect();
+                format!("{head}***{tail}")
             }
         };
         format!("{who} · {} 项凭据", self.fields.len())
@@ -284,8 +288,18 @@ pub fn unlock_hint(platform: &str) -> String {
 /// 凭据存储：内存缓存 + 系统凭据管理器持久化。
 pub struct CredentialStore {
     cache: Mutex<HashMap<String, PlatformCredential>>,
+    /// 当凭据 JSON 超过 Windows 凭据管理器 2560 UTF-16 长度上限（或凭据库写入失败）时，
+    /// 回退写入用 Windows DPAPI 按当前用户加密的本地文件（持久跨重启，不弹窗）。
+    fallback_dir: Option<std::path::PathBuf>,
     /// 系统凭据库不可用时记下原因（例如 Linux 无 libsecret）
     vault_error: Mutex<String>,
+    /// 是否允许读写操作系统凭据管理器。
+    /// 🔴 单元测试必须为 false：2026-12-30 事故实证，测试用真实平台名 "netease" 调 save/clear，
+    /// 会把用户刚扫码写入的真实网易凭据从 Windows 凭据管理器里删掉，造成「重启后网易登录丢失」。
+    keyring_enabled: bool,
+    /// `load_all()` 在 `AppState::load` 中执行，早于 `logger::init`（此时直接 log 会被静默丢弃）。
+    /// 先把非敏感加载诊断缓存到这里，待 `logger::init` 完成后由 `flush_load_logs()` 统一落盘。
+    load_notes: Mutex<Vec<String>>,
 }
 
 impl Default for CredentialStore {
@@ -294,17 +308,165 @@ impl Default for CredentialStore {
     }
 }
 
+
+/// Windows DPAPI 用户级加密（CryptProtectData / CryptUnprotectData，UI_FORBIDDEN 绝不弹交互框）。
+/// 用于凭据超过系统凭据管理器 2560 字符上限时的本地持久加密兜底：仅当前 Windows 用户可解密。
+#[cfg(target_os = "windows")]
+mod dpapi {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            descr: *const u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *const c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            descr: *mut *mut u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const ENTROPY: &[u8] = b"aurora-music-credential-dpapi-v1";
+
+    fn to_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8] = b"0123456789abcdef";
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0xf) as usize] as char);
+        }
+        s
+    }
+
+    fn from_hex(s: &str) -> Option<Vec<u8>> {
+        let b = s.trim().as_bytes();
+        if b.len() % 2 != 0 { return None; }
+        let val = |c: u8| -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            }
+        };
+        let mut out = Vec::with_capacity(b.len() / 2);
+        for pair in b.chunks_exact(2) {
+            out.push((val(pair[0])? << 4) | val(pair[1])?);
+        }
+        Some(out)
+    }
+
+    pub fn protect_hex(plain: &str) -> Option<String> {
+        let in_bytes = plain.as_bytes();
+        let in_blob = DataBlob { cb_data: in_bytes.len() as u32, pb_data: in_bytes.as_ptr() as *mut u8 };
+        let ent_blob = DataBlob { cb_data: ENTROPY.len() as u32, pb_data: ENTROPY.as_ptr() as *mut u8 };
+        let mut out_blob = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob, std::ptr::null(), &ent_blob, std::ptr::null_mut(),
+                std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() || out_blob.cb_data == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }.to_vec();
+        unsafe { LocalFree(out_blob.pb_data as *mut c_void); }
+        Some(to_hex(&bytes))
+    }
+
+    pub fn unprotect_hex(hex_str: &str) -> Option<String> {
+        let raw = from_hex(hex_str)?;
+        if raw.is_empty() { return None; }
+        let in_blob = DataBlob { cb_data: raw.len() as u32, pb_data: raw.as_ptr() as *mut u8 };
+        let ent_blob = DataBlob { cb_data: ENTROPY.len() as u32, pb_data: ENTROPY.as_ptr() as *mut u8 };
+        let mut out_blob = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob, std::ptr::null_mut(), &ent_blob, std::ptr::null_mut(),
+                std::ptr::null_mut(), CRYPTPROTECT_UI_FORBIDDEN, &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }.to_vec();
+        unsafe { LocalFree(out_blob.pb_data as *mut c_void); }
+        String::from_utf8(bytes).ok()
+    }
+}
+
 impl CredentialStore {
     pub fn new() -> Self {
+        Self::new_with_dir(None)
+    }
+
+    pub fn new_with_dir(fallback_dir: Option<std::path::PathBuf>) -> Self {
+        Self::new_with_keyring(fallback_dir, true)
+    }
+
+    /// 显式指定是否启用系统凭据管理器。测试必须传 `false`（只走内存 + 临时目录 DPAPI 文件），绝不碰真实用户凭据。
+    pub fn new_with_keyring(fallback_dir: Option<std::path::PathBuf>, keyring_enabled: bool) -> Self {
         let store = Self {
             cache: Mutex::new(HashMap::new()),
             vault_error: Mutex::new(String::new()),
+            fallback_dir,
+            keyring_enabled,
+            load_notes: Mutex::new(Vec::new()),
         };
         store.load_all();
         store
     }
 
-    fn entry(platform: &str) -> Option<keyring::Entry> {
+    fn note_load(&self, msg: String) {
+        self.load_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg);
+    }
+
+    /// 日志初始化完成后调用：把启动阶段缓存的凭据恢复记录写入 aurora.log（只含平台名/项数/来源，绝不含 Cookie 值）。
+    pub fn flush_load_logs(&self) {
+        let notes: Vec<String> = std::mem::take(
+            &mut *self.load_notes.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        for n in notes {
+            crate::logger::log(&format!("[cred] {n}"));
+        }
+        let summary = ["netease", "kugou", "qqmusic"]
+            .iter()
+            .map(|p| format!("{p}={}", if self.get(p).is_some() { "已恢复" } else { "未登录" }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::logger::log(&format!("[cred] 启动凭据恢复汇总：{summary}"));
+    }
+
+    fn entry(&self, platform: &str) -> Option<keyring::Entry> {
+        if !self.keyring_enabled {
+            return None;
+        }
         match keyring::Entry::new(SERVICE, platform) {
             Ok(e) => Some(e),
             Err(e) => {
@@ -314,68 +476,175 @@ impl CredentialStore {
         }
     }
 
-    /// 启动时把已保存的凭据读进内存
-    fn load_all(&self) {
-        for platform in ["netease", "kugou", "qqmusic"] {
-            let Some(entry) = Self::entry(platform) else {
-                *self.vault_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                    "系统凭据管理器不可用，登录状态仅本次运行有效".into();
-                continue;
-            };
-            match entry.get_password() {
-                Ok(json) => match serde_json::from_str::<PlatformCredential>(&json) {
-                    Ok(cred) if !cred.is_empty() => {
-                        crate::logger::log(&format!(
-                            "[cred] 已载入 {platform} 凭据（{} 项）",
-                            cred.fields.len()
-                        ));
-                        self.cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(platform.to_string(), cred);
+    fn dpapi_path(&self, platform: &str) -> Option<std::path::PathBuf> {
+        self.fallback_dir.as_ref().map(|d| d.join(format!("{platform}.dpapi")))
+    }
+
+    fn write_dpapi_file(&self, platform: &str, json: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        if let Some(path) = self.dpapi_path(platform) {
+            match dpapi::protect_hex(json) {
+                Some(hex) => {
+                    if let Err(e) = crate::state::write_atomic(&path, hex.as_bytes()) {
+                        crate::logger::log(&format!("[cred] {platform} 写入 DPAPI 文件失败 {}: {e}", path.display()));
+                        return false;
                     }
-                    Ok(_) => {}
-                    Err(e) => crate::logger::log(&format!("[cred] {platform} 凭据解析失败: {e}")),
-                },
-                Err(keyring::Error::NoEntry) => {}
+                    return true;
+                }
+                None => {
+                    crate::logger::log(&format!("[cred] {platform} DPAPI 加密失败（CryptProtectData 返回错误）"));
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    /// 返回 Some(json) 表示读到了文件文本；文件不存在返回 None；文件存在但解密失败记录诊断到 `notes`。
+    fn read_dpapi_file(&self, platform: &str) -> Option<String> {
+        #[cfg(target_os = "windows")]
+        if let Some(path) = self.dpapi_path(platform) {
+            match std::fs::read_to_string(&path) {
+                Ok(txt) => {
+                    if let Some(json) = dpapi::unprotect_hex(&txt) {
+                        return Some(json);
+                    }
+                    self.note_load(format!("{platform} DPAPI 文件存在但解密失败（可能被其它用户/机器加密）：{}", path.display()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    crate::logger::log(&format!("[cred] 读取 {platform} 凭据失败: {e}"));
+                    self.note_load(format!("{platform} 读取 DPAPI 文件失败：{e}"));
+                }
+            }
+        }
+        None
+    }
+
+    fn delete_dpapi_file(&self, platform: &str) {
+        if let Some(path) = self.dpapi_path(platform) {
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    crate::logger::log(&format!("[cred] 删除 {platform} 旧 DPAPI 文件失败 {}: {e}", path.display()));
                 }
             }
         }
     }
 
-    /// 保存并缓存。写系统凭据库失败时**仍然缓存**（本次会话能用）。
+    /// 启动时把已保存的凭据读进内存（诊断写入 `load_notes`，待 `logger::init` 后由 `flush_load_logs` 落盘）
+    fn load_all(&self) {
+        for platform in ["netease", "kugou", "qqmusic"] {
+            let mut loaded = false;
+            if let Some(entry) = self.entry(platform) {
+                match entry.get_password() {
+                    Ok(json) => match serde_json::from_str::<PlatformCredential>(&json) {
+                        Ok(cred) if !cred.is_empty() => {
+                            self.note_load(format!(
+                                "已载入 {platform} 凭据（{} 项，来源：系统凭据库）",
+                                cred.fields.len()
+                            ));
+                            self.cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(platform.to_string(), cred);
+                            loaded = true;
+                        }
+                        Ok(_) => {
+                            self.note_load(format!("{platform} 系统凭据库中的凭据为空，忽略并尝试 DPAPI 兜底"));
+                        }
+                        Err(e) => {
+                            self.note_load(format!("{platform} 系统凭据库 JSON 解析失败（{e}），尝试 DPAPI 兜底"));
+                        }
+                    },
+                    Err(keyring::Error::NoEntry) => {}
+                    Err(e) => {
+                        self.note_load(format!("{platform} 读取系统凭据库失败（{e}），尝试 DPAPI 兜底"));
+                    }
+                }
+            }
+            if !loaded {
+                // 回退读取 DPAPI 加密文件（凭据超长或系统凭据库不可写时保存的那一份）
+                if let Some(json) = self.read_dpapi_file(platform) {
+                    match serde_json::from_str::<PlatformCredential>(&json) {
+                        Ok(cred) if !cred.is_empty() => {
+                            self.note_load(format!(
+                                "已载入 {platform} 凭据（{} 项，来源：DPAPI 加密文件）",
+                                cred.fields.len()
+                            ));
+                            self.cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(platform.to_string(), cred);
+                            loaded = true;
+                        }
+                        Ok(_) => self.note_load(format!("{platform} DPAPI 文件内凭据为空")),
+                        Err(e) => self.note_load(format!("{platform} DPAPI 文件 JSON 解析失败：{e}")),
+                    }
+                }
+            }
+            if !loaded {
+                self.note_load(format!("{platform} 无已保存凭据（系统凭据库与 DPAPI 均无有效记录）"));
+            }
+        }
+    }
+
+    /// 保存并缓存：优先系统凭据管理器；若超过 2560 字符上限或凭据库不可写，回退 DPAPI 加密文件（同样持久跨重启）。
+    /// 两侧互斥：本次写哪一侧成功，就清掉另一侧旧副本，防止启动时先读到旧数据。
     pub fn save(&self, cred: PlatformCredential) -> Result<(), String> {
         if cred.platform.trim().is_empty() {
             return Err("平台不能为空".into());
         }
         let platform = cred.platform.clone();
         let json = serde_json::to_string(&cred).map_err(|e| e.to_string())?;
+        let utf16_len = json.encode_utf16().count();
+        let fits_keyring = utf16_len <= 2400;
 
-        let mut vault_ok = true;
-        match Self::entry(&platform) {
-            Some(entry) => {
-                if let Err(e) = entry.set_password(&json) {
-                    vault_ok = false;
-                    crate::logger::log(&format!("[cred] 写入凭据库失败 {platform}: {e}"));
+        let mut keyring_ok = false;
+        if fits_keyring {
+            if let Some(entry) = self.entry(&platform) {
+                match entry.set_password(&json) {
+                    Ok(()) => keyring_ok = true,
+                    Err(e) => crate::logger::log(&format!("[cred] 写入系统凭据库失败 {platform}: {e}")),
                 }
             }
-            None => vault_ok = false,
+        } else {
+            crate::logger::log(&format!("[cred] {platform} 凭据长度 {utf16_len} 字符超过系统凭据库 2560 上限，转用 DPAPI 加密文件持久保存"));
         }
+
+        if keyring_ok {
+            self.delete_dpapi_file(&platform);
+            crate::logger::log(&format!(
+                "[cred] {platform} 凭据已持久化到系统凭据管理器（JSON {utf16_len} 字符，{} 项字段）",
+                cred.fields.len()
+            ));
+        } else {
+            // 清掉可能存在的旧 keyring 短凭据，避免下次启动读旧值
+            if let Some(entry) = self.entry(&platform) {
+                let _ = entry.delete_credential();
+            }
+        }
+        let file_ok = if keyring_ok { false } else { self.write_dpapi_file(&platform, &json) };
+        if file_ok {
+            crate::logger::log(&format!(
+                "[cred] {platform} 凭据已持久化到 DPAPI 加密文件（JSON {utf16_len} 字符，{} 项字段）",
+                cred.fields.len()
+            ));
+        }
+        let persisted = keyring_ok || file_ok;
 
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(platform.clone(), cred);
 
-        if vault_ok {
+        if persisted {
             *self.vault_error.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
             Ok(())
         } else {
+            crate::logger::log(&format!(
+                "[cred] ⚠ {platform} 凭据持久化失败（keyring_ok={keyring_ok}, dpapi_ok={file_ok}），仅当前运行内存有效，重启后需重新登录"
+            ));
             *self.vault_error.lock().unwrap_or_else(|e| e.into_inner()) =
                 "系统凭据管理器不可用，本次登录仅当前运行有效".into();
-            // 不返回 Err：内存里已经可用，让功能先跑起来
             Ok(())
         }
     }
@@ -385,12 +654,14 @@ impl CredentialStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(platform);
-        if let Some(entry) = Self::entry(platform) {
+        self.delete_dpapi_file(platform);
+        if let Some(entry) = self.entry(platform) {
             match entry.delete_credential() {
                 Ok(_) | Err(keyring::Error::NoEntry) => {}
                 Err(e) => crate::logger::log(&format!("[cred] 删除 {platform} 凭据失败: {e}")),
             }
         }
+        crate::logger::log(&format!("[cred] 已清除 {platform} 已保存凭据"));
     }
 
     pub fn get(&self, platform: &str) -> Option<PlatformCredential> {
@@ -471,8 +742,65 @@ mod tests {
     fn summary_masks_account() {
         let mut c = PlatformCredential::new("qqmusic").with("uin", "1");
         c.account = "123456789".into();
+        // 中文/emoji 昵称脱敏按字符切分绝不 panic（2026-12-30 回归测试）
+        let base = PlatformCredential::new("netease").with("MUSIC_U", "tokenvalue123");
+        let mut cn = base.clone();
+        cn.account = "小明同学呀".to_string();
+        assert!(cn.masked_summary().starts_with("小明***学呀"), "got: {}", cn.masked_summary());
+        let mut short = base.clone();
+        short.account = "阿乐".to_string();
+        assert!(short.masked_summary().starts_with("阿乐 ·"), "got: {}", short.masked_summary());
+        let mut emoji = base.clone();
+        emoji.account = "🎵音乐爱好者🎵".to_string();
+        assert!(emoji.masked_summary().starts_with("🎵音***者🎵"), "got: {}", emoji.masked_summary());
         assert!(c.masked_summary().contains("12"));
         assert!(!c.masked_summary().contains("3456789"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn oversized_credential_persists_via_dpapi_fallback_and_clears_cleanly() {
+        let dir = std::env::temp_dir().join(format!("aurora_dpapi_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 🔴 必须 keyring_enabled=false：严禁测试触碰真实 Windows 凭据管理器里的用户网易凭据！
+        let store = CredentialStore::new_with_keyring(Some(dir.clone()), false);
+        assert!(!store.keyring_enabled, "测试凭据库必须禁用系统凭据管理器");
+        assert!(store.entry("netease").is_none(), "测试模式下 entry() 不得返回真实 keyring 句柄");
+        let big_val = "x".repeat(4000);
+        let mut cred = PlatformCredential::new("netease").with("cookie", format!("MUSIC_U={big_val}"));
+        cred.account = "长凭据测试".into();
+        store.save(cred.clone()).unwrap();
+
+        assert_eq!(store.get("netease").map(|c| c.get("cookie").unwrap().to_string()), Some(format!("MUSIC_U={big_val}")));
+        assert!(store.vault_error.lock().unwrap().is_empty(), "DPAPI 持久化成功不应报「仅当前运行有效」黄条");
+        assert!(dir.join("netease.dpapi").is_file(), "应写入 DPAPI 加密文件");
+        let raw_file = std::fs::read_to_string(dir.join("netease.dpapi")).unwrap();
+        assert!(!raw_file.contains("MUSIC_U="), "落盘文件必须是密文，不得明文包含 Cookie");
+
+        // 模拟重启新建实例读回
+        let store2 = CredentialStore::new_with_keyring(Some(dir.clone()), false);
+        assert_eq!(store2.get("netease").and_then(|c| c.get("cookie").map(|s| s.len())), Some(format!("MUSIC_U={big_val}").len()));
+
+        store2.clear("netease");
+        assert!(!dir.join("netease.dpapi").exists(), "退出登录必须清理 DPAPI 文件");
+        assert!(store2.get("netease").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_store_never_reads_or_writes_os_keyring() {
+        // 隔离模式下即使内存保存/清除真实平台名，也绝不触碰操作系统凭据库，也不报 vault_error 之外的假持久化。
+        let store = CredentialStore::new_with_keyring(None, false);
+        for p in ["netease", "kugou", "qqmusic"] {
+            assert!(store.entry(p).is_none());
+        }
+        // 无 keyring 且无 fallback_dir 时：如实标 vault_error（仅内存有效），不谎称已持久化
+        store.save(PlatformCredential::new("netease").with("MUSIC_U", "unit-test-only-not-saved")).unwrap();
+        assert_eq!(store.get("netease").and_then(|c| c.get("MUSIC_U").map(str::to_string)).as_deref(), Some("unit-test-only-not-saved"));
+        assert!(!store.vault_error.lock().unwrap().is_empty());
+        store.clear("netease");
+        assert!(store.get("netease").is_none());
     }
 
     #[test]

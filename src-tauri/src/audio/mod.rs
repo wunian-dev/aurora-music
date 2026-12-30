@@ -27,6 +27,7 @@ static DYN_GLOBAL: std::sync::OnceLock<Arc<dynamics::DynamicsParams>> =
     std::sync::OnceLock::new();
 static FLAGS_GLOBAL: std::sync::OnceLock<Arc<output::CallbackFlags>> =
     std::sync::OnceLock::new();
+static SPECTRUM_ON_GLOBAL: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
 
 fn publish_eq_and_dyn(eq: Arc<EqShared>, dyn_params: Arc<dynamics::DynamicsParams>) {
     let _ = EQ_GLOBAL.set(eq);
@@ -46,6 +47,20 @@ pub fn dynamics_nowait() -> Option<&'static Arc<dynamics::DynamicsParams>> {
 /// 无锁拿输出回调标志（供 `native_pause` 立即硬静音，完全不等引擎锁）
 pub fn flags_nowait() -> Option<&'static Arc<output::CallbackFlags>> {
     FLAGS_GLOBAL.get()
+}
+
+/// 全局共享的频谱 FFT 开关（所有 Engine 实例、解码线程与 `native_set_spectrum` 共用一个 Arc）。
+///
+/// 2026-12-30 根因修复：旧实现 `native_set_spectrum` 用 `spawn_blocking` 抢 `engine()` Mutex 写
+/// `e.spectrum_on`，并发 IPC 之间无执行顺序保证——背靠背的 true→false→true 若 false 最后拿锁，
+/// 后端会永久停在 false（有声音但频谱不动）。改成全局唯一 Arc + 同步命令直接原子写，彻底消除乱序。
+pub fn spectrum_on_nowait() -> &'static Arc<AtomicBool> {
+    SPECTRUM_ON_GLOBAL.get_or_init(|| Arc::new(AtomicBool::new(true)))
+}
+
+/// 取全局频谱开关的 Arc 克隆（Engine 初始化时用它，保证与全局存储指向同一块内存）
+pub fn spectrum_on_global() -> Arc<AtomicBool> {
+    spectrum_on_nowait().clone()
 }
 
 /// 引擎：持有两条线程和它们之间的缓冲
@@ -119,7 +134,8 @@ impl Engine {
             output: None,
             eq,
             dyn_params,
-            spectrum_on: Arc::new(AtomicBool::new(true)),
+            // 与全局 spectrum_on_nowait() 共享同一个 Arc：Engine 重建/替换也不丢失当前开关状态
+            spectrum_on: spectrum_on_global(),
             last_requested_rate: AtomicU32::new(0),
             last_source_rate: AtomicU32::new(0),
             want_exclusive: AtomicBool::new(false),
@@ -488,6 +504,20 @@ pub fn pick_output_rate(source_rate: u32, match_source: bool, device_preferred: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectrum_on_is_shared_global_and_engine_uses_same_arc() {
+        let global = spectrum_on_nowait();
+        let prev = global.load(Ordering::Relaxed);
+        let e1 = Engine::new();
+        global.store(false, Ordering::Relaxed);
+        assert!(!e1.spectrum_on.load(Ordering::Relaxed), "Engine 必须与全局开关共享同一 Arc");
+        let e2 = Engine::new();
+        assert!(!e2.spectrum_on.load(Ordering::Relaxed), "新建 Engine 不得把全局频谱开关重置回 true");
+        global.store(true, Ordering::Relaxed);
+        assert!(e1.spectrum_on.load(Ordering::Relaxed) && e2.spectrum_on.load(Ordering::Relaxed));
+        global.store(prev, Ordering::Relaxed);
+    }
 
     #[test]
     fn output_rate_follows_source_only_when_asked() {

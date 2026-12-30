@@ -33,18 +33,30 @@ function ensureInstalled() {
   window.addEventListener("keydown", onKey, { capture: true });
 }
 
+/**
+ * 命令式压栈（非 React 组件管理的临时浮层用，例如开场预览幕布）。
+ * 返回释放函数；重复调用释放安全（幂等）。
+ */
+export function pushEscLayer(onClose: () => void): () => void {
+  ensureInstalled();
+  const closeRef = { current: onClose };
+  const layer: EscLayer = { id: Symbol("esc-layer"), close: () => closeRef.current() };
+  stack.push(layer);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const i = stack.indexOf(layer);
+    if (i >= 0) stack.splice(i, 1);
+  };
+}
+
 /** 组件 hook：open 变 true 时把本层压栈（排到当前已开浮层之上），关闭时出栈 */
 export function useEscLayer(open: boolean, onClose: () => void) {
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
     if (!open) return;
-    ensureInstalled();
-    const layer: EscLayer = { id: Symbol("esc-layer"), close: () => closeRef.current() };
-    stack.push(layer);
-    return () => {
-      const i = stack.indexOf(layer);
-      if (i >= 0) stack.splice(i, 1);
-    };
+    return pushEscLayer(() => closeRef.current());
   }, [open]);
 }

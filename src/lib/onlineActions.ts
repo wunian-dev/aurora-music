@@ -5,17 +5,10 @@
  * 保证两处预检、入列、起播、降级提示与失败提示行为完全一致，不维护两套分叉代码。
  */
 import { api } from "@/lib/api";
-import type { SearchResult } from "@/lib/types";
+import type { DownloadTask, SearchResult } from "@/lib/types";
 import { useApp } from "@/store/app";
 import { usePlayer } from "@/store/player";
 import { toast } from "@/store/toast";
-
-const QUALITY_LABEL: Record<string, string> = {
-  master: "超清母带",
-  lossless: "无损",
-  high: "高品质",
-  standard: "标准",
-};
 
 /** 全局共享在线听代次：无论从哪个入口连点，旧请求完成后都不能覆盖后点的歌 */
 let onlineListenSeq = 0;
@@ -24,22 +17,61 @@ let onlineListenSeq = 0;
  * 加入下载队列（不切换界面 tab —— 是否跳「下载队列」页由调用方决定）。
  * 返回是否入队成功。走既有 `resolve_track` → `download_enqueue` 链路。
  */
+const NON_TERMINAL_STATES = new Set([
+  "queued",
+  "preprocess",
+  "downloading",
+  "postprocess",
+  "retrying",
+  "paused",
+]);
+
+/** 查询某平台曲目是否已有「仍在途（非终态）」的下载任务；已完成/失败/取消/已跳过不算在途（可重新下载补全）。 */
+export async function findInFlightDownload(
+  platform: string,
+  songId: string
+): Promise<DownloadTask | undefined> {
+  const res = await api.downloadList().catch(() => null);
+  const list: DownloadTask[] = res ? res[0] : [];
+  return list.find(
+    (t) => t.song.platform === platform && t.song.songId === songId && NON_TERMINAL_STATES.has(t.state)
+  );
+}
+
+const TASK_STATE_LABEL: Record<string, string> = {
+  queued: "排队中",
+  preprocess: "解析中",
+  downloading: "下载中",
+  postprocess: "写入标签",
+  retrying: "等待重试",
+  paused: "已暂停",
+};
+
+export function inFlightLabel(t: import("./types").DownloadTask): string {
+  return TASK_STATE_LABEL[t.state] ?? t.message ?? "队列中";
+}
+
 export async function enqueueOnlineResult(r: SearchResult): Promise<boolean> {
   try {
-    const song = await api.resolveTrack(r.sourceId, r.trackId, r.requestedQuality, {
-      name: r.title,
+    // 已在途任务直接告知当前状态，省去一次联网 resolveTrack，也不弹误导性的「已加入队列」
+    const inflight = await findInFlightDownload(r.sourceId, r.trackId);
+    if (inflight) {
+      toast.info(`该曲目已在下载队列中（${inFlightLabel(inflight)}）：${r.title}`);
+      return true;
+    }
+    // 懒解析入队：不预先联网取限时直链，毫秒级进入队列，由后端 Worker 轮到时现场取最新直链并下载。
+    // 若发生音质降级，完成入库 toast 会显示最终实际音质（第一批已写回 actualQuality）。
+    await api.downloadEnqueueByRef({
+      sourceId: r.sourceId,
+      trackId: r.trackId,
+      title: r.title,
       artist: r.artist,
       album: r.album,
       durationSecs: r.durationSecs,
       coverUrl: r.coverUrl,
+      preferred: r.requestedQuality,
     });
-    await api.downloadEnqueue(song);
-    const actual = song.availableQuality;
-    toast.info(
-      actual && actual !== r.requestedQuality
-        ? `已加入队列：${song.name}（${QUALITY_LABEL[r.requestedQuality] ?? r.requestedQuality}不可用，将下载${QUALITY_LABEL[actual] ?? actual}）`
-        : `已加入队列：${song.name}`
-    );
+    toast.info(`已加入下载队列：${r.title}`);
     return true;
   } catch (e) {
     toast.error(`加入队列失败：${e}`);

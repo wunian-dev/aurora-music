@@ -39,7 +39,8 @@ pub fn ua_pc() -> String {
 /// 下载/抓取用的 UA：传了 stream.ua 就用它（自定义音源脚本可指定），否则走全局 UA_PC。
 pub fn effective_ua(custom: &str) -> String {
     if custom.trim().is_empty() {
-        UA_PC.to_string()
+        // 与 client() 默认请求头一致走规则热更 UA（规则缺失时 ua_pc() 内部回退常量 UA_PC）
+        ua_pc()
     } else {
         custom.to_string()
     }
@@ -77,14 +78,58 @@ impl NetError {
     }
 }
 
+/// 全局共享的 API / 解析用 Client 池（源码实证：reqwest blocking 每次 build 都会 spawn 一条独立
+/// Tokio 事件循环线程与独立连接池，频繁新建既丢 Keep-Alive 又浪费线程；Client::clone 仅增 Arc 引用计数）。
+static SHARED_API_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+/// 音频流下载专用共享池：连接 10s 超时 + **单次 read 空闲 20s 超时**（无整段下载时长上限，
+/// 慢网大无损持续有数据就能一直下完；半开/断流 20s 即解脱重试，暂停/取消响应也不再卡满 60s）。
+static SHARED_DL_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+/// 封面小文件专用共享池（8s 超时 / 5s 连接）。
+static SHARED_COVER_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+
+/// API / 解析 / 刷新链接共享客户端（复用底层连接池与 runtime 线程，返回轻量 Arc clone）。
 pub fn client() -> Result<Client, NetError> {
+    if let Some(c) = SHARED_API_CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = build_client(60, 10, 16)?;
+    Ok(SHARED_API_CLIENT.get_or_init(|| c.clone()).clone())
+}
+
+/// 音频流传输专用共享客户端（读空闲超时 20s，无整段总时长限制，跨任务复用 TCP Keep-Alive）。
+pub fn download_client() -> Result<Client, NetError> {
+    if let Some(c) = SHARED_DL_CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = build_client(20, 10, 8)?;
+    Ok(SHARED_DL_CLIENT.get_or_init(|| c.clone()).clone())
+}
+
+/// 封面拉取共享客户端（8s 短超时）。
+pub fn cover_client() -> Result<Client, NetError> {
+    if let Some(c) = SHARED_COVER_CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = build_client(8, 5, 8)?;
+    Ok(SHARED_COVER_CLIENT.get_or_init(|| c.clone()).clone())
+}
+
+fn build_client(read_timeout_secs: u64, connect_secs: u64, pool_per_host: usize) -> Result<Client, NetError> {
     Client::builder()
-        .timeout(Duration::from_secs(60))
-        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(read_timeout_secs.max(1)))
+        .connect_timeout(Duration::from_secs(connect_secs.max(1)))
+        .pool_max_idle_per_host(pool_per_host)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .user_agent(ua_pc())
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .map_err(|e| NetError::Transient(format!("网络客户端初始化失败: {e}")))
+}
+
+/// 自定义超时的 HTTP 客户端（非共享池，留给有特殊超时配置的独立场景）。
+#[allow(dead_code)]
+pub fn client_with_timeout(timeout_secs: u64, connect_secs: u64) -> Result<Client, NetError> {
+    build_client(timeout_secs, connect_secs, 8)
 }
 
 fn classify(status: StatusCode) -> Option<NetError> {
@@ -423,6 +468,59 @@ mod tests {
             .expect("重下应成功");
         assert!(!out.resumed);
         assert_eq!(std::fs::read(&tmp).unwrap(), b"0123456789");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_client_reads_idle_timeout_not_total_duration() {
+        use std::io::Write;
+        // 本地服务：先发头，再分 4 段每隔 350ms 吐 512 字节（总耗时 ~1.4s 远超单块间隔，但持续有数据）
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let body_len = 512 * 4;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                for i in 0..4 {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    let chunk = vec![(b'a' + i) as u8; 512];
+                    if stream.write_all(&chunk).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let dl_client = download_client().expect("共享下载连接池可用");
+        let dir = std::env::temp_dir().join(format!("aurora_dl_pool_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp = dir.join("slow.part");
+        let t0 = std::time::Instant::now();
+        let out = download_to_file_with_ua(
+            &dl_client,
+            &format!("http://{addr}/slow.bin"),
+            "",
+            "",
+            &tmp,
+            |_, _| {},
+            || false,
+        )
+        .expect("持续有数据的慢速流不应被总超时掐断");
+        assert_eq!(out.bytes, 2048);
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(1300), "应确实跨过了多段慢速供流");
+        assert_eq!(std::fs::read(&tmp).unwrap().len(), 2048);
+        // 再次取 download_client / client / cover_client 均成功（共享池复用）
+        assert!(download_client().is_ok() && client().is_ok() && cover_client().is_ok());
+        assert!(!effective_ua("").is_empty());
+        assert_eq!(effective_ua("Custom/1.0"), "Custom/1.0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

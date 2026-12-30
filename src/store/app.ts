@@ -53,6 +53,8 @@ interface AppState {
 let initPromise: Promise<void> | null = null;
 let snapshotReqSeq = 0;
 let lastHealthKeys: string[] = [];
+let healthPingTimer: ReturnType<typeof setTimeout> | null = null;
+let initialQueueSet = false;
 
 function collectHealthKeys(dims: HealthDimension[]): string[] {
   const keys: string[] = [];
@@ -111,7 +113,7 @@ function runAppInit(
 
       const lastId = String(snap.settings.lastSongId ?? "");
       const lastPos = Number(snap.settings.lastPosition ?? 0) || 0;
-      if (lastId) await usePlayer.getState().prepare(lastId, lastPos);
+      if (lastId) await usePlayer.getState().prepare(lastId, lastPos, snap.songs);
 
       void (async () => {
         set({ busy: "正在同步音乐文件夹…" });
@@ -155,6 +157,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
   applySnapshot(snap) {
     const player = usePlayer.getState();
+    const prevSong = player.playingSong;
     const currentSongId = player.current()?.id;
     set({
       songs: snap.songs,
@@ -162,27 +165,58 @@ export const useApp = create<AppState>((set, get) => ({
       currentId: snap.currentId,
       dataDir: snap.dataDir,
     });
-    player.setQueue(get().songsOf(snap.currentId), snap.currentId, currentSongId);
+    // 浏览歌单与播放队列解耦（2026-12-30）：
+    // - 首次快照：建立初始播放队列；
+    // - 播放来源正是当前浏览的歌单（queueSourceId === currentId）：歌单内增删/排序同步进播放队列；
+    // - 否则（只是切去浏览别的歌单，或播放上下文来自另一个歌单）：绝不动 player.queue！
+    const viewList = get().songsOf(snap.currentId);
+    if (!initialQueueSet) {
+      initialQueueSet = true;
+      player.setQueue(viewList, snap.currentId, currentSongId);
+    } else if (player.queueSourceId === snap.currentId) {
+      player.setQueue(viewList, snap.currentId, currentSongId);
+    }
+    // 把在播快照与队列内同 id 条目同步为曲库最新对象（改名/改标签/补全后 filepath、title、lrcPath 不滞留旧值），
+    // 仅在歌词路径变化时重读歌词；不重新装载引擎、不改变 index 与播放状态。
+    const ps = usePlayer.getState();
+    const activeId = ps.playingId || prevSong?.id || "";
+    if (activeId) {
+      const fresh = snap.songs.find((s) => s.id === activeId);
+      if (fresh) {
+        const patch: Partial<ReturnType<typeof usePlayer.getState>> = {};
+        if (ps.playingSong?.id === fresh.id) patch.playingSong = fresh;
+        if (ps.queue.some((q) => q.id === fresh.id)) {
+          patch.queue = ps.queue.map((q) => (q.id === fresh.id ? fresh : q));
+        }
+        if (patch.playingSong || patch.queue) usePlayer.setState(patch);
+        if (prevSong && prevSong.id === fresh.id && prevSong.lrcPath !== fresh.lrcPath) {
+          const p = usePlayer.getState();
+          if (fresh.lrcPath) void p.reloadLyricsFor(fresh.id, fresh.lrcPath).catch(() => {});
+          else void p.reloadLyrics(fresh).catch(() => {});
+        }
+      }
+    }
   },
 
   async refreshHealthPing() {
     // 🔴 静默：失败只记控制台，不弹 toast。
-    //    体检是"额外提示"，不该在启动时因为一个扫描失败就打扰用户。
-    //    用 setTimeout 让出一帧，避免和首屏渲染抢时间。
-    try {
-      const res = await api.healthScan();
-      // 只统计"真正需要处理"的维度。
-      // `quality`（低码率/假无损）只提示不改文件，也算需要处理；
-      // 但 `naming` 这类用户可能故意保留的，先一并计入 —— 红点只是入口提示，
-      // 点进去能看到具体是什么。
-      get().syncHealthIssues(res.dims);
-      const total = res.dims.reduce((n, d) => n + d.count, 0);
-      if (total > 0) {
-        console.log(`[health] 启动体检发现 ${total} 个待处理项`);
-      }
-    } catch (e) {
-      console.warn("[health] 启动体检失败（保留当前红点状态）", e);
-    }
+    // 防抖合并：library-changed 连续触发时合并为一次全库体检，避免每次入库/写标签都立刻扫盘。
+    if (healthPingTimer) clearTimeout(healthPingTimer);
+    healthPingTimer = setTimeout(() => {
+      healthPingTimer = null;
+      void (async () => {
+        try {
+          const res = await api.healthScan();
+          get().syncHealthIssues(res.dims);
+          const total = res.dims.reduce((n, d) => n + d.count, 0);
+          if (total > 0) {
+            console.log(`[health] 后台体检发现 ${total} 个待处理项`);
+          }
+        } catch (e) {
+          console.warn("[health] 后台体检失败（保留当前红点状态）", e);
+        }
+      })();
+    }, 1200);
   },
 
   /** 红点口径：存在未被「忽略本次提醒」的条目（按条目 id 差集判断，修好+新增同数也会亮） */

@@ -48,7 +48,7 @@ fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 /// 校验 URL 是 http/https 且主机（含 DNS 解析结果）不指向本机或内网。
-fn ensure_public_url(url_str: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn ensure_public_url(url_str: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(url_str).map_err(|e| format!("URL 非法: {e}"))?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err("只支持 http/https 链接".into());

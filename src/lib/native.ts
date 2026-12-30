@@ -67,7 +67,16 @@ class NativeEngine {
   private windowActive = true;
   private activityListeners = new Set<(active: boolean) => void>();
   private spectrumLifecycleBound = false;
-  private spectrumEnabledBackend: boolean | null = null;
+  /** 后端最近一次「确认写成功」的开关值（非乐观缓存：只有 IPC resolve 后才更新；失败/未知为 null） */
+  private spectrumConfirmedBackend: boolean | null = null;
+  /** 当前期望同步给后端的开关值（由 syncSpectrumPower 每次重算） */
+  private spectrumDesired = false;
+  /** 在途同步链（同一时刻最多一条 nativeSetSpectrum IPC 在跑，完成后自动收敛到最新 desired） */
+  private spectrumInFlight = false;
+  /** 失败重试定时器（800ms 后自动重试，不等用户切窗口） */
+  private spectrumRetryTimer = 0;
+  /** 上次成功写入后端的时间戳，供 5s 兜底校对节流 */
+  private spectrumLastSyncAt = 0;
   private visibilityTimer = 0;
   private unlistenResize: UnlistenFn | null = null;
   /** 最近一次 start 的参数，重建时复用 */
@@ -566,6 +575,9 @@ class NativeEngine {
       min = false;
     }
     this.applyWindowActive(docVisible && !min);
+    // 兜底校对：即使 windowActive 未翻转（applyWindowActive 提前 return），也调一次
+    // syncSpectrumPower（内部有 5s 间隔节流，不会每次都发 IPC），保证任何意外失同步都能自愈。
+    this.syncSpectrumPower();
   }
 
   private applyWindowActive(active: boolean) {
@@ -602,20 +614,69 @@ class NativeEngine {
       this.spectrumTimer = 0;
       this.pendingSpectrum = [];
     }
-    if (
-      want !== this.spectrumEnabledBackend &&
-      typeof api.nativeSetSpectrum === "function"
-    ) {
-      this.spectrumEnabledBackend = want;
-      try {
-        void api.nativeSetSpectrum(want).catch(() => {
-          // 失败后清空缓存标记，下次状态变化或订阅变化时会重试
-          this.spectrumEnabledBackend = null;
-        });
-      } catch {
-        this.spectrumEnabledBackend = null;
-      }
+    this.spectrumDesired = want;
+    this.kickSpectrumSync();
+  }
+
+  /**
+   * 把 `spectrumDesired` 收敛同步到后端（2026-12-30 方案 A 前端加固）。
+   *
+   * 配合后端「同步命令 + 全局无锁原子写」，这里再做三层前端保险：
+   *   ① 确认值缓存：只有 IPC resolve 后才把 `spectrumConfirmedBackend` 更新为已发送值，
+   *      绝不「发出去就当成已生效」（旧实现乐观置缓存正是永久失同步的温床）。
+   *   ② 单在途 + 自动收敛：同一时刻最多一条 IPC 在途；在途期间 desired 若又翻转，
+   *      完成后 .finally 里发现与确认值不同会立即补发最新值，不会丢最后一次变更。
+   *   ③ 失败自动重试 + 5 秒兜底校对：失败后 800ms 定时重试；正常态每 5s 由
+   *      refreshWindowActive 驱动一次兜底重写，即使外部因素改动了后端状态也能自愈。
+   */
+  private kickSpectrumSync() {
+    if (typeof api.nativeSetSpectrum !== "function") return;
+    // 已有在途请求：无需重复发，完成后 finally 会自动检查 desired 是否已变
+    if (this.spectrumInFlight) return;
+
+    const want = this.spectrumDesired;
+    const mismatch = this.spectrumConfirmedBackend !== want;
+    const stale =
+      this.spectrumLastSyncAt > 0 &&
+      Date.now() - this.spectrumLastSyncAt >= 5000 &&
+      !this.spectrumRetryTimer;
+    if (!mismatch && !stale) return;
+
+    // 立即发送时取消待执行的重试定时器（本条就是重试/同步）
+    if (this.spectrumRetryTimer) {
+      window.clearTimeout(this.spectrumRetryTimer);
+      this.spectrumRetryTimer = 0;
     }
+
+    this.spectrumInFlight = true;
+    let p: Promise<void>;
+    try {
+      p = Promise.resolve(api.nativeSetSpectrum(want));
+    } catch {
+      p = Promise.reject(new Error("nativeSetSpectrum threw"));
+    }
+    void p
+      .then(() => {
+        this.spectrumConfirmedBackend = want;
+        this.spectrumLastSyncAt = Date.now();
+      })
+      .catch(() => {
+        // 失败：确认值置 null，并挂 800ms 自动重试（不立即在 finally 里死循环重发）
+        this.spectrumConfirmedBackend = null;
+        if (!this.spectrumRetryTimer) {
+          this.spectrumRetryTimer = window.setTimeout(() => {
+            this.spectrumRetryTimer = 0;
+            this.kickSpectrumSync();
+          }, 800);
+        }
+      })
+      .finally(() => {
+        this.spectrumInFlight = false;
+        // 发送期间 desired 又变了 → 立即补发最新值（失败重试场景因已有 retryTimer 守卫不会在此狂刷）
+        if (this.spectrumConfirmedBackend !== this.spectrumDesired && !this.spectrumRetryTimer) {
+          this.kickSpectrumSync();
+        }
+      });
   }
 
   onTick(cb: TickListener) {
@@ -666,8 +727,14 @@ class NativeEngine {
     });
   }
 
+  /** 引擎当前实际装载（最后一次成功投递）的文件路径；用于核对「界面当前曲目 == 引擎装载曲目」 */
+  getLoadedPath(): string | null {
+    return this.lastPath;
+  }
+
   /** 装载并立即起播（一次 IPC，按 LoadAndPlay） */
   playFile(path: string) {
+    const prevPath = this.lastPath;
     this.lastPath = path;
     this.lastKnownPlaying = true;
     // 🔴 切歌 = 全新曲目，位置状态必须清零。
@@ -688,6 +755,8 @@ class NativeEngine {
       },
       (e) => {
       this.lastKnownPlaying = false;
+      // 起播失败回滚 lastPath：避免看门狗后续 rebuild 按失败的不存在路径去重开文件
+      this.lastPath = prevPath;
       if (isEngineNotReady(e)) {
         // 🔴 这里不能只 return —— playIndex 会以为装载成功，
         //    store 里 playing 保持 true，界面显示"在播"但引擎是空的
@@ -845,6 +914,11 @@ class NativeEngine {
     this.spectrumTimer = 0;
     window.clearInterval(this.watchdogTimer);
     window.clearInterval(this.visibilityTimer);
+    if (this.spectrumRetryTimer) {
+      window.clearTimeout(this.spectrumRetryTimer);
+      this.spectrumRetryTimer = 0;
+    }
+    this.spectrumInFlight = false;
     this.spectrumLifecycleBound = false;
     this.unlistenResize?.();
     this.unlistenResize = null;
@@ -856,4 +930,21 @@ class NativeEngine {
   }
 }
 
-export const native = new NativeEngine();
+/**
+ * HMR 安全单例：dev 下本模块热更新时复用同一个 NativeEngine 实例（保留订阅者、
+ * 播放状态与在跑定时器，只把原型切到新类实现），避免 HMR 产生第二个实例同时轮询
+ * nativePosition / nativeEnded 或重复发频谱开关。
+ */
+export const native: NativeEngine = (() => {
+  const hot = (import.meta as unknown as {
+    hot?: { data: Record<string, unknown> };
+  }).hot;
+  const prev = hot?.data?.nativeInstance as NativeEngine | undefined;
+  if (prev) {
+    Object.setPrototypeOf(prev, NativeEngine.prototype);
+    return prev;
+  }
+  const inst = new NativeEngine();
+  if (hot?.data) hot.data.nativeInstance = inst;
+  return inst;
+})();

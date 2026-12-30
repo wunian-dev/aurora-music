@@ -89,6 +89,10 @@ pub fn request_quit(app: &AppHandle, reason: &str) {
     silence_immediately();
     destroy_lyrics_window(app);
     stop_audio_best_effort();
+    // 退出前把下载队列最新状态（含最后几秒的进度）原子落盘
+    if let Some(st) = app.try_state::<crate::state::AppState>() {
+        st.downloads.persist_now();
+    }
 
     // 优雅请求：Tauri 会收敛到 RunEvent::Exit。
     app.exit(0);

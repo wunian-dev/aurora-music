@@ -1,11 +1,12 @@
 import appIcon from "@/assets/app-icon.png";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { emit, listen } from "@tauri-apps/api/event";
-import { Minus, Square, X } from "lucide-react";
+import { Minus, Scaling, Square, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useApp } from "@/store/app";
 import { usePlayer } from "@/store/player";
 import { useSettings } from "@/store/settings";
+import { toast } from "@/store/toast";
 import { useUpdateCache } from "@/store/updateCache";
 import { api } from "@/lib/api";
 import type { UpdateCheck } from "@/lib/types";
@@ -122,6 +123,16 @@ export function TitleBar() {
   }, []);
 
   const win = () => getCurrentWindow();
+
+  /** 一键恢复默认窗口尺寸（1490×960 居中并写回尺寸记忆，最大化状态也能一键还原） */
+  const resetWindowSize = async () => {
+    try {
+      await api.resetMainWindowSize();
+    } catch (e) {
+      console.warn("[TitleBar] 恢复默认窗口尺寸失败", e);
+      toast.error(`恢复默认窗口尺寸失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
 
   return (
     <header
@@ -278,6 +289,14 @@ export function TitleBar() {
       </div>
 
       <div className="flex items-center gap-1">
+        <button
+          className="titlebar-btn"
+          onClick={() => void resetWindowSize()}
+          title="恢复默认窗口尺寸（1490×960）"
+          aria-label="恢复默认窗口尺寸"
+        >
+          <Scaling size={13.5} strokeWidth={2.2} />
+        </button>
         <button className="titlebar-btn" onClick={() => void win().minimize()} title="最小化">
           <Minus size={14} strokeWidth={2.2} />
         </button>

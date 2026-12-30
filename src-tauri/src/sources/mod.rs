@@ -31,6 +31,7 @@ use crate::logger::log;
 
 pub mod alert;
 pub mod bridge;
+pub mod health;
 pub mod protocol;
 pub mod runtime;
 
@@ -69,6 +70,7 @@ struct Store {
 }
 
 pub fn init(dir: &std::path::Path) {
+    health::init(dir);
     let path = dir.join("sources.json");
     let _ = USER_PATH.set(path.clone());
     let next = load_store(&path);
@@ -471,6 +473,7 @@ pub fn remove(ids: &[String]) -> Vec<Value> {
     }
     if st.apis.len() != before {
         persist(&st);
+        health::clear_for_scripts(ids);
         log(&format!("[sources] 删除 {} 个音源（仅副本，原文件未动）", before - st.apis.len()));
     }
     public_list(&st)
@@ -479,6 +482,7 @@ pub fn remove(ids: &[String]) -> Vec<Value> {
 /// 设置当前启用的音源（传 None 表示停用）。返回新的 activeId。
 pub fn set_active(id: Option<String>) -> Result<Option<String>, String> {
     let mut st = store_mut();
+    let prev = st.active_id.clone();
     let next = match id {
         Some(id) => {
             if !st.apis.iter().any(|a| a.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
@@ -493,6 +497,7 @@ pub fn set_active(id: Option<String>) -> Result<Option<String>, String> {
     alert::reset();
     bump_active_version();
     persist(&st);
+    log(&format!("[sources] 启用音源变更: {prev:?} -> {next:?}"));
     Ok(next)
 }
 
@@ -582,8 +587,15 @@ pub fn try_resolve(
         "migu" => "mg",
         _ => return None,
     };
-    let id = active_id()?;
-    let _ = id;
+    let id = match active_id() {
+        Some(id) => id,
+        None => {
+            log(&format!(
+                "[sources] try_resolve 跳过（active_id 为 None）source_id={source_id} track_id={track_id}"
+            ));
+            return None;
+        }
+    };
     let declared = runtime::declared_sources();
     let declared_map = declared.as_object();
     if !declared_map.map(|m| m.contains_key(lx_source)).unwrap_or(false) {
@@ -658,12 +670,16 @@ pub fn try_resolve(
         }
     }
     if streams.is_empty() {
-        return Some(Err(if last_err.is_empty() {
+        let err_msg: String = if last_err.is_empty() {
             "脚本未返回可用地址".into()
         } else {
             last_err
-        }));
+        };
+        health::note_resolve_error(&id, lx_source, &err_msg);
+        return Some(Err(err_msg));
     }
+    // 只登记 URL 归属供后续真实下载/预检验证归因，不在此处清零失败计数（拿到 URL ≠ 链接能下）
+    health::register_script_urls(&id, lx_source, &streams);
     log(&format!(
         "[sources] 取链成功 source={source_id} id={track_id} 档位={}",
         streams.len()

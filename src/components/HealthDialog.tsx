@@ -17,7 +17,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
-import type { EnrichWant, HealthDimension, HealthDimKey, HealthIssue, HealthOverview, Song } from "@/lib/types";
+import type { EnrichWant, HealthDimension, HealthDimKey, HealthIssue, HealthOverview, LazyEnqueueRequest, Song } from "@/lib/types";
+import { findInFlightDownload } from "@/lib/onlineActions";
 import { useApp } from "@/store/app";
 import { usePlayer } from "@/store/player";
 import { toast } from "@/store/toast";
@@ -34,6 +35,7 @@ const DIM_ICON: Record<HealthDimKey, React.ReactNode> = {
   lyric: <Type size={14} />,
   cover: <FileMusic size={14} />,
   naming: <Stethoscope size={14} />,
+  metaname: <PenLine size={14} />,
   all: <ListMusic size={14} />,
 };
 
@@ -65,6 +67,8 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
   const [renaming, setRenaming] = useState<string[] | null>(null);
   /** 「重下高音质」进行中（防止重复点击） */
   const [redownloading, setRedownloading] = useState(false);
+  /** 「歌名与文件名不同」一键对齐进行中 */
+  const [aligning, setAligning] = useState(false);
   const overviewSeq = useRef(0);
   const detailSeq = useRef(0);
 
@@ -125,6 +129,30 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
       if (seq === detailSeq.current) setLoadingDetail(false);
     }
   };
+
+  /** 刷新当前停留的维度与左栏计数（不跳维度），并同步主曲库快照（体检内批量改名后必做） */
+  const refreshCurrentDim = useCallback(async () => {
+    try {
+      const snap = await api.snapshot();
+      useApp.getState().applySnapshot(snap);
+    } catch { /* 主库同步失败不阻塞体检刷新 */ }
+    try {
+      const ov = await api.healthScan();
+      setOverview(ov);
+      useApp.getState().syncHealthIssues(ov.dims);
+    } catch { /* 忽略 */ }
+    const curActive = active;
+    if (curActive) {
+      const seq = ++detailSeq.current;
+      try {
+        const d = await api.healthDetail(curActive);
+        if (seq === detailSeq.current) {
+          setDetail(d);
+          setSelected(new Set());
+        }
+      } catch { /* 保持旧明细 */ }
+    }
+  }, [active]);
 
   useEffect(() => {
     if (!open) return;
@@ -255,10 +283,12 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
       return;
     }
     try {
+      // 先记住当前播放曲目 id（不受 applySnapshot 后 index 重定位影响），删除后对被移除的在播曲执行 stop
+      const before = usePlayer.getState();
+      const curIdBefore = before.playingId || before.current()?.id || "";
       const snap = await api.removeSongs(ids);
       useApp.getState().applySnapshot(snap);
-      const cur = usePlayer.getState().current();
-      if (cur && ids.includes(cur.id)) usePlayer.getState().stop();
+      if (curIdBefore && ids.includes(curIdBefore)) usePlayer.getState().stop();
       toast.info(`已从音乐库移除 ${ids.length} 首（本地文件未动；在线歌缓存已一并清理）`);
       void runOverview();
     } catch (e) {
@@ -283,17 +313,25 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
     const songs = ids
       .map((id) => all.find((s) => s.id === id))
       .filter((s): s is (typeof all)[number] => Boolean(s));
-    let queued = 0;
     let failed = 0;
+    let skipped = 0;
     let firstErr = "";
     setRedownloading(true);
     try {
+      const reqs: LazyEnqueueRequest[] = [];
       for (const song of songs) {
         try {
           let sourceId = song.online?.sourceId ?? "";
           let trackId = song.online?.trackId ?? "";
+          if (sourceId && trackId) {
+            // 已在途的歌不重复入队，避免误把普通在途任务标成「替换低码率」
+            if (await findInFlightDownload(sourceId, trackId)) {
+              skipped += 1;
+              continue;
+            }
+          }
           if (!sourceId || !trackId) {
-            // 本地歌：搜索取第一条可下载结果
+            // 本地低码率歌：搜索定位来源曲目身份（取直链交给后端 Worker 并发解析，不再在此串行等 resolveTrack）
             const query = song.artist ? `${song.title} ${song.artist}` : song.title;
             const res = await api.musicSearch(query);
             const hit = res.results.find((r) => r.effectiveQuality !== null) ?? res.results[0];
@@ -301,23 +339,34 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
             sourceId = hit.sourceId;
             trackId = hit.trackId;
           }
-          // 不传 preferred → 后端取下载设置里的当前音质（downloadQuality）
-          const remote = await api.resolveTrack(sourceId, trackId, undefined, {
-            name: song.title,
+          // 不传 preferred → 后端 Worker 取下载设置里的当前音质（downloadQuality）
+          // replaceLowerQuality 直接持久化在后端任务对象上（跨重载/重启标记不丢，完成后入库自动替换旧低码率文件）
+          reqs.push({
+            sourceId,
+            trackId,
+            title: song.title,
             artist: song.artist,
             album: song.album,
             durationSecs: song.duration > 0 ? Math.round(song.duration / 1000) : undefined,
+            replaceLowerQuality: true,
           });
-          await api.downloadEnqueue(remote);
-          queued += 1;
         } catch (e) {
           failed += 1;
           if (!firstErr) firstErr = `${song.title}：${String((e as Error)?.message || e).slice(0, 90)}`;
           void api.nativeLog(`[重下高音质] ${song.title} 失败: ${String(e)}`).catch(() => {});
         }
       }
-      if (queued > 0) {
-        toast.success(`已加入下载队列 ${queued} 首（完成后自动替换旧低码率文件）`);
+      // 一次 IPC 批量入队，后端只广播一次队列变更
+      if (reqs.length > 0) {
+        await api.downloadEnqueueBatch(reqs);
+      }
+      if (reqs.length > 0) {
+        toast.success(
+          `已加入下载队列 ${reqs.length} 首（后台自动取链下载，完成后自动替换旧低码率文件）` +
+            (skipped > 0 ? `；另有 ${skipped} 首已在队列中已跳过` : "")
+        );
+      } else if (skipped > 0 && failed === 0) {
+        toast.info(`${skipped} 首均已在下载队列中，无需重复添加`);
       }
       if (failed > 0) toast.error(`${failed} 首没能加入队列${firstErr ? `（${firstErr}）` : ""}`);
     } finally {
@@ -354,6 +403,36 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
     active === "lyric" || active === "cover" || active === "tags";
   const canRemove = active === "duplicate" || active === "missing";
   const canRename = active === "naming";
+  const canAlignMeta = active === "metaname";
+
+  /** 一键对齐「歌名与文件名不同」：有内嵌歌名→改文件名；无内嵌歌名→写文件名进标签 */
+  const doAlignMeta = async () => {
+    if (aligning) return;
+    const ids = selected.size > 0 ? [...selected] : (detail?.items.map((i) => i.id) ?? []);
+    if (ids.length === 0) {
+      toast.info("这一类没有需要对齐的曲目");
+      return;
+    }
+    setAligning(true);
+    try {
+      const res = await api.alignMetaNames(ids);
+      const parts: string[] = [];
+      if (res.renamedFiles > 0) parts.push(`${res.renamedFiles} 个文件名已改为内嵌歌名`);
+      if (res.wroteTags > 0) parts.push(`${res.wroteTags} 首已把文件名写入歌名标签`);
+      if (res.failed.length > 0) {
+        toast.error(
+          `${parts.join("，") || "未完成"}；${res.failed.length} 首失败/跳过：${res.failed[0]}`
+        );
+      } else {
+        toast.success(`${parts.join("，") || "已全部对齐"}（原符号全部保留，关联歌词已同步跟随）`);
+      }
+      await refreshCurrentDim();
+    } catch (e) {
+      toast.error(`一键对齐失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setAligning(false);
+    }
+  };
   const canRedownload = active === "quality";
 
   return (
@@ -442,6 +521,18 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
                 <Download size={13} />
               )}
               {redownloading ? "正在加入队列…" : "重下高音质"}
+            </Button>
+          )}
+          {canAlignMeta && (
+            <Button
+              variant="accent"
+              size="sm"
+              disabled={editing || aligning || (detail?.items.length ?? 0) === 0}
+              onClick={() => void doAlignMeta()}
+              title="一键处理选中项（未勾选则处理本类全部）：内嵌歌名非空的改为内嵌歌名；无内嵌歌名的把文件名写入歌名标签（保留所有符号，同名冲突不覆盖）"
+            >
+              {aligning ? <Loader2 size={13} className="animate-spin" /> : <PenLine size={13} />}
+              {aligning ? "正在对齐…" : "一键对齐歌名/文件名"}
             </Button>
           )}
           {canRename && (
@@ -552,7 +643,7 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
             </div>
             <RenamePanel
               ids={renaming}
-              onDone={() => void runOverview()}
+              onDone={() => void refreshCurrentDim()}
               onClose={() => setRenaming(null)}
             />
           </div>
@@ -596,6 +687,11 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
               {active === "all" ? "详细信息" : "问题"}
             </span>
           </div>
+          {active === "metaname" && (
+            <div className="shrink-0 border-b border-[var(--line)] bg-white/25 px-3 py-1.5 text-[10.5px] leading-relaxed text-ink-3">
+              规则：内嵌歌名非空且与文件名不同 → 点下方「一键对齐」把文件名改为内嵌歌名；无内嵌歌名 → 把音频文件名原样写进歌名标签。所有括号/下划线等符号原样保留（命名规范归「命名不规范」维度管）。
+            </div>
+          )}
           <div className="scroll-thin min-h-0 flex-1 overflow-y-auto p-1.5">
             {loadingDetail && (
               <div className="flex h-full items-center justify-center gap-2 text-ink-3">
@@ -616,7 +712,7 @@ export function HealthDialog({ open, onClose, onEnrich, onManualEdit, anchor }: 
                   item={it}
                   picked={selected.has(it.id)}
                   onToggle={() => toggle(it.id)}
-                  verbosePath={active === "duplicate" || active === "missing"}
+                  verbosePath={active === "duplicate" || active === "missing" || active === "metaname"}
                   showCheckbox={active !== "all"}
                 />
               ))}

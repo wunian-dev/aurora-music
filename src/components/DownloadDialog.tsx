@@ -556,6 +556,30 @@ function PlatformGrid({ platforms }: { platforms: PlatformCapability[] }) {
 
 function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise<void> }) {
   const ingestState = useApp((s) => s.ingestStatus[task.id]);
+  const [reingesting, setReingesting] = useState(false);
+
+  const reingest = async () => {
+    if (reingesting) return;
+    setReingesting(true);
+    try {
+      await api.downloadIngest(task.id, false);
+      useApp.getState().noteIngestStatus(task.id, "ok");
+      const snap = await api.snapshot();
+      useApp.getState().applySnapshot(snap);
+      await onChanged();
+      toast.success(`已重新写入歌曲列表：${task.song.name}`);
+    } catch (e) {
+      useApp.getState().noteIngestStatus(task.id, "failed");
+      toast.error(`重新入库失败：${e}`);
+    } finally {
+      setReingesting(false);
+    }
+  };
+
+  // 入库状态以后端持久化字段（task.ingested / task.ingestError）为第一权威来源，内存 ingestState 仅作兼容兜底
+  const ingestOk = task.ingested === true || (task.ingested === undefined && ingestState === "ok");
+  const ingestFailed =
+    task.ingested === false || Boolean(task.ingestError) || (task.ingested === undefined && ingestState === "failed");
   const tone = STATE_TONE[task.state];
   const busy = ["preprocess", "downloading", "postprocess", "retrying"].includes(task.state);
   const indeterminate = task.state === "downloading" && task.total === 0;
@@ -700,15 +724,30 @@ function TaskRow({ task, onChanged }: { task: DownloadTask; onChanged(): Promise
           {/* 歌曲去向：让用户知道"下完的东西去哪了、能不能直接播"。
               常驻显示（不依赖入库回调是否已返回）—— 下载完成必然入库，
               后端有 path 去重，重复提示比"有时出现有时不出现"体验更差。 */}
-          <div className="mt-1 flex items-center gap-1.5 text-[10px] text-[#0F7A5F]">
+          <div
+            className={cn(
+              "mt-1 flex items-center gap-1.5 text-[10px]",
+              ingestOk ? "text-[#0F7A5F]" : ingestFailed ? "text-[#B71F35]" : "text-ink-3"
+            )}
+          >
             <ArrowRight size={11} className="shrink-0" />
-            <span>
-              {ingestState === "failed"
-                ? "文件已下载到本地，自动写入歌曲列表失败（重试任务可重新入库）"
-                : ingestState === "ok"
+            <span className="min-w-0 flex-1 truncate" title={task.ingestError || undefined}>
+              {ingestFailed
+                ? `文件已下载到本地，写入歌曲列表失败${task.ingestError ? `：${task.ingestError}` : ""}`
+                : ingestOk
                   ? "已下载并添加到歌曲列表，可直接播放"
                   : "已下载到本地，正在写入歌曲列表…"}
             </span>
+            {ingestFailed && (
+              <button
+                type="button"
+                onClick={() => void reingest()}
+                disabled={reingesting}
+                className="shrink-0 rounded-[7px] bg-accent/12 px-2 py-[2px] text-[10px] font-semibold text-accent-deep transition-colors hover:bg-accent/20 disabled:opacity-50"
+              >
+                {reingesting ? "入库中…" : "重新入库"}
+              </button>
+            )}
           </div>
         </>
       )}

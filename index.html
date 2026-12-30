@@ -28,6 +28,16 @@
       ============================================================
     -->
     <div id="boot">
+      <!--
+        自定义开场背景（可选，默认隐藏）。
+        放在 #boot 内最底层：负 z-index 保证压在 #boot 自身浅紫渐变之上、
+        所有现有动画元素（含 position:static 的 flex 文字项）之下。
+        图片 object-fit:cover + object-position:center —— 按当前窗口比例居中裁边，绝不拉伸。
+      -->
+      <img class="boot-bg" alt="" draggable="false" aria-hidden="true" />
+      <div class="boot-bg-veil" aria-hidden="true"></div>
+      <div class="boot-bg-halo" aria-hidden="true"></div>
+
       <!-- 漂浮星尘 -->
       <div class="boot-dust" aria-hidden="true">
         <i style="--x: 8%;  --y: 22%; --d: 0s;   --s: 1.6px"></i>
@@ -231,6 +241,41 @@
       // 导致最短展示时长被算少，动画被截断。
       window.__bootShownAt = performance.now();
 
+      // 自定义开场背景：settings.json 要异步 IPC（200~600ms）才读得到，
+      // 等它再挂图会让背景在开场播到一半才「跳出来」。这里同步读 localStorage 首屏缓存，
+      // 保证背景在首帧就就位。meta（开关+透明度）与图片 data URL 分两个 key 存：
+      // 拖动透明度滑块只写几十字节的 meta，不必反复重写几百 KB 的 base64。
+      try {
+        var bgMeta = JSON.parse(localStorage.getItem("auroraBootBgMeta") || "null");
+        // 内置默认图策略（与开场主题音同模型）：显示开关默认开；无自定义图时回落内置默认插画。
+        var bgEnabled = bgMeta ? bgMeta.enabled !== false : true;
+        var bgRawOp = bgMeta ? Number(bgMeta.opacity) : 30;
+        if (!isFinite(bgRawOp)) bgRawOp = 30;
+        var bgOp = Math.max(0, Math.min(1, bgRawOp / 100));
+        var bgCustom = localStorage.getItem("auroraBootBgSrc") || "";
+        var bgPick = Number(localStorage.getItem("bootBuiltinBgPick"));
+        var bgBuiltinSrc = bgPick === 2 ? "/boot/boot-bg-2.jpg" : "/boot/boot-bg-1.jpg";
+        var bgSrc = bgCustom;
+        if (!bgSrc || bgSrc === "/boot/boot-bg-default.jpg") bgSrc = bgBuiltinSrc;
+        var bgValid = bgSrc.indexOf("data:image/") === 0 || bgSrc === "/boot/boot-bg-1.jpg" || bgSrc === "/boot/boot-bg-2.jpg";
+        if (bgEnabled && bgOp > 0 && bgValid) {
+          var bgImg = document.querySelector("#boot .boot-bg");
+          var bgVeil = document.querySelector("#boot .boot-bg-veil");
+          var bgHalo = document.querySelector("#boot .boot-bg-halo");
+          if (bgImg && bgVeil) {
+            bgImg.src = bgSrc;
+            bgImg.style.display = "block";
+            bgVeil.style.display = "block";
+            bgVeil.style.opacity = String(1 - bgOp);
+            if (bgHalo) {
+              bgHalo.style.display = "block";
+              bgHalo.style.opacity = String(Math.min(1, bgOp * 2.2));
+            }
+          }
+        }
+      } catch (e) {
+        console.warn("[bootBg] 首屏背景读取失败，回落默认浅紫背景", e);
+      }
     </script>
     <script type="module" src="/src/main.tsx"></script>
     <style>
@@ -262,6 +307,59 @@
       #boot.leaving {
         opacity: 0;
         transform: translateY(-10px) scale(1.02);
+      }
+
+      /* ---------------- 自定义背景层（最底层） ---------------- */
+      /*
+        #boot 自身 z-index:9999 已是层叠上下文，负 z-index 子元素被约束在它内部：
+        绘制在 #boot 浅紫渐变背景之后（不会透出主界面），绘制在所有普通流/定位元素之前
+        （包括 position:static 的 flex 文字项 .boot-brand / .boot-sub / .boot-greet）。
+      */
+      .boot-bg {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: center center;
+        pointer-events: none;
+        user-select: none;
+        z-index: -2;
+        display: none;
+      }
+      .boot-bg-veil {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        z-index: -1;
+        display: none;
+        /* 浅紫白柔光罩：不透明度固定写满，整体 opacity 由脚本设为 (1 - 图片透明度)。
+           这样滑块 30% = 恰好 30% 图片 + 70% 浅紫柔光，不会再叠一层固定白雾把图片稀释掉。
+           中心色值取自 #boot 原渐变，混合后仍是原生浅紫色调，同时保护深色文字对比度。 */
+        background: radial-gradient(
+          120% 115% at 50% 44%,
+          #f2f3fb 0%,
+          rgba(233, 235, 245, 0.98) 65%,
+          rgba(221, 225, 239, 0.95) 100%
+        );
+      }
+      /*
+        底部「点击任意处跳过开场动画」专用柔光托底（z-index 同 -1 且排在 veil 后 → 盖在 veil 上）。
+        这行提示本身是 rgba(94,100,117,0.72) 半透灰小字，遇到底部深色插画区域单靠 1-p 全局柔光不够；
+        在它正下方（bottom:42px + 半字高 ≈ 100%-52px）补一团羽化浅紫光雾，不影响全屏图片整体占比。
+      */
+      .boot-bg-halo {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        z-index: -1;
+        display: none;
+        background: radial-gradient(
+          230px 42px at 50% calc(100% - 52px),
+          rgba(238, 240, 250, 0.9) 0%,
+          rgba(235, 237, 249, 0.62) 50%,
+          rgba(233, 235, 245, 0) 100%
+        );
       }
 
       /* ---------------- 漂浮星尘 ---------------- */

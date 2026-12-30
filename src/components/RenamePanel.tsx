@@ -58,7 +58,7 @@ export function RenamePanel({
   onDone(): void;
   onClose(): void;
 }) {
-  const [template, setTemplate] = useState<RenameTemplate>("artistTitle");
+  const [template, setTemplate] = useState<RenameTemplate>("titleOnly");
   const [plan, setPlan] = useState<RenamePlanItem[] | null>(null);
   const [planning, setPlanning] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -209,13 +209,23 @@ export function RenamePanel({
 
   const undo = async () => {
     try {
-      const msg = await api.renameUndo();
-      toast.info(msg);
-      setCanUndo(false);
+      const report = await api.renameUndo();
+      // 后端已按磁盘真实回退结果对齐索引并落盘，这里必须用返回的快照刷新列表
+      useApp.getState().applySnapshot(report.snapshot);
+      if (report.failed > 0) toast.info(report.message);
+      else toast.success(report.message);
+      // 部分失败时后端保留了剩余未撤销项，允许再次点击撤销重试
+      setCanUndo(report.failed > 0);
       onDone();
-      onClose();
+      if (report.failed === 0) onClose();
     } catch (e) {
       toast.error(String(e));
+      try {
+        const snap = await api.snapshot();
+        useApp.getState().applySnapshot(snap);
+      } catch {
+        /* 兜底快照失败忽略 */
+      }
     }
   };
 
@@ -238,6 +248,7 @@ export function RenamePanel({
         <span className="text-[11px] font-semibold text-ink-2">模板</span>
         {(
           [
+            ["titleOnly", "歌名"],
             ["artistTitle", "歌手 - 歌名"],
             ["trackTitle", "序号. 歌名"],
           ] as [RenameTemplate, string][]
@@ -270,7 +281,7 @@ export function RenamePanel({
       <div className="mt-1.5 flex shrink-0 items-center gap-1.5 px-2 text-[9.5px] font-semibold text-ink-3/85">
         <span className="min-w-0 flex-1">原名</span>
         <span className="w-2.5 shrink-0" />
-        <span className="min-w-0 flex-[1.25]">歌名（可编辑）</span>
+        <span className="min-w-0 flex-[1.25]">文件名主名（可编辑）</span>
         <span className="w-4 shrink-0" />
       </div>
 

@@ -173,6 +173,18 @@ pub struct DownloadTask {
     pub updated_at: i64,
     /// 文件大小
     pub size: u64,
+    /// 懒解析曲目引用（非空 = 入队时未取直链，轮到它时 Worker 先现场解析再下载；解析成功后清空）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy_ref: Option<LazyEnqueueRequest>,
+    /// 「重下高音质」意图标记（与 lazy_ref 解耦持久保存：懒解析取链成功后 lazy_ref 清空，本字段仍保留到入库完成）
+    #[serde(default)]
+    pub replace_lower_quality: bool,
+    /// 是否已成功写入音乐库（后端自治入库维护；持久化用于重启补入库与防重复入库）
+    #[serde(default)]
+    pub ingested: bool,
+    /// 最近一次自动入库失败原因（None = 未失败或已入库成功）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_error: Option<String>,
 }
 
 impl DownloadTask {
@@ -201,6 +213,10 @@ impl DownloadTask {
             created_at: now,
             updated_at: now,
             size: 0,
+            lazy_ref: None,
+            replace_lower_quality: false,
+            ingested: false,
+            ingest_error: None,
         }
     }
 }
@@ -215,6 +231,30 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 懒解析入队载荷：入队时只携带曲目身份与元信息提示，不联网、不预取限时直链；
+/// Worker 真正轮到这首歌时才现场 `resolve_track` 取最新直链，避免排队过期与批量入队串行等待。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LazyEnqueueRequest {
+    pub source_id: String,
+    pub track_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub duration_secs: u64,
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
+    pub preferred: Option<Quality>,
+    /// 是否为「体检 → 重下高音质」任务：完成后入库时用新文件替换低码率旧文件（持久化在任务上，不依赖前端内存）
+    #[serde(default)]
+    pub replace_lower_quality: bool,
 }
 
 /// 每个任务的运行时控制块（不进 serde，前端看不见）

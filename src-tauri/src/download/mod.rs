@@ -221,4 +221,117 @@ pub fn adapter_for(text: &str) -> Option<Box<dyn MusicSourceAdapter>> {
     adapters::detect_with(text, &[])
 }
 
+/// 短时效解析缓存（TTL 45 秒）：刚取链解析出的直链在几十秒内新鲜可用，供「刚在线听过 / 刚手动解析过 / 批量相邻触发」
+/// 的懒解析任务复用，免去重复打一次音源取链接口。Key 带当前启用的自定义音源 id，切换脚本时旧缓存自然失效。
+static RESOLVE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(String, String, String, String), (std::time::Instant, RemoteSong)>,
+    >,
+> = std::sync::OnceLock::new();
+
+const RESOLVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// 懒解析 Worker 专用的取链入口（带 45s 短缓存；`allow_cache=false` 用于重试时绕过缓存强制现场取新链）。
+pub fn resolve_for_download(
+    req: &tasks::LazyEnqueueRequest,
+    preferred: Quality,
+    creds: &[crate::download::credential::PlatformCredential],
+    allow_cache: bool,
+) -> Result<RemoteSong, String> {
+    let script_key = crate::sources::active_id().unwrap_or_default();
+    let key = (
+        req.source_id.clone(),
+        req.track_id.clone(),
+        preferred.as_str().to_string(),
+        script_key,
+    );
+    let cache = RESOLVE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    if allow_cache {
+        if let Ok(map) = cache.lock() {
+            if let Some((at, song)) = map.get(&key) {
+                if at.elapsed() < RESOLVE_CACHE_TTL && !song.streams.is_empty() {
+                    return Ok(song.clone());
+                }
+            }
+        }
+    }
+
+    let hint = TrackHint {
+        name: if req.title.trim().is_empty() { None } else { Some(req.title.clone()) },
+        artist: if req.artist.trim().is_empty() { None } else { Some(req.artist.clone()) },
+        album: if req.album.trim().is_empty() { None } else { Some(req.album.clone()) },
+        duration_secs: if req.duration_secs > 0 { Some(req.duration_secs) } else { None },
+        cover_url: if req.cover_url.trim().is_empty() { None } else { Some(req.cover_url.clone()) },
+    };
+    let song = resolve_track_with_hint(&req.source_id, &req.track_id, preferred, creds, &hint)?;
+    if let Ok(mut map) = cache.lock() {
+        // 顺手清理过期项，避免长驻内存无界增长
+        map.retain(|_, (at, _)| at.elapsed() < RESOLVE_CACHE_TTL);
+        map.insert(key, (std::time::Instant::now(), song.clone()));
+    }
+    Ok(song)
+}
+
 pub use tagging::{fetch_remote_cover, read_cover, read_track_meta};
+
+#[cfg(test)]
+mod resolve_cache_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cache_respects_key_and_expiry() {
+        let cache = RESOLVE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let key = ("netease".to_string(), "test-cache-1".to_string(), "lossless".to_string(), "scriptA".to_string());
+        let mut song = RemoteSong {
+            platform: "netease".into(),
+            platform_name: "网易云".into(),
+            song_id: "test-cache-1".into(),
+            name: "缓存测试".into(),
+            artist: "歌手".into(),
+            album: String::new(),
+            duration: 1000,
+            streams: vec![types::AudioStream {
+                url: "https://cdn.example/fresh.flac".into(),
+                quality: Quality::Lossless,
+                ext: "flac".into(),
+                referer: String::new(),
+                ua: String::new(),
+            }],
+            lyric_text: String::new(),
+            cover_url: String::new(),
+            downloadable: true,
+            note: String::new(),
+            requested_quality: Some(Quality::Lossless),
+            available_quality: Some(Quality::Lossless),
+            source_ref: String::new(),
+        };
+        cache.lock().unwrap().insert(key.clone(), (std::time::Instant::now(), song.clone()));
+
+        // 同 key 未过期命中
+        {
+            let map = cache.lock().unwrap();
+            let (at, cached) = map.get(&key).unwrap();
+            assert!(at.elapsed() < RESOLVE_CACHE_TTL);
+            assert_eq!(cached.streams[0].url, "https://cdn.example/fresh.flac");
+        }
+        // 不同音质档位（preferred 不同）不共享缓存
+        let other_pref = ("netease".to_string(), "test-cache-1".to_string(), "high".to_string(), "scriptA".to_string());
+        assert!(cache.lock().unwrap().get(&other_pref).is_none());
+
+        // 模拟过期项被 retain 清理
+        cache.lock().unwrap().insert(
+            ("netease".into(), "expired-key".into(), "lossless".into(), "scriptA".into()),
+            (std::time::Instant::now() - RESOLVE_CACHE_TTL - std::time::Duration::from_secs(1), song.clone()),
+        );
+        cache
+            .lock()
+            .unwrap()
+            .retain(|_, (at, _)| at.elapsed() < RESOLVE_CACHE_TTL);
+        assert!(cache.lock().unwrap().get(&("netease".into(), "expired-key".into(), "lossless".into(), "scriptA".into())).is_none());
+        assert!(cache.lock().unwrap().get(&key).is_some(), "未过期项保留");
+
+        song.streams.clear();
+        cache.lock().unwrap().remove(&key);
+    }
+}

@@ -180,16 +180,38 @@ fn verify_audio(path: &Path) -> bool {
     probe::sniff_container(&head).is_some()
 }
 
-/// 每个下载任务独立的 `.part` 临时文件路径（含 task.id，杜绝并发/重试互相覆盖）。
-fn part_path(songs_dir: &Path, task: &DownloadTask) -> PathBuf {
+/// 基于曲目稳定身份（platform + song_id）的 FNV-1a 64 位哈希（纯算法跨进程恒定，不依赖 RandomState）。
+/// 用稳定键而不是随机 task.id 命名 .part：同一首歌取消后重下、或重启恢复后仍能命中同一个 .part 续传。
+pub(crate) fn stable_part_key(task: &DownloadTask) -> String {
+    let src = format!("{}:{}", task.song.platform, task.song.song_id);
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in src.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// 稳定的 `.part` 临时文件路径（按曲目稳定键而非随机 task.id 命名）。
+pub fn part_path(songs_dir: &Path, task: &DownloadTask) -> PathBuf {
+    let stem = tasks::file_stem(&task.song);
+    songs_dir.join(format!("{stem}.{}.part", stable_part_key(task)))
+}
+
+/// 清理指定任务可能产生的残留 `.part` 与 `.part.url`（兼容旧版按 task.id 命名的文件），不碰成品音频。
+pub fn clean_part_files(songs_dir: &Path, task: &DownloadTask) {
+    let tmp = part_path(songs_dir, task);
+    clean_part(&tmp);
+    let stem = tasks::file_stem(&task.song);
     let safe_id: String = task
         .id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    let safe_id = if safe_id.is_empty() { "unknown" } else { &safe_id };
-    let stem = tasks::file_stem(&task.song);
-    songs_dir.join(format!("{stem}.{safe_id}.part"))
+    if !safe_id.is_empty() {
+        let legacy = songs_dir.join(format!("{stem}.{safe_id}.part"));
+        clean_part(&legacy);
+    }
 }
 
 /// `.part` 旁路标记：记录这段半截文件是从哪个 URL 下出来的。
@@ -248,8 +270,7 @@ pub fn run(
         (ctx.log)(&format!("已存在同曲目文件，跳过下载: {}", existing.display()));
         let lrc = tasks::lrc_target(ctx.lyrics_dir, &task.song);
         let lrc_ok = if ctx.settings.save_lyrics && !task.song.lyric_text.trim().is_empty() {
-            write_lyric(&lrc, &task.song.lyric_text);
-            lrc.is_file()
+            write_lyric(&lrc, &task.song.lyric_text)
         } else {
             lrc.is_file()
         };
@@ -266,8 +287,34 @@ pub fn run(
         return Outcome::Refresh { reason: "没有可用的音频地址".into() };
     }
 
+    // 封面与音频并行预取：音频传输通常数秒到数十秒，封面（共享 8s 短超时连接池）在后台线程同步拉，
+    // 音频落盘后最多再等 2s 收尾即可拿到封面内嵌，不再串行干等封面。
+    // 若主线程超时放弃，发送端 tx 失败即自动丢弃结果，后台线程最长活到 8s 超时自然退出，零泄漏。
+    let (cover_tx, cover_rx) = std::sync::mpsc::channel::<Result<crate::download::types::CoverArt, String>>();
+    if ctx.settings.embed_cover && !task.song.cover_url.is_empty() {
+        let cover_url = task.song.cover_url.clone();
+        let cover_referer = streams.first().map(|s| s.referer.clone()).unwrap_or_default();
+        let cover_ua = streams.first().map(|s| s.ua.clone()).unwrap_or_default();
+        let spawned = std::thread::Builder::new()
+            .name("aurora-dl-cover".into())
+            .spawn(move || {
+                let res = tagging::fetch_remote_cover_with_ua(&cover_url, &cover_referer, &cover_ua);
+                let _ = cover_tx.send(res);
+            });
+        if let Err(e) = spawned {
+            (ctx.log)(&format!("封面预取线程启动失败（不影响音频）: {e}"));
+        }
+    } else {
+        drop(cover_tx);
+    }
+
     // ---------- 音质降级链：逐个候选流尝试，第一个成功的即采用
-    let mut last_err: Option<NetError> = None;
+    // 每轮重试重建本链的尝试轨迹（quality_trail 只反映「最终这一轮」怎么拿到这个音质，避免跨重试重复堆积）
+    task.quality_trail.clear();
+    let mut last_transient: Option<NetError> = None;
+    let mut saw_expired_url = false;
+    let mut last_content_fail: Option<String> = None;
+    let mut last_local_io: Option<String> = None;
     let mut chosen: Option<(AudioStream, PathBuf, bool, u64)> = None;
 
     for stream in streams.iter() {
@@ -277,6 +324,12 @@ pub fn run(
         if paused() {
             return Outcome::Interrupted(TaskState::Paused);
         }
+        let trail_idx = task.quality_trail.len();
+        task.quality_trail.push(tasks::QualityAttempt {
+            requested: stream.quality,
+            result: "尝试中".into(),
+            ok: false,
+        });
         let stem = tasks::file_stem(&task.song);
         let tmp = part_path(ctx.songs_dir, task);
         if let Some(parent) = tmp.parent() {
@@ -311,21 +364,22 @@ pub fn run(
                 if !verify_audio(&tmp) {
                     // HTML / 空文件：删掉重来，换下一个音质
                     clean_part(&tmp);
-
-                    // 探测一次，把「到底拿到了什么」写进日志。
-                    // 这一步只在**已经失败**时才跑，正常路径零开销。
-                    // 目的：区分「链接过期」「返回错误页」「返回了别的格式」——
-                    // 没有这个记录，用户报「下载失败」时只能猜。
                     let p = probe::probe_url(client, &stream.url, &stream.referer);
                     (ctx.log)(&format!("失败原因探测 → {}", p.summary()));
 
-                    let e = NetError::Expired(if p.error_page {
+                    let msg = if p.error_page {
                         format!("{} 返回的是错误页（不是音频）", stream.quality.label())
                     } else {
                         format!("{} 返回的不是音频", stream.quality.label())
-                    });
-                    (ctx.log)(&e.message());
-                    last_err = Some(e);
+                    };
+                    (ctx.log)(&msg);
+                    // 注意：过期签名 URL 在部分 CDN 上不是回 403，而是 HTTP 200 装 HTML/XML 错误页！
+                    // 因此「非音频/错误页」也归入可能地址过期类：先试完手头所有候选流，全部非音频时才 Refresh 换新 URL
+                    // （仍受最多 5 次刷新上限保护，不会无限循环）。而假无损/提示音是真实音频内容，不触发刷新。
+                    task.quality_trail[trail_idx].result = msg.clone();
+                    crate::sources::health::note_stream_url_result(&stream.url, false, &msg);
+                    saw_expired_url = true;
+                    last_content_fail = Some(msg);
                     continue;
                 }
                 // 🔴 平台错误提示音哨兵（2026-12-26）：酷我等平台未登录/登录过期时
@@ -341,40 +395,53 @@ pub fn run(
                         task.song.duration as f64 / 1000.0
                     );
                     (ctx.log)(&format!("{} 失败: {msg}", stream.quality.label()));
-                    last_err = Some(NetError::Expired(msg));
+                    task.quality_trail[trail_idx].result = msg.clone();
+                    crate::sources::health::note_stream_url_result(&stream.url, false, &msg);
+                    last_content_fail = Some(msg);
                     continue;
                 }
                 // 🔴 容器是 mp3 但请求的是无损 → 这一档是假的，删掉并继续降级链。
                 if stream.quality.is_lossless() && !probe::is_lossless_ext(&ext) {
                     clean_part(&tmp);
+                    let msg = format!("{} 实为有损容器 {ext}（假无损档位）", stream.quality.label());
                     (ctx.log)(&format!(
                         "请求{}，实际容器是 {ext} —— 该档位是假的，继续降级",
                         stream.quality.label()
                     ));
-                    last_err = Some(NetError::Expired(format!(
-                        "{} 实为有损容器 {ext}",
-                        stream.quality.label()
-                    )));
+                    task.quality_trail[trail_idx].result = msg.clone();
+                    last_content_fail = Some(msg);
                     continue;
                 }
-                // 🔴 改名失败绝不能当成下载成功：否则标签会写进同名的旧成品文件，
-                // 任务却报 100% Completed。保留 .part 供排查/重试，直接报错返回。
-                if let Err(e) = std::fs::rename(&tmp, &final_path) {
-                    let msg = format!(
-                        "临时文件改名为成品失败（{} → {}）：{e}",
-                        tmp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-                        final_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
-                    );
-                    (ctx.log)(&msg);
-                    return Outcome::Failed(msg);
+                // 🔴 改名失败绝不能当成下载成功：否则标签会写进同名的旧成品文件。
+                //    刚落盘的文件常被杀毒/资源管理器索引短暂占用，原地短退避重试几次（无需重下音频）。
+                match rename_with_retry(&tmp, &final_path, &cancelled, &paused) {
+                    Ok(()) => {}
+                    Err(msg) => {
+                        (ctx.log)(&msg);
+                        task.quality_trail[trail_idx].result = msg.clone();
+                        if cancelled() {
+                            clean_part(&tmp);
+                            return Outcome::Interrupted(TaskState::Cancelled);
+                        }
+                        if paused() {
+                            return Outcome::Interrupted(TaskState::Paused);
+                        }
+                        // 本地文件命名/权限冲突属于终态失败原因（重试网络传输无意义），交由下一候选流或终态报告
+                        last_local_io = Some(msg);
+                        clean_part(&tmp);
+                        continue;
+                    }
                 }
                 let _ = std::fs::remove_file(part_url_marker(&tmp));
+                task.quality_trail[trail_idx].ok = true;
+                task.quality_trail[trail_idx].result = "下载成功".into();
+                crate::sources::health::note_stream_url_result(&stream.url, true, "");
                 chosen = Some((stream.clone(), final_path, out.resumed, out.bytes));
                 break;
             }
             Err(e) => {
                 (ctx.log)(&format!("音质 {} 失败: {}", stream.quality.label(), e.message()));
-                last_err = Some(e);
+                task.quality_trail[trail_idx].result = e.message();
                 if cancelled() {
                     clean_part(&tmp);
                     return Outcome::Interrupted(TaskState::Cancelled);
@@ -383,27 +450,43 @@ pub fn run(
                     // 保留 .part 和 URL 标记，恢复后按同 URL 断点续传
                     return Outcome::Interrupted(TaskState::Paused);
                 }
-                let expiry = last_err.as_ref().map(|e| e.needs_refresh()).unwrap_or(false);
-                if expiry {
-                    // 403/404 → 地址过期，刷新后可重试
-                    return Outcome::Refresh {
-                        reason: "音频地址已过期".into(),
-                    };
+                crate::sources::health::note_stream_url_result(&stream.url, false, &e.message());
+                if e.needs_refresh() {
+                    // 403/404 地址过期：不再立刻中断整个降级链，先试完手头其余候选音质，
+                    // 全部候选都失败后再决定是否 Refresh（避免白白消耗最多 5 次的刷新额度）。
+                    saw_expired_url = true;
+                    continue;
                 }
+                if e.retryable() {
+                    last_transient = Some(e);
+                    continue;
+                }
+                // Local（本地磁盘写失败等）或其它错误
+                last_local_io = Some(e.message());
             }
         }
     }
 
     let Some((stream, path, resumed, bytes)) = chosen else {
-        let err = last_err.unwrap_or_else(|| NetError::Transient("所有音质均失败".into()));
-        return if err.retryable() {
-            Outcome::Retry {
+        // 所有候选流均失败后的优先级：
+        // ① 有 URL 过期（403/404）→ 先 Refresh 换新地址（受最多 5 次刷新上限保护）；
+        // ② 纯网络瞬断/超时/5xx → 退避 Retry（受 max_attempts 上限保护）；
+        // ③ 全是假文件/提示音/本地冲突等内容与磁盘原因 → 明确终态 Failed（重试多少次结果都一样，不空转）。
+        if saw_expired_url {
+            return Outcome::Refresh {
+                reason: "音频地址已过期".into(),
+            };
+        }
+        if let Some(err) = last_transient {
+            return Outcome::Retry {
                 error: err,
                 attempt: task.attempt,
-            }
-        } else {
-            Outcome::Failed(err.message())
-        };
+            };
+        }
+        let msg = last_content_fail
+            .or(last_local_io)
+            .unwrap_or_else(|| "所有候选音质均不可用".into());
+        return Outcome::Failed(msg);
     };
 
     task.resumed = resumed;
@@ -441,6 +524,10 @@ pub fn run(
         if task.message.trim().is_empty() || task.message == "传输中…" {
             task.message = verdict.describe();
         }
+        // 同步到音质轨迹最后一条成功项（例如假无损降档到 320k 的说明）
+        if let Some(last) = task.quality_trail.last_mut() {
+            last.result = verdict.describe();
+        }
     } else {
         (ctx.log)(&format!("真实性判定: {}", verdict.describe()));
     }
@@ -452,12 +539,21 @@ pub fn run(
         return Outcome::Interrupted(TaskState::Paused);
     }
 
-    // ---------- 后处理：封面 → 标签 → 歌词
+    // ---------- 后处理：封面 → 标签 → 歌词（封面在音频传输期间已并行预取，这里只收尾接收）
     let cover = if ctx.settings.embed_cover && !task.song.cover_url.is_empty() {
-        match tagging::fetch_remote_cover_with_ua(&task.song.cover_url, &stream.referer, &stream.ua) {
-            Ok(c) => Some(c),
-            Err(e) => {
+        // 若预取线程未启动成功，其 sender 已 drop，recv_timeout 会立即返回 Err 而不会傻等
+        match cover_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(c)) => Some(c),
+            Ok(Err(e)) => {
                 (ctx.log)(&format!("封面获取失败（不影响音频）: {e}"));
+                None
+            }
+            Err(_) => {
+                (ctx.log)(&format!(
+                    "封面预取未及时完成（音频 {}{}，已跳过内嵌封面不影响成品）",
+                    stream.quality.label(),
+                    if cancelled() { "（已取消）" } else { "" }
+                ));
                 None
             }
         }
@@ -503,20 +599,65 @@ pub fn run(
     }
 }
 
-fn write_lyric(path: &Path, text: &str) {
+/// 歌词文件原子写入：只在内容真正不同（忽略 CRLF/LF 换行符差异）时写入，避免无意义改动 mtime。
+fn write_lyric(path: &Path, text: &str) -> bool {
     if text.trim().is_empty() {
-        return;
+        return false;
     }
-    // 只在不存在或内容不同时覆盖 —— 用户在本地修过的时间轴不该被冲掉
+    let norm = |s: &str| s.replace("\r\n", "\n").trim_end().to_string();
     if let Ok(old) = std::fs::read_to_string(path) {
-        if old.len() == text.len() {
-            return;
+        if norm(&old) == norm(text) {
+            return true;
         }
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
     }
-    let _ = std::fs::write(path, text.as_bytes());
+    // 先写同目录唯一临时文件再原子改名，杜绝中途异常写出一半的 .lrc，也防并发写同名冲突
+    static LRC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = LRC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lrc".into());
+    let tmp = path.with_file_name(format!(".{fname}.{seq}.dltmp"));
+    if std::fs::write(&tmp, text.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// 刚落盘的文件可能被杀毒/索引器短暂锁定：原地短退避重试改名，避免为一次瞬态占用重下整个音频。
+fn rename_with_retry(
+    from: &Path,
+    to: &Path,
+    cancelled: &dyn Fn() -> bool,
+    paused: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 4 {
+                    if cancelled() || paused() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "临时文件改名为成品失败（{} → {}）：{last_err}",
+        from.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        to.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+    ))
 }
 
 /// 链接刷新：按平台重新解析（adapter 自己知道怎么拿新地址）
@@ -652,6 +793,57 @@ mod tests {
     }
 
     #[test]
+    fn write_lyric_overwrites_equal_length_different_content_and_uses_atomic_replace() {
+        let dir = std::env::temp_dir().join(format!("aurora_lyric_write_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lrc = dir.join("test.lrc");
+
+        let v1 = "[00:01.00]春眠不觉晓\n[00:02.00]处处闻啼鸟";
+        let v2 = "[00:01.00]夜来风雨声\n[00:03.00]花落知多少";
+        // 构造两组字节长度完全相同但文本不同的歌词（旧实现按 len() 比较会漏写第二组）
+        assert_eq!(v1.len(), v2.len(), "测试前置：两组歌词字节长度必须相等");
+
+        assert!(write_lyric(&lrc, v1));
+        assert_eq!(std::fs::read_to_string(&lrc).unwrap(), v1);
+
+        assert!(write_lyric(&lrc, v2));
+        assert_eq!(std::fs::read_to_string(&lrc).unwrap(), v2, "等长但内容不同的歌词必须被覆盖写入");
+
+        // CRLF/LF 差异视为内容相同：不覆盖且不留临时文件
+        let mtime_before = std::fs::metadata(&lrc).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(write_lyric(&lrc, &v2.replace('\n', "\r\n")));
+        let mtime_after = std::fs::metadata(&lrc).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after, "换行符差异归一化后内容相同不应重写文件");
+
+        // 目录里不应残留任何 .dltmp 临时文件
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("dltmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "原子替换后不得残留 .dltmp 临时文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_with_retry_moves_part_to_final_name() {
+        let dir = std::env::temp_dir().join(format!("aurora_rename_retry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("a.part");
+        let to = dir.join("a.mp3");
+        std::fs::write(&from, b"ID3-audio").unwrap();
+        assert!(rename_with_retry(&from, &to, &|| false, &|| false).is_ok());
+        assert!(to.is_file() && !from.exists());
+        // 源不存在时重试 5 次后返回 Err 而不是 panic
+        assert!(rename_with_retry(&from, &to, &|| false, &|| false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn part_file_isolated_per_task_and_reset_on_url_change() {
         let dir = std::env::temp_dir().join(format!("aurora_part_iso_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -680,7 +872,22 @@ mod tests {
 
         let p1 = part_path(&dir, &t1);
         let p2 = part_path(&dir, &t2);
-        assert_ne!(p1, p2, "并发任务 .part 必须隔离");
+        // 同一曲目稳定键相同（入队去重保证同曲目同时只有一个在途任务），
+        // 使取消后重下 / 重启恢复能复用旧 .part 断点续传；不同曲目则按 song_id 隔离。
+        assert_eq!(p1, p2, "同一曲目稳定键命名 .part 跨 task.id 保持一致供续传");
+        let mut other_song = t2.song.clone();
+        other_song.song_id = "different-song-id".into();
+        let t3 = DownloadTask::new(other_song, 3, Quality::High);
+        assert_ne!(p1, part_path(&dir, &t3), "不同曲目 .part 路径必须隔离");
+
+        // clean_part_files 同时清掉新稳定键与旧 task.id 命名的残留 .part 和 .url
+        clean_part(&p1);
+        let _ = std::fs::write(&p1, b"partial-A");
+        let legacy_part = dir.join(format!("{}.{}.part", tasks::file_stem(&t1.song), t1.id));
+        let _ = std::fs::write(&legacy_part, b"legacy-partial");
+        clean_part_files(&dir, &t1);
+        assert!(!p1.exists(), "clean_part_files 应清掉 .part");
+        assert!(!legacy_part.exists(), "clean_part_files 应一并清掉旧 task.id 命名的残留 .part");
 
         // 真实顺序：首次准备（写 URL 标记）→ 下载写出半截 → 恢复时再次准备
         prepare_part_for_url(&p1, "https://cdn1.example/a.flac");

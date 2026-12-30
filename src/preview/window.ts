@@ -36,7 +36,7 @@ export function getCurrentWindow() {
     setFocus: noop,
     isMaximized: async () => false,
     isVisible: async () => true,
-    innerSize: async () => ({ width: 1320, height: 860 }),
+    innerSize: async () => ({ width: 1490, height: 960 }),
     outerSize: async () => ({ width: 960, height: 200 }),
     outerPosition: async () => ({ x: 0, y: 0 }),
     scaleFactor: async () => 1,

@@ -370,7 +370,8 @@ fn run_exclusive(
         // 用户听到的就是"空格暂停后一直嘟嘟嘟嘟"。
         // 独占缓冲区必须用静音把它填掉，否则设备永远在回放那块残留。
         if flags.paused.load(Ordering::Acquire) {
-            let pad = space.min(480);
+            // 🔴 必须写满全部可写空间 space（不能只写 min(480)）：未覆盖区域会保留旧 PCM 被设备循环播放
+            let pad = space.max(1);
             let need = pad * bytes_per_frame;
             if scratch.len() < need {
                 scratch.resize(need, 0);
@@ -385,7 +386,7 @@ fn run_exclusive(
         // 用户听到的就是"2-3 秒一段循环"。
         if flags.drain.load(Ordering::Acquire) {
             while consumer.pop().is_ok() {}
-            let pad = space.min(480);
+            let pad = space.max(1);
             let need = pad * bytes_per_frame;
             if scratch.len() < need {
                 scratch.resize(need, 0);
@@ -402,8 +403,11 @@ fn run_exclusive(
         let avail_frames = consumer.slots() / ch;
         let frames = space.min(avail_frames);
         if frames == 0 {
-            // 真的没数据：写一小块静音维持设备不断流，但**不推进位置**
-            let pad = space.min(64);
+            // 🔴 欠载（ring 无数据且非暂停）：必须写满全部可写空间 space 静音！
+            //    旧代码只写 min(64) 帧——WASAPI 独占环形缓冲区里未被覆盖的区域会保留
+            //    上一首音频的 PCM 残片并被设备循环回放，形成「连续电流/嘟嘟杂音」。
+            //    这里把 space 帧全部填 0 提交，同时不推进位置时钟。
+            let pad = space.max(1);
             let need = pad * bytes_per_frame;
             if scratch.len() < need {
                 scratch.resize(need, 0);

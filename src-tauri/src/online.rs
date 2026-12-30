@@ -72,7 +72,7 @@ pub fn sniff_audio(head: &[u8]) -> Option<&'static str> {
 
 /// 探测直链是否为可用音频（Range 拉前 64KB，看魔数）。
 /// 返回 Ok(Some(ext)) 说明能听。
-fn probe_url(client: &reqwest::blocking::Client, url: &str, referer: &str) -> Result<Option<String>, String> {
+pub(crate) fn probe_url(client: &reqwest::blocking::Client, url: &str, referer: &str) -> Result<Option<String>, String> {
     let mut req = client
         .get(url)
         .header("Range", "bytes=0-65535")
@@ -181,7 +181,33 @@ fn online_add_impl(
             .cloned()
     }) {
         if !hit.filepath.is_empty() && Path::new(&hit.filepath).is_file() {
-            return add_result_json("already", &hit, "已在歌曲列表中");
+            // 真 LRU：命中已有缓存时刷新最近使用时间 cached_at（60 秒节流落盘，避免频繁写库）
+            let mut fresh_hit = hit.clone();
+            let mut touched = false;
+            if fresh_hit.missing {
+                // 本地缓存文件确认存在 → 清除「未缓存缺失」置灰标记
+                fresh_hit.missing = false;
+                touched = true;
+            }
+            if let Some(om) = &mut fresh_hit.online {
+                let now = now_ts();
+                if now - om.cached_at >= 60 {
+                    om.cached_at = now;
+                    touched = true;
+                }
+            }
+            if touched {
+                let updated_meta = fresh_hit.online.clone();
+                let hid = fresh_hit.id.clone();
+                state.write(|d| {
+                    if let Some(s) = d.songs.iter_mut().find(|s| s.id == hid) {
+                        s.online = updated_meta;
+                        s.missing = false;
+                    }
+                });
+                state.save_library();
+            }
+            return add_result_json("already", &fresh_hit, "已在歌曲列表中");
         }
         crate::logger::log(&format!(
             "[在线收听] 缓存暂缺，保留原在线索引尝试重新缓存：{} - {} (id={})",
@@ -218,7 +244,8 @@ fn online_add_impl(
         _ => {}
     }
     if streams_opt.is_none() {
-        if let Some(v) = builtin_resolve(source_id, track_id, title, artist, album) {
+        let creds = state.credentials.all();
+        if let Some(v) = builtin_resolve(source_id, track_id, title, artist, album, &creds) {
             streams_opt = Some(v);
         }
     }
@@ -265,11 +292,18 @@ fn online_add_impl(
     for s in ordered {
         match probe_url(&client, &s.url, &s.referer) {
             Ok(Some(ext)) => {
+                crate::sources::health::note_stream_url_result(&s.url, true, "");
                 picked = Some((s, ext));
                 break;
             }
-            Ok(None) => last_err = "返回内容不是音频".into(),
-            Err(e) => last_err = e,
+            Ok(None) => {
+                crate::sources::health::note_stream_url_result(&s.url, false, "返回内容不是音频");
+                last_err = "返回内容不是音频".into();
+            }
+            Err(e) => {
+                crate::sources::health::note_stream_url_result(&s.url, false, &e);
+                last_err = e;
+            }
         }
     }
     let Some((stream, ext)) = picked else {
@@ -291,11 +325,13 @@ fn online_add_impl(
     let ext_clean = if ext.is_empty() { "mp3".to_string() } else { ext };
     let dest = dir.join(format!("{id}.{ext_clean}"));
     if let Err(e) = download_cache(&client, &stream.url, &stream.referer, &dest, || false) {
+        crate::sources::health::note_stream_url_result(&stream.url, false, &format!("缓存下载失败：{e}"));
         return add_result_json("failed", &Song::default(), &format!("下载缓存失败：{e}"));
     }
     let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
     if size < 1024 {
         let _ = std::fs::remove_file(&dest);
+        crate::sources::health::note_stream_url_result(&stream.url, false, "下载缓存内容过小（<1KB）");
         return add_result_json("failed", &Song::default(), "缓存内容过小，可能不是有效音频");
     }
     // 5.2) 平台错误提示音哨兵（2026-12-26）：未登录/音源失效的酷我会返回一段
@@ -313,6 +349,7 @@ fn online_add_impl(
                 duration_secs
             );
             crate::logger::log(&format!("[在线收听] {msg}"));
+            crate::sources::health::note_stream_url_result(&stream.url, false, &msg);
             return add_result_json("failed", &Song::default(), &msg);
         }
     }
@@ -331,7 +368,7 @@ fn online_add_impl(
 
     // 5.6) 歌词：读内置 adapter 的 lyric（网易/酷狗/QQ 都有），写成同目录 .lrc，
     //      这样播放时的 findLyric(cache path) 能直接找到
-    let lrc_path = fetch_lyric_to_file(source_id, track_id, title, artist, album, &dest);
+    let lrc_path = fetch_lyric_to_file(source_id, track_id, title, artist, album, &dest, &state.credentials.all());
     let lrc_path_str = lrc_path.unwrap_or_default();
 
     // 6) 入库：在线歌（filepath 指向缓存文件）
@@ -352,6 +389,7 @@ fn online_add_impl(
             cached_at: now_ts(),
             key: key.clone(),
         }),
+        missing: false,
     };
     state.write(|d| {
         if let Some(existing) = d.songs.iter_mut().find(|s| s.id == id) {
@@ -376,27 +414,29 @@ fn online_add_impl(
     add_result_json("added", &song, "已加入歌曲列表")
 }
 
-/// 内置 adapter 降级取链（暂时只有三家平台实现了内置 resolve；失败返回 None）
+/// 内置 adapter 降级取链（暂时只有三家平台实现了内置 resolve；失败返回 None）。
+/// 🔴 必须带登录凭据 `creds`（2026-12-30 修复：此前硬编码空 `Vec::new()`，导致已登录用户在在线收听内置兜底时
+///    QQ 完全无 Cookie 取链失败、网易/酷狗拿不到会员音质——典型的「真登录、假取链」）。
 fn builtin_resolve(
     source_id: &str,
     track_id: &str,
     title: &str,
     artist: &str,
     album: &str,
+    creds: &[crate::download::credential::PlatformCredential],
 ) -> Option<Vec<crate::download::types::AudioStream>> {
     let _ = (title, artist, album);
-    let creds: Vec<crate::download::credential::PlatformCredential> = Vec::new();
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(http::ua_pc())
         .build()
         .ok()?;
-    let adapter = crate::download::adapters::find_with(source_id, &creds)?;
+    let adapter = crate::download::adapters::find_with(source_id, creds)?;
     let song = adapter
         .resolve_track(
             &client,
             track_id,
-            &crate::download::types::normalize_chain(&[Quality::High]),
+            &crate::download::types::normalize_chain(&[Quality::High, Quality::Standard, Quality::Low]),
         )
         .ok()?;
     if song.streams.is_empty() {
@@ -406,137 +446,170 @@ fn builtin_resolve(
     }
 }
 
-/// 判断某个缓存文件是否受「正在播放」保护（纯函数，便于单测）：
-/// 只有当它就是引擎当前装载路径、且引擎正在出声时才保护。
-fn cache_file_protected(path: &str, loaded: Option<&str>, playing: bool) -> bool {
-    playing
+/// 判断路径是否为在线音频缓存文件（只认音频扩展名；`.lrc` 歌词、`.part` 下载临时文件一律排除）
+pub(crate) fn is_stream_audio_file(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "mp3" | "flac" | "wav" | "ogg" | "aac" | "m4a" | "opus")
+}
+
+/// 当前引擎已装载的缓存文件受保护（**含暂停中**：只要文件仍是引擎当前装载路径就不删）。
+fn cache_file_protected(path: &str, loaded: Option<&str>) -> bool {
+    !path.is_empty()
         && loaded
             .map(|lp| !lp.is_empty() && lp.eq_ignore_ascii_case(path))
             .unwrap_or(false)
 }
 
-fn is_active_play_path(path: &str) -> bool {
+pub(crate) fn is_active_play_path(path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    cache_file_protected(
-        path,
-        crate::native_playback::loaded_path().as_deref(),
-        crate::native_playback::is_playing(),
-    )
+    cache_file_protected(path, crate::native_playback::loaded_path().as_deref())
 }
 
-/// LRU 淘汰：缓存总量 > 1GB 时，按 cached_at 最旧删除（同时删除库里的在线歌记录）。
-/// 正在播放的缓存文件绝不淘汰，否则播放到一半文件消失。
+/// LRU 淘汰（2026-12-30 收藏与缓存解耦拍板）：
+/// - 缓存音频总量超过 1GB 时，按 `online.cached_at`（最近使用时间）从最旧开始清理**音频缓存文件**；
+/// - **只清理缓存介质，绝不删除曲库里的在线歌记录，绝不动任何自建歌单的引用** ——
+///   下次播放该歌时由 `online_add` 的 `reuse_old` 机制自动重新下载缓存；
+/// - `.lrc` 歌词与 `.part` 临时文件不纳入淘汰；当前引擎装载的文件（含暂停中）不淘汰。
 pub fn enforce_cache_limit(state: &AppState) {
+    enforce_cache_limit_with(state, CACHE_LIMIT_BYTES);
+}
+
+pub(crate) fn enforce_cache_limit_with(state: &AppState, limit_bytes: u64) {
     let dir = stream_dir(&state.dir);
     let Ok(rd) = std::fs::read_dir(&dir) else { return };
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    // path_key → 最近使用时间（秒），优先取持久化的 cached_at，回退文件 mtime
+    let cached_map: std::collections::HashMap<String, i64> = state.read(|d| {
+        let mut m = std::collections::HashMap::new();
+        for s in &d.songs {
+            if let Some(o) = &s.online {
+                m.insert(path_key(&s.filepath), o.cached_at);
+            }
+        }
+        m
+    });
+    let mut files: Vec<(PathBuf, u64, i64)> = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
-        if !p.is_file() {
-            continue;
+        if !is_stream_audio_file(&p) {
+            continue; // 跳过 .lrc / .part 等非音频文件
         }
-        // 只统计缓存文件（<id>.<ext> / .part 也行）
         let meta = match e.metadata() {
             Ok(m) => m,
             Err(_) => continue,
         };
-        files.push((p, meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+        let mtime_sec = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let last_used = cached_map
+            .get(&path_key(&p.to_string_lossy()))
+            .copied()
+            .filter(|v| *v > 0)
+            .unwrap_or(mtime_sec);
+        files.push((p, meta.len(), last_used));
     }
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
-    if total <= CACHE_LIMIT_BYTES {
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= limit_bytes {
         return;
     }
     files.sort_by_key(|f| f.2);
-    let mut removed_paths: Vec<String> = Vec::new();
+    let mut remaining = total;
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
     for (p, len, _) in files {
-        if total <= CACHE_LIMIT_BYTES {
+        if remaining <= limit_bytes {
             break;
         }
         if is_active_play_path(&p.to_string_lossy()) {
             continue;
         }
         if std::fs::remove_file(&p).is_ok() {
-            total = total.saturating_sub(len);
-            removed_paths.push(p.to_string_lossy().to_string());
+            remaining = remaining.saturating_sub(len);
+            freed_bytes += len;
+            removed_files += 1;
         }
     }
-    if !removed_paths.is_empty() {
-        // 🔴 2026-12-30 修复：原条件 `s.online.is_some() && !removed` 写反了，
-        //    会把所有本地歌（online=None）全删掉！正确条件是：
-        //    只移除「在线歌 且 缓存文件刚被淘汰」的记录，本地歌和未淘汰在线歌全部保留。
-        //    路径比较统一走 path_key（大小写/斜杠归一化），并同步剔除歌单里的失效引用。
-        let removed_keys: std::collections::HashSet<String> =
-            removed_paths.iter().map(|p| path_key(p)).collect();
-        let mut removed_desc: Vec<String> = Vec::new();
-        state.write(|d| {
-            d.songs.retain(|s| {
-                let drop_me = s.online.is_some() && removed_keys.contains(&path_key(&s.filepath));
-                if drop_me {
-                    removed_desc.push(format!("{} - {}", s.title, s.artist));
-                }
-                !drop_me
-            });
-            if !removed_desc.is_empty() {
-                let alive: std::collections::HashSet<String> =
-                    d.songs.iter().map(|s| s.id.clone()).collect();
-                for pl in &mut d.playlists {
-                    pl.song_ids.retain(|id| alive.contains(id));
-                }
-            }
-        });
-        state.save_library();
+    if removed_files > 0 {
+        // LRU 淘汰掉的在线歌缓存同步标 missing=true（置灰显示「缺失」），曲库与歌单保留
+        sync_online_cache_missing(state);
         crate::logger::log(&format!(
-            "[在线收听] LRU 清理缓存 {} 个文件，移除对应在线歌 {} 首（本地歌不动）：{}",
-            removed_paths.len(),
-            removed_desc.len(),
-            removed_desc.join("、")
+            "[在线收听] LRU 仅清理音频缓存介质 {removed_files} 个（释放 {} MB），曲库索引与歌单引用全部保留",
+            freed_bytes / (1024 * 1024)
         ));
     }
 }
 
-/// 清理所有在线缓存（设置里「清理在线缓存」按钮）。
-/// - 正在播放的缓存文件跳过不删，对应歌曲记录也保留（不中断当前听歌）；
-/// - 只有文件确实已删除（或本就不存在）时才移除对应库记录，避免「库里没了、文件还在」。
+/// 同步在线歌的「本地缓存缺失」标记：当且仅当本地缓存音频文件不在磁盘上时 `missing = true`。
+///
+/// 口径（2026-12-30 用户拍板）：
+/// - 清理在线缓存 / LRU 淘汰后，曲库与歌单引用保留，但这些在线歌要在列表里**置灰并显示「缺失」标记**；
+/// - 与本地歌不同：在线歌 `missing=true` **不阻止播放**，点击时照常走 onlineAdd 自动重下缓存，重下成功后自动清回 `false`；
+/// - 绝不删除 Song 记录或歌单引用。
+pub fn sync_online_cache_missing(state: &AppState) -> usize {
+    let pending: Vec<(String, bool, bool)> = state.read(|d| {
+        d.songs
+            .iter()
+            .filter(|s| s.online.is_some())
+            .map(|s| {
+                let want_missing = s.filepath.is_empty() || !Path::new(&s.filepath).is_file();
+                (s.id.clone(), s.missing, want_missing)
+            })
+            .filter(|(_, cur, want)| cur != want)
+            .collect()
+    });
+    let n = pending.len();
+    if n > 0 {
+        state.write(|d| {
+            for (id, _, want_missing) in &pending {
+                if let Some(s) = d.songs.iter_mut().find(|s| &s.id == id) {
+                    s.missing = *want_missing;
+                }
+            }
+        });
+        state.save_library();
+    }
+    n
+}
+
+/// 清理所有在线缓存（设置里「清理在线缓存」按钮，2026-12-30 解耦口径）：
+/// 只删除音频缓存文件释放磁盘空间（当前引擎装载的曲目跳过），**不删除曲库在线歌记录、不动歌单引用**。
 pub fn clear_cache(state: &AppState) -> serde_json::Value {
     let dir = stream_dir(&state.dir);
     let mut removed = 0usize;
-    let mut cleared_keys: Vec<String> = Vec::new();
+    let mut freed_bytes = 0u64;
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let p = e.path();
-            if !p.is_file() {
+            if !is_stream_audio_file(&p) {
                 continue;
             }
             if is_active_play_path(&p.to_string_lossy()) {
                 continue;
             }
-            if std::fs::remove_file(&p).is_ok() || !p.exists() {
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&p).is_ok() {
                 removed += 1;
-                cleared_keys.push(path_key(&p.to_string_lossy()));
+                freed_bytes += len;
             }
         }
     }
-    let before = state.read(|d| d.songs.len());
-    state.write(|d| {
-        d.songs.retain(|s| {
-            !(s.online.is_some() && cleared_keys.iter().any(|k| k == &path_key(&s.filepath)))
-        });
-        // 同步剔除歌单中已移除在线歌的 id，本地歌与其他有效引用不动
-        let alive: std::collections::HashSet<String> =
-            d.songs.iter().map(|s| s.id.clone()).collect();
-        for pl in &mut d.playlists {
-            pl.song_ids.retain(|id| alive.contains(id));
-        }
-    });
-    state.save_library();
-    let after = state.read(|d| d.songs.len());
+    // 清理后把本地已无缓存的在线歌同步标为 missing=true（列表置灰显示「缺失」，点击自动重下）
+    let marked_missing = sync_online_cache_missing(state);
     crate::logger::log(&format!(
-        "[在线收听] 已清理缓存 {removed} 个文件，移除在线歌 {} 首（在播/删除失败记录已保留）",
-        before - after
+        "[在线收听] 已清理在线音频缓存 {removed} 个（释放 {} MB），曲库与歌单收藏保留（{marked_missing} 首未缓存已标灰，再次播放自动重下）",
+        freed_bytes / (1024 * 1024)
     ));
-    json!({ "removed": removed, "removedSongs": before - after })
+    json!({ "removed": removed, "removedSongs": 0, "freedBytes": freed_bytes, "markedMissing": marked_missing })
 }
 
 /// 当前在线缓存占用（字节 + 文件数）
@@ -580,7 +653,10 @@ pub fn remove_online_after_download(state: &AppState, source_id: &str, track_id:
         });
     });
     for f in &removed_files {
-        remove_cache_files(f);
+        // 当前引擎正装载的缓存文件不删（保护在播/暂停曲目）
+        if !is_active_play_path(f) {
+            remove_cache_files(f);
+        }
     }
     if !removed_files.is_empty() {
         state.save_library();
@@ -591,19 +667,30 @@ pub fn remove_online_after_download(state: &AppState, source_id: &str, track_id:
 
 /// 下载完成入库时用：按 标题+歌手 找在线歌并移除（下载源可能和在线收听用的源不同）。
 /// 返回被移除的在线歌 id。
-pub fn remove_online_after_download_by_meta(state: &AppState, title: &str, artist: &str) -> Vec<String> {
+/// 显式「重下高音质」专用：跨平台找同款在线歌并移除（严格校验歌手非空且时长差 ≤ 3 秒，
+/// 避免把同名 Live 版/翻唱版或无歌手同名歌误并）。普通下载不调此函数（只按精确 online.key 原位继承）。
+pub fn remove_online_after_download_by_meta(
+    state: &AppState,
+    title: &str,
+    artist: &str,
+    duration_ms: u64,
+) -> Vec<String> {
     let tn = title.trim().to_lowercase();
     let an = artist.trim().to_lowercase();
-    if tn.is_empty() {
+    if tn.is_empty() || an.is_empty() {
         return Vec::new();
     }
     let mut removed_files: Vec<String> = Vec::new();
     let mut removed_ids: Vec<String> = Vec::new();
     state.write(|d| {
         d.songs.retain(|s| {
+            let dur_match = duration_ms == 0
+                || s.duration == 0
+                || s.duration.abs_diff(duration_ms) <= 3_000;
             let hit = s.online.is_some()
                 && s.title.trim().to_lowercase() == tn
-                && (an.is_empty() || s.artist.trim().to_lowercase() == an);
+                && s.artist.trim().to_lowercase() == an
+                && dur_match;
             if hit {
                 removed_ids.push(s.id.clone());
                 if !s.filepath.is_empty() && Path::new(&s.filepath).is_file() {
@@ -615,10 +702,12 @@ pub fn remove_online_after_download_by_meta(state: &AppState, title: &str, artis
     });
     if !removed_ids.is_empty() {
         for f in &removed_files {
-            remove_cache_files(f);
+            if !is_active_play_path(f) {
+                remove_cache_files(f);
+            }
         }
         state.save_library();
-        crate::logger::log(&format!("[在线收听] 下载完成入库，移除同款在线歌: {title} - {artist}"));
+        crate::logger::log(&format!("[在线收听] 重下高音质入库，移除跨源同款在线缓存: {title} - {artist}"));
     }
     removed_ids
 }
@@ -634,55 +723,69 @@ pub fn should_replace_low_bitrate(old_bitrate: u32, new_bitrate: u32) -> bool {
 ///
 /// 仅当新文件码率确实高于旧文件时才替换，避免误删等码率的已有文件。
 /// 返回被移除的旧 id（供调用方把歌单 id 替换成新歌 id）。
+/// 显式「重下高音质」专用替换（普通下载默认不调用）：
+/// - 歌手非空且严格相等，双方时长已知时时长差 ≤ 3 秒（防误删不同版本）；
+/// - 码率确实更高；不删除当前引擎装载中的文件；
+/// - **只有成功送进回收站（或文件本就不存在）才真正移出索引**，trash 失败保留索引防重扫幽灵复活。
 pub fn replace_low_bitrate_local(
     state: &AppState,
     new_id: &str,
     title: &str,
     artist: &str,
     new_bitrate: u32,
+    new_duration_ms: u64,
 ) -> Vec<String> {
     let tn = title.trim().to_lowercase();
     let an = artist.trim().to_lowercase();
-    if tn.is_empty() || new_bitrate == 0 {
+    if tn.is_empty() || an.is_empty() || new_bitrate == 0 {
         return Vec::new();
     }
-    let mut removed_files: Vec<String> = Vec::new();
-    let mut removed_ids: Vec<String> = Vec::new();
-    state.write(|d| {
-        d.songs.retain(|s| {
-            let is_old_local = s.id != new_id
-                && s.online.is_none()
-                && s.title.trim().to_lowercase() == tn
-                && (an.is_empty() || s.artist.trim().to_lowercase() == an);
-            if !is_old_local {
-                return true;
-            }
-            // 读旧文件码率：必须确实低于新文件码率（新码率不明或旧码率不明时不替换）
-            let old_br = crate::download::tagging::read_track_meta(&s.filepath)
-                .and_then(|m| m.bitrate)
-                .unwrap_or(0);
-            if !should_replace_low_bitrate(old_br, new_bitrate) {
-                return true;
-            }
-            removed_ids.push(s.id.clone());
-            if !s.filepath.is_empty() && Path::new(&s.filepath).is_file() {
-                removed_files.push(s.filepath.clone());
-            }
-            false
-        });
+    // 锁外收集候选并读码率判断，避免持锁做磁盘/回收站 IO
+    let candidates: Vec<(String, String)> = state.read(|d| {
+        d.songs
+            .iter()
+            .filter(|s| {
+                s.id != new_id
+                    && s.online.is_none()
+                    && s.title.trim().to_lowercase() == tn
+                    && s.artist.trim().to_lowercase() == an
+                    && (new_duration_ms == 0
+                        || s.duration == 0
+                        || s.duration.abs_diff(new_duration_ms) <= 3_000)
+            })
+            .map(|s| (s.id.clone(), s.filepath.clone()))
+            .collect()
     });
-    if !removed_ids.is_empty() {
-        for f in &removed_files {
-            // 走回收站；失败只记日志（索引已移除，文件留在原处也不丢）
-            match crate::local_delete::trash(f) {
-                Ok(_) => crate::logger::log(&format!(
-                    "[重下高音质] 旧低码率文件已移入回收站: {f}"
-                )),
-                Err(e) => crate::logger::log(&format!(
-                    "[重下高音质] 旧低码率文件移回收站失败（已从索引移除）: {f} · {e}"
-                )),
-            }
+    let mut removed_ids: Vec<String> = Vec::new();
+    for (id, fp) in candidates {
+        if is_active_play_path(&fp) {
+            continue; // 正在装载播放/暂停的文件绝不动
         }
+        let old_br = crate::download::tagging::read_track_meta(&fp)
+            .and_then(|m| m.bitrate)
+            .unwrap_or(0);
+        if !should_replace_low_bitrate(old_br, new_bitrate) {
+            continue;
+        }
+        if !Path::new(&fp).is_file() {
+            removed_ids.push(id);
+            continue;
+        }
+        match crate::local_delete::trash(&fp) {
+            Ok(_) => {
+                crate::logger::log(&format!("[重下高音质] 旧低码率文件已移入回收站: {fp}"));
+                removed_ids.push(id);
+            }
+            Err(e) => crate::logger::log(&format!(
+                "[重下高音质] 旧低码率文件移回收站失败（保留索引）: {fp} · {e}"
+            )),
+        }
+    }
+    if !removed_ids.is_empty() {
+        let set: std::collections::HashSet<String> = removed_ids.iter().cloned().collect();
+        state.write(|d| {
+            d.songs.retain(|s| !set.contains(&s.id));
+        });
         state.save_library();
     }
     removed_ids
@@ -728,12 +831,12 @@ mod cache_protect_tests {
     use super::cache_file_protected;
 
     #[test]
-    fn protects_only_loaded_playing_file() {
-        assert!(cache_file_protected("C:/stream/a.mp3", Some("c:/stream/A.mp3"), true));
-        assert!(!cache_file_protected("C:/stream/a.mp3", Some("C:/stream/a.mp3"), false));
-        assert!(!cache_file_protected("C:/stream/a.mp3", Some("C:/stream/b.mp3"), true));
-        assert!(!cache_file_protected("C:/stream/a.mp3", None, true));
-        assert!(!cache_file_protected("", Some(""), true));
+    fn protects_loaded_file_even_when_paused() {
+        // 当前装载的文件无论正在播放还是暂停中都受保护（不再要求 playing == true）
+        assert!(cache_file_protected("C:/stream/a.mp3", Some("c:/stream/A.mp3")));
+        assert!(!cache_file_protected("C:/stream/a.mp3", Some("C:/stream/b.mp3")));
+        assert!(!cache_file_protected("C:/stream/a.mp3", None));
+        assert!(!cache_file_protected("", Some("C:/stream/a.mp3")));
     }
 }
 
@@ -779,8 +882,9 @@ fn fetch_lyric_to_file(
     artist: &str,
     album: &str,
     audio_path: &Path,
+    creds: &[crate::download::credential::PlatformCredential],
 ) -> Option<String> {
-    let text = fetch_lyric_text(source_id, track_id, name, artist, album)?;
+    let text = fetch_lyric_text(source_id, track_id, name, artist, album, creds)?;
     let text = text.trim();
     if text.is_empty() || text.contains("纯音乐") {
         return None;
@@ -799,6 +903,7 @@ fn fetch_lyric_text(
     name: &str,
     artist: &str,
     album: &str,
+    creds: &[crate::download::credential::PlatformCredential],
 ) -> Option<String> {
     // 1) 脚本：当前音源声明了该平台的 lyric 动作
     if let Some(Ok(lyric)) =
@@ -809,20 +914,23 @@ fn fetch_lyric_text(
     // 2) 内置接口：只有原有的三家（网易/酷狗/QQ）adapter 自带 lyric；
     //    酷我/咪咕不再做内置歌词接口（2026-12-17 用户要求：接口失效不好处理），只走脚本 lyric。
     match source_id {
-        "netease" | "kugou" | "qqmusic" => builtin_adapter_lyric(source_id, track_id),
+        "netease" | "kugou" | "qqmusic" => builtin_adapter_lyric(source_id, track_id, creds),
         _ => None,
     }
 }
 
 /// 内置 adapter 的 lyric（网易/酷狗/QQ 有实现；走 resolve_track 顺手拿 lyric_text）
-fn builtin_adapter_lyric(source_id: &str, track_id: &str) -> Option<String> {
-    let creds: Vec<crate::download::credential::PlatformCredential> = Vec::new();
+fn builtin_adapter_lyric(
+    source_id: &str,
+    track_id: &str,
+    creds: &[crate::download::credential::PlatformCredential],
+) -> Option<String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent(http::ua_pc())
         .build()
         .ok()?;
-    let adapter = crate::download::adapters::find_with(source_id, &creds)?;
+    let adapter = crate::download::adapters::find_with(source_id, creds)?;
     let chain = crate::download::types::normalize_chain(&[Quality::High]);
     let song = adapter.resolve_track(&client, track_id, &chain).ok()?;
     Some(song.lyric_text)
@@ -858,7 +966,7 @@ pub fn repair_online(state: &AppState, song_id: &str) -> serde_json::Value {
     let mut cover_ok = crate::download::tagging::read_cover(&song.filepath).is_some();
     if !cover_ok {
         // 找封面 URL：先看本地是否有对应搜索结果缓存？没有则从内置 adapter/脚本元信息里拿
-        if let Some(url) = cover_url_for(&meta.source_id, &meta.track_id, &song.title, &song.artist) {
+        if let Some(url) = cover_url_for(&meta.source_id, &meta.track_id, &song.title, &song.artist, &state.credentials.all()) {
             match crate::download::tagging::fetch_remote_cover(&url, "") {
                 Ok(cover) => {
                     if crate::download::tagging::write_cover_only(&song.filepath, &cover).is_ok() {
@@ -882,6 +990,7 @@ pub fn repair_online(state: &AppState, song_id: &str) -> serde_json::Value {
             &song.artist,
             &song.album,
             path,
+            &state.credentials.all(),
         ) {
             lyric_path = lp;
             lyric_ok = true;
@@ -904,16 +1013,21 @@ pub fn repair_online(state: &AppState, song_id: &str) -> serde_json::Value {
 
 /// 尝试获取在线歌的封面 URL：内置 adapter 的搜索/详情里拿（酷我 PICPATH 为空时拿不到）。
 /// 目前仅网易/酷狗/QQ 的 adapter 或脚本可能提供；拿不到返回 None。
-fn cover_url_for(source_id: &str, track_id: &str, _title: &str, _artist: &str) -> Option<String> {
+fn cover_url_for(
+    source_id: &str,
+    track_id: &str,
+    _title: &str,
+    _artist: &str,
+    creds: &[crate::download::credential::PlatformCredential],
+) -> Option<String> {
     match source_id {
         "netease" | "kugou" | "qqmusic" => {
-            let creds: Vec<crate::download::credential::PlatformCredential> = Vec::new();
             let client = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
                 .user_agent(http::ua_pc())
                 .build()
                 .ok()?;
-            let adapter = crate::download::adapters::find_with(source_id, &creds)?;
+            let adapter = crate::download::adapters::find_with(source_id, creds)?;
             let chain = crate::download::types::normalize_chain(&[Quality::High]);
             let song = adapter.resolve_track(&client, track_id, &chain).ok()?;
             if song.cover_url.is_empty() {

@@ -9,6 +9,13 @@ import { useSettings } from "@/store/settings";
 import { useApp } from "@/store/app";
 import { toast } from "@/store/toast";
 import {
+  DEFAULT_LYRICS_BG_OPACITY,
+  normalizeLyricsBgOpacity,
+  normalizeLyricsBgPick,
+  resolveLyricsBgSrc,
+  useLyricsBgCustom,
+} from "@/lib/lyricsBg";
+import {
   blendAnchor,
   estimatePosition,
   makeAnchor,
@@ -69,6 +76,15 @@ export function LyricsPanel({ className }: { className?: string }) {
   const cover = useLocalCover(song?.filepath);
   const fluidOn = Boolean(settings.get("lyricFluidBackdrop", true));
   const fluidIntensity = Number(settings.get("lyricFluidIntensity", 60)) || 60;
+  // 歌词栏插画背景（设置 → 外观 → 歌词栏背景图；默认开启内置 1、透明度 30%）
+  const lyricsBgEnabled = settings.get<boolean>("lyricsBgEnabled", true);
+  const lyricsBgOpacity = normalizeLyricsBgOpacity(
+    settings.get("lyricsBgOpacity", DEFAULT_LYRICS_BG_OPACITY)
+  );
+  const lyricsBgPick = normalizeLyricsBgPick(settings.get("lyricsBuiltinBgPick", 1));
+  const lyricsBgCustomSrc = useLyricsBgCustom((s) => s.customSrc);
+  const lyricsBgSrc = resolveLyricsBgSrc(lyricsBgCustomSrc, lyricsBgPick);
+  const lyricsBgActive = lyricsBgEnabled && lyricsBgOpacity > 0;
   // 字号档位：0=小 1=中 2=大，默认最小档（和改动前一致）
   const fontStep = Math.min(
     2,
@@ -303,7 +319,7 @@ export function LyricsPanel({ className }: { className?: string }) {
   };
 
   return (
-    <section className={cn("relative flex min-h-0 flex-col overflow-hidden rounded-card glass p-4", className)}>
+    <section className={cn("relative isolate flex min-h-0 flex-col overflow-hidden rounded-card glass p-4", className)}>
       {/* 流体背景：垫在内容之下，pointer-events:none 不拦点击 */}
       {fluidOn && (
         <FluidBackdrop
@@ -312,7 +328,28 @@ export function LyricsPanel({ className }: { className?: string }) {
           intensity={fluidIntensity}
         />
       )}
-      <div className="relative flex items-center justify-between">
+      {/*
+        歌词栏插画背景（可选，默认关闭即这两层完全不渲染，原版零变化）：
+        放在 FluidBackdrop 之后、所有文字与按钮之前；z-0 + isolate 保证压在玻璃底与流体背景之上、
+        内容（relative z-[1]）之下。object-cover + object-center 居中裁边不拉伸，pointer-events-none 不拦点击跳转。
+      */}
+      {lyricsBgActive && (
+        <>
+          <img
+            src={lyricsBgSrc}
+            alt=""
+            aria-hidden
+            draggable={false}
+            className="pointer-events-none absolute inset-0 z-0 h-full w-full select-none object-cover object-center"
+          />
+          <div
+            aria-hidden
+            className="lyrics-bg-veil pointer-events-none absolute inset-0 z-0"
+            style={{ opacity: Math.max(0, Math.min(1, 1 - lyricsBgOpacity / 100)) }}
+          />
+        </>
+      )}
+      <div className="relative z-[1] flex items-center justify-between">
         <div className="flex items-center gap-2">
           <span className="flex h-7 w-7 items-center justify-center rounded-full bg-accent-soft text-accent-deep">
             <Subtitles size={13} strokeWidth={2.4} />
@@ -337,7 +374,7 @@ export function LyricsPanel({ className }: { className?: string }) {
 
       <div
         ref={listRef}
-        className="scroll-thin relative mt-3 min-h-0 flex-1 overflow-y-auto pr-1"
+        className="scroll-thin relative z-[1] mt-3 min-h-0 flex-1 overflow-y-auto pr-1"
         style={{ maskImage: "linear-gradient(180deg, transparent 0, #000 26px, #000 calc(100% - 26px), transparent)" }}
       >
         {lyrics.length === 0 ? (
@@ -463,7 +500,7 @@ export function LyricsPanel({ className }: { className?: string }) {
       {/* 底栏：左边提示，右边字号切换。
           字号按钮用「A 字形大小」表达档位，不用 +/- 号 ——
           点一下就换下一档，不用选。 */}
-      <div className="mt-1 flex items-center justify-between gap-2">
+      <div className="relative z-[1] mt-1 flex items-center justify-between gap-2">
         {lyrics.length > 0 ? (
           <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-ink-3">
             <span className="h-1 w-1 rounded-full bg-accent" />

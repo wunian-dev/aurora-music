@@ -5,7 +5,9 @@ import type {
   CredentialStatus,
   DownloadSettings,
   DownloadTask,
+  LazyEnqueueRequest,
   ImportOutcome,
+  ResolvePlayResult,
   ParsedLyrics,
   EnergyEnvelope,
   PlatformCapability,
@@ -18,6 +20,7 @@ import type {
   Song,
   UserSourceInfo,
   UserSourceState,
+  ScriptHealth,
   EndpointList,
   DiagnoseResult,
   UpdateCacheSnapshot,
@@ -32,8 +35,10 @@ import type {
   HealthDimension,
   HealthDimKey,
   HealthOverview,
+  AlignMetaReport,
   RenamePlanItem,
   RenameApplyResult,
+  RenameUndoReport,
   RenameTemplate,
 } from "./types";
 
@@ -161,6 +166,10 @@ export const api = {
   probeDurations: () => invoke<Snapshot>("probe_durations"),
 
   removeSongs: (ids: string[]) => invoke<Snapshot>("remove_songs", { ids }),
+  relocateSong: (songId: string, newPath: string) =>
+    invoke<Snapshot>("relocate_song", { songId, newPath }),
+  resolveSongForPlay: (songId: string) =>
+    invoke<ResolvePlayResult>("resolve_song_for_play", { songId }),
   /** 删除本地文件：进回收站 + 移出索引。逐条结果由后端判定。 */
   deleteLocalFiles: (ids: string[]) =>
     invoke<DeleteReport>("delete_local_files", { ids }),
@@ -169,6 +178,8 @@ export const api = {
   healthScan: () => invoke<HealthOverview>("health_scan"),
   healthDetail: (dim: HealthDimKey) =>
     invoke<HealthDimension>("health_detail", { dim }),
+  alignMetaNames: (ids: string[]) =>
+    invoke<AlignMetaReport>("align_meta_names", { ids }),
 
   writeTextFile: (path: string, content: string) =>
     invoke<void>("write_text_file", { path, content }),
@@ -180,7 +191,7 @@ export const api = {
     invoke<RenamePlanItem[]>("rename_plan", { ids, template }),
   renameApply: (items: RenamePlanItem[]) =>
     invoke<RenameApplyResult>("rename_apply", { items }),
-  renameUndo: () => invoke<string>("rename_undo"),
+  renameUndo: () => invoke<RenameUndoReport>("rename_undo"),
   renameCanUndo: () => invoke<boolean>("rename_can_undo"),
 
   // ---- 歌词 / 封面抓取 ----
@@ -257,6 +268,8 @@ export const api = {
   openMainWindow: () => invoke<void>("open_main_window"),
   saveWindowSize: (width: number, height: number) =>
     invoke<void>("save_window_size", { width, height }),
+  /** 恢复出厂默认主窗口尺寸 1490×960 并居中（同时写回尺寸记忆） */
+  resetMainWindowSize: () => invoke<void>("reset_main_window_size"),
 
   saveLyricsGeometry: (width: number, height: number, x: number, y: number) =>
     invoke<void>("save_lyrics_geometry", { width, height, x, y }),
@@ -326,7 +339,8 @@ export const api = {
         durationSecs: p.durationSecs,
       }
     ),
-  onlineClearCache: () => invoke<{ removed: number; removedSongs: number }>("online_clear_cache"),
+  onlineClearCache: () =>
+    invoke<{ removed: number; removedSongs: number; freedBytes?: number }>("online_clear_cache"),
   onlineCacheStats: () =>
     invoke<{ bytes: number; files: number; limit: number; dir?: string }>("online_cache_stats"),
   /** 在线歌再次播放时补全封面/歌词（只对在线歌生效） */
@@ -337,6 +351,12 @@ export const api = {
   resolveLink: (text: string) => invoke<RemoteSong>("resolve_link", { text }),
   downloadEnqueue: (remote: RemoteSong) =>
     invoke<string>("download_enqueue", { remote }),
+  /** 懒解析入队：只传曲目身份与元信息毫秒级入队，Worker 轮到后现场解析最新直链 */
+  downloadEnqueueByRef: (req: LazyEnqueueRequest) =>
+    invoke<string>("download_enqueue_by_ref", { req }),
+  /** 批量懒解析入队：整批一次 IPC 入队，后端只广播一次队列变更 */
+  downloadEnqueueBatch: (reqs: LazyEnqueueRequest[]) =>
+    invoke<string[]>("download_enqueue_batch", { reqs }),
   downloadList: () =>
     invoke<[DownloadTask[], QueueStats]>("download_list"),
   downloadPause: (id: string) => invoke<boolean>("download_pause", { id }),
@@ -351,8 +371,8 @@ export const api = {
     invoke<DownloadSettings>("download_settings_set", { settings }),
   downloadPlatforms: () =>
     invoke<PlatformCapability[]>("download_platforms"),
-  downloadIngest: (taskId: string) =>
-    invoke<Snapshot>("download_ingest", { taskId }),
+  downloadIngest: (taskId: string, replaceLowerQuality?: boolean) =>
+    invoke<Snapshot>("download_ingest", { taskId, replaceLowerQuality }),
 
   /** 用系统浏览器打开链接（Tauri 里 window.open 会被拦，必须走后端） */
   openExternal: (url: string) => invoke<void>("open_external", { url }),
@@ -363,6 +383,12 @@ export const api = {
     invoke<CredentialStatus[]>("credential_save", { platform, account, fields }),
   credentialClear: (platform: string) =>
     invoke<CredentialStatus[]>("credential_clear", { platform }),
+  /** 在软件内弹出内嵌登录窗口并自动监听扫码 Cookie（成功后自动写入凭据库） */
+  credentialLoginOpen: (platform: string) =>
+    invoke<string[]>("credential_login_open", { platform }),
+  /** 取消正在进行的内嵌登录并关闭登录窗口 */
+  credentialLoginCancel: (platform: string) =>
+    invoke<string[]>("credential_login_cancel", { platform }),
 
   // ---- 关键词搜索（聚合多源）----
   musicSearch: (query: string, preferred?: Quality) =>
@@ -413,6 +439,15 @@ export const api = {
   sourcesCrypto: (op: string, args: unknown[]) => invoke<unknown>("sources_crypto", { op, args }),
   /** 运行时：inited 后回传声明（白名单求交后） */
   sourcesSetDeclared: (sources: unknown) => invoke<void>("sources_set_declared", { sources }),
+  /** 脚本健康状态（仅设置页展示）：列表 / 事件上报 / 音频 URL 预检 */
+  sourcesHealthList: () => invoke<ScriptHealth[]>("sources_health_list"),
+  sourcesHealthReport: (scriptId: string, payload: Record<string, unknown>) =>
+    invoke<ScriptHealth | null>("sources_health_report", { scriptId, payload }),
+  sourcesProbeAudioUrl: (url: string, referer?: string | null) =>
+    invoke<{ ok: boolean; format: string | null; message: string }>("sources_probe_audio_url", {
+      url,
+      referer: referer ?? null,
+    }),
   /** 运行时：状态查询 */
   /** 运行时桥：轮询待处理请求 */
   sourcesBridgePoll: () => invoke<[number, string] | null>("sources_bridge_poll"),

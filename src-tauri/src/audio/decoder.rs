@@ -605,8 +605,9 @@ impl DecodeLoop {
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     DecoderCommand::LoadAndPlay(p) => {
+                        // self.load 内部：成功才置 playing=true / paused=false；失败会显式压回 paused=true / playing=false。
+                        // 🔴 这里绝不能再无条件 playing.store(true)，否则打开失败后会进入「无文件但播放态」。
                         self.load(&p);
-                        self.state.playing.store(true, Ordering::Release);
                     }
                     DecoderCommand::Load(p) => self.load(&p),
                     DecoderCommand::LoadPaused(p) => self.load_paused(&p),
@@ -942,6 +943,13 @@ impl DecodeLoop {
                 crate::logger::log(&format!("解码装载失败: {} · {e}", path.display()));
                 *self.state.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                 self.file = None;
+                // 🔴 打开失败必须立即压回硬暂停 + 非播放态：
+                //    否则 paused=false 会让独占/共享输出处于「非暂停但 ring 永远空」状态，
+                //    独占循环只写小块静音时会把 WASAPI 缓冲里残留的旧曲 PCM 循环播成电流杂音。
+                self.flags.paused.store(true, Ordering::Release);
+                self.state.playing.store(false, Ordering::Release);
+                self.ended.store(false, Ordering::Release);
+                self.drained = true;
             }
         }
     }
@@ -958,6 +966,12 @@ impl DecodeLoop {
     /// 旧实现在 `drained` 时静默忽略 Resume，导致「顺序播完最后一首 / 手动停在该曲末尾后，
     /// 再按播放键完全没反应」（前端 `toggle` 在引擎就绪时走的是 `play()` 而非重新 `playFile`）。
     fn resume(&mut self) {
+        if self.file.is_none() {
+            // 🔴 铁律：没有成功装载任何文件时，Resume 绝不解除硬暂停（杜绝空解码器进入非暂停输出态）
+            self.flags.paused.store(true, Ordering::Release);
+            self.state.playing.store(false, Ordering::Release);
+            return;
+        }
         if self.drained {
             if self.file.is_some() {
                 crate::logger::log("已自然播完（drained），收到 Resume 从头重新起播");
@@ -1947,6 +1961,34 @@ mod swap_producer_tests {
         }
         assert!(consumer.slots() > 0, "Resume 后解码线程才开始产出样本");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_missing_file_pauses_output_and_decodes_nothing() {
+        let dir = std::env::temp_dir().join(format!("aurora-dec-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("已移走不存在.flac");
+        assert!(!missing.exists());
+
+        let (prod, consumer) = ring_pair();
+        let flags = std::sync::Arc::new(crate::audio::output::CallbackFlags::new());
+        let mut dl = make_loop(prod, 48_000, 2, flags.clone());
+        // 模拟 LoadAndPlay 投递一个已被外部移走的文件
+        dl.load(&missing);
+        assert!(flags.paused.load(Ordering::Acquire), "装载失败后输出端必须硬暂停");
+        assert!(!dl.state.playing.load(Ordering::Acquire), "装载失败后 playing 必须为 false");
+        for _ in 0..10 {
+            dl.decode_one();
+        }
+        assert_eq!(consumer.slots(), 0, "装载失败后不得往 ring 写任何样本");
+
+        // 文件恢复后再次 load 能正常装载并解除暂停
+        let wav = dir.join("恢复.flac");
+        write_sine_wav(&wav, 48_000, 0.5, 2);
+        dl.load(&wav);
+        assert!(dl.file.is_some(), "恢复存在的文件后应正常装载");
+        assert!(!flags.paused.load(Ordering::Acquire));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -4,6 +4,12 @@ import { EFFECT_MAP } from "@/lib/audio";
 import { native } from "@/lib/native";
 import { isEqEnabledFor, usePlayer } from "@/store/player";
 import { useSettings } from "@/store/settings";
+import {
+  normalizeSpectrumBgOpacity,
+  normalizeSpectrumBgPick,
+  resolveSpectrumBgSrc,
+  useSpectrumBgCustom,
+} from "@/lib/spectrumBg";
 import { cn } from "@/lib/utils";
 
 const BARS = 48;
@@ -63,6 +69,17 @@ export function VisualizerCard({
     : "bars";
   const modeRef = useRef<SpectrumMode>(mode);
   modeRef.current = mode;
+
+  // 频谱背景（默认开启内置 2「月亮纸飞机」，透明度默认 20%，与歌词栏/开场同套开关与滑块模型）
+  const bgEnabledVal = useSettings((s) => s.values.spectrumBgEnabled);
+  const bgOpacityVal = useSettings((s) => s.values.spectrumBgOpacity);
+  const bgPickVal = useSettings((s) => s.values.spectrumBuiltinBgPick);
+  const customBgSrc = useSpectrumBgCustom((s) => s.customSrc);
+  const bgEnabled = typeof bgEnabledVal === "boolean" ? bgEnabledVal : true;
+  const bgOpacity = normalizeSpectrumBgOpacity(bgOpacityVal);
+  const bgSrc = resolveSpectrumBgSrc(customBgSrc, normalizeSpectrumBgPick(bgPickVal));
+  const showBg = bgEnabled && bgOpacity > 0;
+  const bgVeilOpacity = Math.max(0, Math.min(1, 1 - bgOpacity / 100));
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -463,7 +480,7 @@ export function VisualizerCard({
 
   return (
     <section
-      className={cn("relative flex flex-col overflow-hidden rounded-card glass p-4", className)}
+      className={cn("relative isolate flex flex-col overflow-hidden rounded-card glass p-4", className)}
       style={{
         // 宽度跟随窗口：小窗口 300px（与改动前一致），
         // 大窗口 / 全屏按 26vw 增长，上限 560px 且不超过父容器 46%。
@@ -472,6 +489,25 @@ export function VisualizerCard({
         flexShrink: 0,
       }}
     >
+      {/* 自定义/内置插画背景：最底层（z-0），canvas 自身 clearRect 透明绘制，
+          柱子与文字均在 z-[1] 之上；关闭开关或透明度 0 时完全不渲染，原版玻璃与光晕原样 */}
+      {showBg && (
+        <>
+          <img
+            data-spectrum-bg="1"
+            src={bgSrc}
+            alt=""
+            draggable={false}
+            aria-hidden
+            className="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover object-center"
+          />
+          <div
+            aria-hidden
+            className="spectrum-bg-veil pointer-events-none absolute inset-0 z-0"
+            style={{ opacity: bgVeilOpacity }}
+          />
+        </>
+      )}
       {/* A3 · 淡光晕背景：用 accent 两色径向渐变铺一层极淡的光，
           让本来「空」的卡片底色有层次（不抢柱子）。 */}
       <div

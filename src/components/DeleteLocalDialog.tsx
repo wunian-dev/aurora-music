@@ -34,13 +34,18 @@ export function DeleteLocalDialog({ targets, onClose }: Props) {
     setBusy(true);
     try {
       const ids = targets.map((t) => t.id);
+      // 先记住删除前的当前播放曲目 id，避免 applySnapshot 刷新队列后 current() 因 index 重定位而取错对象
+      const pBefore = usePlayer.getState();
+      const curIdBefore = pBefore.playingId || pBefore.current()?.id || "";
       const res = await api.deleteLocalFiles(ids);
       // 刷新音乐库；后端也会 emit library-changed，这里主动拉一次让列表立刻更新
       const snap = await api.snapshot();
       useApp.getState().applySnapshot(snap);
-      // 删掉的是当前在播曲目的话，播放器要停
-      const playingId = usePlayer.getState().current()?.id;
-      if (playingId && ids.includes(playingId)) usePlayer.getState().stop();
+      // 删掉的是当前在播曲目的话，播放器要停（后端对确已删除的文件执行了移除）
+      const removedIds = new Set(res.items.filter((i) => i.ok).map((i) => i.id));
+      if (curIdBefore && ids.includes(curIdBefore) && removedIds.has(curIdBefore)) {
+        usePlayer.getState().stop();
+      }
 
       // 软提示合并成一句，附在成功提示后面（去重，避免同一句刷几遍）
       const notes = [
@@ -53,8 +58,11 @@ export function DeleteLocalDialog({ targets, onClose }: Props) {
       const parts: string[] = [];
       if (res.trashed > 0) {
         const onlineCount = targets.filter((t) => t.online).length;
-        const label = onlineCount === targets.length ? "首在线缓存已清除" : "个文件已移入回收站";
+        const label = onlineCount === targets.length ? "首在线缓存已清除" : "个音频文件已移入回收站";
         parts.push(`${res.trashed} ${label}`);
+      }
+      if (res.trashedLyrics > 0) {
+        parts.push(`${res.trashedLyrics} 个歌词文件一并移入回收站`);
       }
       if (res.missing > 0) parts.push(`${res.missing} 首文件已不存在（仅清理记录）`);
       if (res.skipped > 0) {
@@ -83,9 +91,9 @@ export function DeleteLocalDialog({ targets, onClose }: Props) {
         single ? "" : ` 共 ${targets.length} 首。`
       }`
     : onlineCount > 0
-      ? `本地文件会被移入回收站（可还原）；在线歌曲（${onlineCount} 首）的本地缓存会被直接清除（不进回收站）。同时从音乐库移除。`
-      : `文件会被移入回收站（可还原），同时从音乐库移除。${
-          single ? "" : ` 共 ${targets.length} 个文件。`
+      ? `本地音频及其配套歌词（.lrc/.srt）会一起移入回收站（可还原）；在线歌曲（${onlineCount} 首）的本地缓存与歌词会被直接清除（不进回收站）。同时从音乐库移除。`
+      : `音频文件及其配套歌词（.lrc/.srt）会一起移入回收站（可还原），同时从音乐库移除。${
+          single ? "" : ` 共 ${targets.length} 首。`
         }`;
 
   return (

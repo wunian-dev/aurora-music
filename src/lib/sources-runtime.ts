@@ -508,6 +508,7 @@ export async function start(id: string): Promise<RuntimeStatus> {
       const p = msg.payload || {};
       const sources = (p && p.sources) || {};
       setStatus({ state: "ready", sources });
+      void api.sourcesHealthReport(id, { kind: "init_ok" }).catch(() => {});
       void api.sourcesSetDeclared(sources).catch((e) => console.warn("[sources] 回传声明失败", e));
       const r = readyResolvers;
       readyResolvers = null;
@@ -606,7 +607,9 @@ export async function start(id: string): Promise<RuntimeStatus> {
     await ready;
   } catch (e) {
     if (gen !== runGen) return currentStatus();
-    setStatus({ state: "error", message: String((e as Error).message || e) });
+    const msg = String((e as Error).message || e);
+    setStatus({ state: "error", message: msg });
+    void api.sourcesHealthReport(id, { kind: "init_fail", message: msg }).catch(() => {});
   }
   return gen === runGen ? status : currentStatus();
 }
@@ -752,5 +755,347 @@ export async function syncActiveRuntime(activeId: string | null): Promise<void> 
 /** 设置页用：当前启用音源的状态订阅（含未启动时） */
 export function runtimeStatus(): RuntimeStatus {
   return currentStatus();
+}
+
+// ---------------------------------------------------------------- 手动「检测」（独立临时沙箱，不影响启用源）
+
+export interface ProbeCandidate {
+  musicInfo: Record<string, unknown>;
+  label: string;
+}
+
+export interface ScriptInspectResult {
+  ok: boolean;
+  initFailed?: boolean;
+  /** 全部测试因网络/候选曲目不可用而中止（未写后端状态） */
+  aborted?: boolean;
+  message: string;
+}
+
+const LX_TO_SOURCE_ID: Record<string, string> = {
+  wy: "netease",
+  kg: "kugou",
+  tx: "qqmusic",
+  kw: "kuwo",
+  mg: "migu",
+};
+
+const PLATFORM_ORDER = ["wy", "kg", "tx", "kw", "mg"] as const;
+
+function lxReferer(lx: string): string {
+  switch (lx) {
+    case "wy": return "https://music.163.com/";
+    case "kg": return "https://www.kugou.com/";
+    case "tx": return "https://y.qq.com/";
+    case "kw": return "https://www.kuwo.cn/";
+    case "mg": return "https://music.migu.cn/";
+    default: return "";
+  }
+}
+
+function buildMusicInfo(lx: string, trackId: string, name: string, artist: string, album: string): Record<string, unknown> {
+  switch (lx) {
+    case "wy": return { songmid: trackId, id: trackId, songId: trackId, name, singer: artist, album };
+    case "kg": return { hash: trackId, name, singer: artist, album, songmid: trackId };
+    case "tx": return { songmid: trackId, mid: trackId, name, singer: artist, album };
+    case "kw": return { rid: trackId, songmid: trackId, id: trackId, name, singer: artist, album };
+    case "mg": return { copyrightId: trackId, songmid: trackId, id: trackId, contentId: trackId, name, singer: artist, album };
+    default: return { songmid: trackId, id: trackId, name, singer: artist, album };
+  }
+}
+
+let probeCandidatesCache: { at: number; ok: boolean; byLx: Record<string, ProbeCandidate | undefined> } | null = null;
+
+/**
+ * 为手动检测准备测试曲目元信息（复用内置搜索拿 songmid/hash，与正式 `try_resolve` 的 musicInfo 一致）。
+ * 内置搜索整体抛错 → 返回 `ok:false`，调用方必须中止检测（不能因本机断网误判脚本失效）。
+ */
+export async function fetchProbeCandidates(force = false): Promise<{ ok: boolean; byLx: Record<string, ProbeCandidate | undefined> }> {
+  if (!force && probeCandidatesCache && Date.now() - probeCandidatesCache.at < 5 * 60_000) {
+    return { ok: probeCandidatesCache.ok, byLx: probeCandidatesCache.byLx };
+  }
+  try {
+    const resp = await api.musicSearch("晴天", "lossless");
+    const list = Array.isArray(resp) ? resp : (resp?.results ?? []);
+    const byLx: Record<string, ProbeCandidate | undefined> = {};
+    for (const lx of PLATFORM_ORDER) {
+      const sid = LX_TO_SOURCE_ID[lx];
+      const rows = list.filter((r) => r.sourceId === sid && (r.trackId || "").trim() !== "");
+      rows.sort((a, b) => (a.title === "晴天" ? 0 : 1) - (b.title === "晴天" ? 0 : 1));
+      const r = rows[0];
+      if (r) {
+        byLx[lx] = {
+          musicInfo: buildMusicInfo(lx, r.trackId, r.title || "", r.artist || "", r.album || ""),
+          label: `${r.title || ""} - ${r.artist || ""}`.trim(),
+        };
+      }
+    }
+    probeCandidatesCache = { at: Date.now(), ok: true, byLx };
+    return { ok: true, byLx };
+  } catch {
+    probeCandidatesCache = null;
+    return { ok: false, byLx: {} };
+  }
+}
+
+/**
+ * 用**独立临时沙箱**检测指定脚本（哪怕它不是当前启用的脚本）：
+ * - 独立 iframe + 独立随机 token + 按 `ev.source` 过滤消息；
+ * - 不调用 `sourcesSetDeclared`、不推送 `updateAlert`，绝不干扰主运行时与当前播放/下载；
+ * - 只读沙箱超时 15s、单平台取链每档 12s（最多试 2 档音质），拿到 URL 后走 Rust 严格 Range 魔数预检；
+ * - `finally` 中无条件销毁 iframe 与所有监听器/定时器。
+ */
+export async function inspectScript(
+  scriptId: string,
+  candidates: Record<string, ProbeCandidate | undefined>
+): Promise<ScriptInspectResult> {
+  let localIframe: HTMLIFrameElement | null = null;
+  let listener: ((ev: MessageEvent) => void) | null = null;
+  const localPending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number }>();
+  const localTimers: number[] = [];
+
+  const cleanup = () => {
+    for (const t of localTimers) window.clearTimeout(t);
+    localTimers.length = 0;
+    for (const [, p] of localPending) {
+      window.clearTimeout(p.timer);
+      try { p.reject(new Error("检测结束")); } catch { /* ignore */ }
+    }
+    localPending.clear();
+    if (listener) {
+      window.removeEventListener("message", listener);
+      listener = null;
+    }
+    localIframe?.remove();
+    localIframe = null;
+  };
+
+  try {
+    const script = await api.sourcesScript(scriptId);
+    if (!script || !script.script) {
+      return { ok: false, aborted: true, message: "音源脚本不存在或已被删除，本次未检测" };
+    }
+    const myToken = rand();
+    const iframeEl = document.createElement("iframe");
+    iframeEl.setAttribute("sandbox", "allow-scripts");
+    iframeEl.setAttribute("aria-hidden", "true");
+    iframeEl.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none";
+    iframeEl.title = "aurora-source-probe-sandbox";
+    const html = '<!doctype html><html><head><meta charset="utf-8"></head><body><scr' + 'ipt>' + buildBridge(myToken) + '</scr' + 'ipt></body></html>';
+    try {
+      iframeEl.srcdoc = html;
+    } catch {
+      iframeEl.src = "data:text/html;charset=utf-8," + encodeURIComponent(html);
+    }
+    document.body.appendChild(iframeEl);
+    localIframe = iframeEl;
+
+    let declaredSources: Record<string, { actions?: string[]; qualitys?: string[] }> = {};
+    let readySettled = false;
+    const ready = new Promise<Record<string, { actions?: string[]; qualitys?: string[] }>>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        if (!readySettled) {
+          readySettled = true;
+          reject(new Error("脚本初始化超时（15s）"));
+        }
+      }, 15000);
+      localTimers.push(timer);
+
+      listener = (ev: MessageEvent) => {
+        const msg = ev.data;
+        if (!msg || msg.__lx !== myToken || localIframe !== iframeEl) return;
+        if (ev.source && ev.source !== iframeEl.contentWindow) return;
+
+        if (msg.type === "inited") {
+          if (!readySettled) {
+            readySettled = true;
+            window.clearTimeout(timer);
+            declaredSources = (msg.payload && msg.payload.sources) || {};
+            resolve(declaredSources);
+          }
+          return;
+        }
+        if (msg.type === "initError") {
+          if (!readySettled) {
+            readySettled = true;
+            window.clearTimeout(timer);
+            reject(new Error(String(msg.payload || "脚本执行错误")));
+          }
+          return;
+        }
+        // 临时沙箱的 updateAlert / 其它事件全部忽略：不写主状态、不弹提示、不改后端声明
+        if (msg.type === "http") {
+          const { id: hid, url, opts } = msg.payload || {};
+          const targetWin = iframeEl.contentWindow;
+          void api
+            .sourcesHttp(url, opts || {})
+            .then((resp) => targetWin?.postMessage({ __lx: myToken, type: "httpResult", payload: { id: hid, resp } }, "*"))
+            .catch((e) => targetWin?.postMessage({ __lx: myToken, type: "httpResult", payload: { id: hid, err: String(e) } }, "*"));
+          return;
+        }
+        if (msg.type === "util") {
+          const { id: uid, op, args } = msg.payload || {};
+          const targetWin = iframeEl.contentWindow;
+          void api
+            .sourcesCrypto(op, args || [])
+            .then((value) => targetWin?.postMessage({ __lx: myToken, type: "utilResult", payload: { id: uid, value } }, "*"))
+            .catch((e) => targetWin?.postMessage({ __lx: myToken, type: "utilResult", payload: { id: uid, err: String(e) } }, "*"));
+          return;
+        }
+        if (msg.type === "response") {
+          const { requestKey, ok, result, message } = msg.payload || {};
+          const p = localPending.get(requestKey);
+          if (!p) return;
+          localPending.delete(requestKey);
+          window.clearTimeout(p.timer);
+          if (ok) p.resolve(result);
+          else p.reject(new Error(message || "脚本取链失败"));
+        }
+      };
+      window.addEventListener("message", listener);
+    });
+
+    await new Promise<void>((resolve) => {
+      iframeEl.addEventListener("load", () => resolve(), { once: true });
+      const t = window.setTimeout(resolve, 2000);
+      localTimers.push(t);
+    });
+    iframeEl.contentWindow?.postMessage(
+      {
+        __lx: myToken,
+        type: "init",
+        payload: {
+          name: script.name,
+          description: script.description,
+          version: script.version,
+          author: script.author,
+          homepage: script.homepage,
+          rawScript: script.script,
+        },
+      },
+      "*"
+    );
+
+    const callMusicUrl = (source: string, qtype: string, musicInfo: Record<string, unknown>, timeoutMs: number): Promise<string> => {
+      const requestKey = `inspect__${rand()}`;
+      return new Promise<string>((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          localPending.delete(requestKey);
+          reject(new Error(`取链超时（${Math.round(timeoutMs / 1000)}s）`));
+        }, timeoutMs);
+        localPending.set(requestKey, {
+          resolve: (v) => {
+            const url = typeof v === "string" ? v : ((v as { url?: unknown } | null)?.url);
+            if (typeof url === "string" && url.trim()) resolve(url.trim());
+            else reject(new Error("脚本未返回有效 URL"));
+          },
+          reject,
+          timer,
+        });
+        iframeEl.contentWindow?.postMessage(
+          { __lx: myToken, type: "request", payload: { requestKey, data: { source, action: "musicUrl", info: { type: qtype, musicInfo } } } },
+          "*"
+        );
+      });
+    };
+
+    let sources: Record<string, { actions?: string[]; qualitys?: string[] }>;
+    try {
+      sources = await ready;
+    } catch (e) {
+      const msg = String((e as Error).message || e);
+      await api.sourcesHealthReport(scriptId, { kind: "manual_result", initOk: false, initError: msg, results: [] }).catch(() => {});
+      return { ok: false, initFailed: true, message: msg };
+    }
+
+    const declaredKeys = PLATFORM_ORDER.filter((lx) => {
+      const d = sources[lx];
+      if (!d) return false;
+      const actions = Array.isArray(d.actions) ? d.actions : [];
+      return actions.length === 0 || actions.includes("musicUrl");
+    });
+
+    if (declaredKeys.length === 0) {
+      await api
+        .sourcesHealthReport(scriptId, {
+          kind: "manual_result",
+          initOk: true,
+          results: [],
+        })
+        .catch(() => {});
+      return { ok: true, message: "脚本可加载，但未声明任何在线平台的 musicUrl 取链能力" };
+    }
+
+    // 若一个候选测试曲目都没拿到（可能搜索接口异常或全平台未收录），中止且不写状态，防误报
+    const testable = declaredKeys.filter((lx) => Boolean(candidates[lx]));
+    const skipped = declaredKeys.filter((lx) => !candidates[lx]);
+    if (testable.length === 0) {
+      return {
+        ok: false,
+        aborted: true,
+        message: "未能获取任何平台的测试曲目（网络搜索暂不可用），已跳过本次判定，不修改音源状态",
+      };
+    }
+
+    const results: Array<{ lx: string; ok: boolean; reason: string }> = [];
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < testable.length) {
+        const lx = testable[cursor++];
+        const cand = candidates[lx]!;
+        const d = sources[lx] || {};
+        const declaredQs = Array.isArray(d.qualitys) ? d.qualitys : [];
+        const chain = ["flac", "320k", "128k"].filter((q) => declaredQs.length === 0 || declaredQs.includes(q)).slice(0, 2);
+        const tryQs = chain.length > 0 ? chain : ["128k"];
+        let lastReason = "未返回可用链接";
+        let passed = false;
+        for (const q of tryQs) {
+          try {
+            const url = await callMusicUrl(lx, q, cand.musicInfo, 12000);
+            const probe = await api.sourcesProbeAudioUrl(url, lxReferer(lx)).catch((e) => ({
+              ok: false,
+              format: null,
+              message: String((e as Error)?.message || e),
+            }));
+            if (probe.ok) {
+              passed = true;
+              break;
+            }
+            lastReason = probe.message || "链接预检失败";
+          } catch (e) {
+            const raw = String((e as Error)?.message || e || "取链失败");
+            lastReason = raw === "Cancel request" ? "取链请求超时" : raw;
+          }
+        }
+        results.push({ lx, ok: passed, reason: passed ? "" : lastReason });
+      }
+    };
+    await Promise.all([worker(), worker()]);
+
+    await api
+      .sourcesHealthReport(scriptId, {
+        kind: "manual_result",
+        initOk: true,
+        results,
+      })
+      .catch(() => {});
+
+    const okCount = results.filter((r) => r.ok).length;
+    const skipNote = skipped.length > 0 ? `（另有 ${skipped.length} 个平台因缺少测试曲目未测）` : "";
+    return {
+      ok: okCount > 0,
+      message:
+        okCount === results.length
+          ? `实测 ${results.length} 个平台全部正常出链${skipNote}`
+          : okCount === 0
+            ? `实测 ${results.length} 个平台全部无法出链，疑似失效，请更换其他音源（各平台原因见下方卡片）${skipNote}`
+            : `${okCount}/${results.length} 个平台正常出链，部分平台异常，原因已标在下方卡片${skipNote}`,
+    };
+  } catch (e) {
+    const msg = String((e as Error)?.message || e);
+    return { ok: false, aborted: true, message: `检测未完成：${msg}` };
+  } finally {
+    cleanup();
+  }
 }
 

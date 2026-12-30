@@ -190,12 +190,19 @@ pub fn search_all_with(
     }
 
     dedupe(&mut results);
-    // 自定义音源：启用且声明了该平台时，把脚本声明的音质档并入结果的可用音质
-    // （否则搜索结果会按内置 adapter 的探测结果标「不可下载/仅 128k」，
-    //  而实际点下载会用脚本拿到无损 —— 这里让列表与实际能力一致）。
-    if crate::sources::active_id().is_some() {
-        for r in results.iter_mut() {
-            if let Some(qs) = crate::sources::declared_qualities_for(&r.source_id) {
+    // 自定义音源声明的音质档并入结果：
+    // - 脚本声明的是「标称能力」而非逐首实测，不能强行改 qualities_probed=true（否则前端把未探测标成「实测可用」）；
+    // - 对「内置只搜不取链」的酷我/咪咕：若没启用脚本或脚本未声明该平台，必须清空虚标可用档（尤其咪咕按 rateFormats 推算的档位）
+    //   并写明真实原因——避免出现「明明启用了脚本却提示请启用脚本」，以及「看着能下、入队后连续失败」。
+    let script_active = crate::sources::active_id().is_some();
+    for r in results.iter_mut() {
+        let script_qs = if script_active {
+            crate::sources::declared_qualities_for(&r.source_id)
+        } else {
+            None
+        };
+        match script_qs {
+            Some(qs) if !qs.is_empty() => {
                 let mut merged = r.available_qualities.clone();
                 for q in qs {
                     if !merged.contains(&q) {
@@ -204,10 +211,31 @@ pub fn search_all_with(
                 }
                 merged.sort_by_key(|q| q.rank());
                 r.available_qualities = merged;
-                r.qualities_probed = true;
-                let chain = fallback_chain_from(preferred);
-                r.apply_chain(&chain);
+                r.note.clear();
+                r.apply_chain(&fallback_chain_from(preferred));
             }
+            _ => {
+                if r.source_id == "kuwo" || r.source_id == "migu" {
+                    let cn = if r.source_id == "kuwo" { "酷我" } else { "咪咕" };
+                    r.available_qualities.clear();
+                    r.qualities_probed = false;
+                    r.apply_chain(&fallback_chain_from(preferred));
+                    r.note = if !script_active {
+                        format!("当前未启用音源脚本，{cn}仅提供搜索，需启用支持它的音源脚本后才能下载")
+                    } else {
+                        format!("当前启用的音源脚本未提供{cn}取链（可在 设置 → 音源脚本 更换脚本，或选择其它平台结果）")
+                    };
+                }
+            }
+        }
+        // 内置源实测无可用音质且尚未给出具体原因时，补一条中性、不误导登录状态的说明
+        if r.effective_quality.is_none() && r.note.is_empty() {
+            r.note = match r.source_id.as_str() {
+                "qqmusic" => "QQ 音乐该曲目当前未返回可下载音频（可能需会员权益或版权受限）".into(),
+                "kugou" => "酷狗该曲目未返回可下载音频（可能需付费/VIP 或版权受限）".into(),
+                "netease" => "网易云该曲目未返回可下载音频（可能需会员或版权受限）".into(),
+                _ => String::new(),
+            };
         }
     }
     rank(&mut results, &q, preferred);

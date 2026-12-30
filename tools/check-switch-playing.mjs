@@ -80,7 +80,9 @@ export const api = {
   trackMeta: async () => null,
   trackCover: async () => null,
   onlineRepair: async () => ({ cover: false, lyric: false }),
+  resolveSongForPlay: async () => ({ status: "ok", song: null, snapshot: { songs: [], playlists: [], currentId: "", dataDir: "", settings: {} } }),
 };`,
+  "./app": `export const useApp = Object.assign(() => ({}), { getState: () => ({ applySnapshot() {} }) });`,
   "@/lib/native": `
 const h = () => globalThis.__switchMock;
 const tickListeners = new Set();
@@ -106,6 +108,7 @@ export const native = {
   getKnownPosition: () => h().pos,
   getKnownDuration: () => h().dur,
   log: async () => {},
+  getLoadedPath: () => "C:/music/s2.mp3",
   ended: async () => h().ended,
   get status() { return Promise.resolve({ running: true, exclusive_engaged: false }); },
 };
@@ -121,7 +124,7 @@ export const useSettings = Object.assign(() => ({ values }), {
   "@/store/toast": `export const toast = { info(){}, error(){}, success(){} };`,
   "./settings": `export const useSettings = Object.assign(() => ({ values: globalThis.__settingsValues ?? {} }), { getState: () => ({ values: globalThis.__settingsValues ?? {}, get: (k, f) => (k in (globalThis.__settingsValues ?? {}) ? globalThis.__settingsValues[k] : f), set(){}, flush: async () => {} }) });`,
   "./toast": `export const toast = { info(){}, error(){}, success(){} };`,
-  "./achievements": `export const notePause = () => {}; export const noteSongStart = () => {}; export const noteTick = () => {};`,
+  "./achievements": `export const notePause = () => {}; export const noteSongStart = () => {}; export const noteTick = () => {}; export const noteTrackFinished = () => {};`,
   "./sleepTimer": `export const useSleepTimer = Object.assign(() => ({ mode: "off", remainMs: 0 }), { getState: () => ({ consumeEndOfTrack: () => false }) });`,
 };
 

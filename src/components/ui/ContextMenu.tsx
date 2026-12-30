@@ -65,31 +65,54 @@ function ContextMenuView({ state, onClose }: { state: ContextMenuState; onClose(
   const [pos, setPos] = useState({ x: state.x, y: state.y });
 
   useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const x = Math.max(8, Math.min(state.x, window.innerWidth - rect.width - 12));
-    const y = Math.max(8, Math.min(state.y, window.innerHeight - rect.height - 12));
-    setPos({ x, y });
+    const computePos = () => {
+      const el = ref.current;
+      if (!el) return;
+      // 🔴 量真实布局尺寸 offsetWidth/offsetHeight（不受 framer-motion scale 动画影响），
+      //    且内层列表 maxHeight 不再随 pos.y 收缩 —— 这样才能拿到「全部选项完整展开」的真实高度。
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const pad = 10;
+
+      // 垂直：默认在光标下方展开；下方放不下完整菜单时向上翻转到光标上方贴底展示；
+      // 若上方空间同样不足（超矮视口），则尽量向上推移完整露出（顶边不低于安全边距）。
+      let y = state.y;
+      if (state.y + h + pad > vh) {
+        const above = state.y - h - 4;
+        y = above >= pad ? above : Math.max(pad, vh - h - pad);
+      }
+
+      // 水平：默认从光标向右展开，右边缘放不下则向左平移贴合视口右缘
+      let x = state.x;
+      if (state.x + w + pad > vw) {
+        x = Math.max(pad, vw - w - pad);
+      }
+      setPos((prev) => (prev.x === x && prev.y === y ? prev : { x, y }));
+    };
+    computePos();
+    window.addEventListener("resize", computePos);
+    return () => window.removeEventListener("resize", computePos);
   }, [state]);
 
   return createPortal(
     <motion.div
       ref={ref}
       style={{ left: pos.x, top: pos.y }}
-      initial={{ opacity: 0, scale: 0.96, y: -4 }}
-      animate={{ opacity: 1, scale: 1, y: 0 }}
+      initial={{ opacity: 0, scale: 0.96 }}
+      animate={{ opacity: 1, scale: 1 }}
       exit={{ opacity: 0, scale: 0.97 }}
       transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
       data-menu-card
       className="fixed z-[10000] min-w-[196px] rounded-[18px] glass p-1.5"
       onMouseDown={(e) => e.stopPropagation()}
       // 子菜单是这张卡片外的 fixed 节点，卡片本身不能 overflow-hidden，
-      // 否则展开时会被裁掉（滚动交给内层列表）
+      // 否则展开时会被裁掉；内层列表高度只按视口总高兜底，绝不随光标位置压缩（保证完整显示全部选项）
     >
       <div
-        className="flex flex-col overflow-visible"
-        style={{ maxHeight: `calc(100dvh - ${pos.y + 24}px)`, overflowY: "auto" }}
+        className="flex flex-col"
+        style={{ maxHeight: "calc(100dvh - 20px)", overflowY: "auto", scrollbarWidth: "none" }}
       >
         {state.items.map((item, i) =>
           item.separator ? (
@@ -114,13 +137,19 @@ function MenuRow({ item, onDone }: { item: MenuItem; onDone(): void }) {
 
   const hasSub = Boolean(item.children?.length);
 
+  // 二级菜单高度上限：优先尽量一屏完整显示全部选项（最大 560px 且不超过视口 72%）
+  const subMaxH = Math.min(560, Math.max(160, Math.floor(window.innerHeight * 0.72)));
+  const estSubH = Math.min(
+    subMaxH,
+    (item.children ?? []).reduce((acc, c) => acc + (c.separator ? 9 : 33), 0) + 12
+  );
+
   const placeSub = () => {
     const el = rowRef.current;
     if (!el) return;
     // 注意：rowRef 挂在 **button** 上，不能拿外层 div（带 padding）当参照。
-    // 之前用了一个错误的容器量位置，右边界算出 2078px，子菜单直接飞到屏幕外。
     const r = el.getBoundingClientRect();
-    const subH = Math.min(320, (item.children?.length ?? 0) * 33 + 16);
+    const subH = estSubH;
     // 贴**一级菜单卡片**的右边缘展开（不是按钮右边缘 —— 卡片有内边距，按钮更窄）。
     // 右侧确实放不下时才翻到左侧，并且必须退到卡片左边缘之外，
     // 否则会和一级菜单叠在一起，看起来像"菜单被替换了"。
@@ -131,7 +160,7 @@ function MenuRow({ item, onDone }: { item: MenuItem; onDone(): void }) {
     const left = fitRight
       ? cardRect.right + gap
       : Math.max(8, Math.min(cardRect.left - subW - gap, window.innerWidth - subW - 8));
-    // 顶部对齐父项，但不能超出视口底部
+    // 顶部对齐父项；下方放不下完整子菜单时自动向上推移（最低保留 8px 顶边距）
     const top = Math.max(8, Math.min(r.top - 6, window.innerHeight - subH - 8));
     setSubPos({ left, top });
   };
@@ -175,8 +204,8 @@ function MenuRow({ item, onDone }: { item: MenuItem; onDone(): void }) {
         {openSub && subPos && createPortal(
             <div
               data-menu-card
-              style={{ left: subPos.left, top: subPos.top, minWidth: subW }}
-              className="submenu-pop fixed z-[10001] max-h-[300px] min-w-[200px] overflow-y-auto rounded-[14px] glass p-1 shadow-[0_24px_50px_-28px_rgba(30,32,80,0.6)]"
+              style={{ left: subPos.left, top: subPos.top, minWidth: subW, maxHeight: subMaxH, scrollbarWidth: "none" }}
+              className="submenu-pop fixed z-[10001] min-w-[200px] overflow-y-auto rounded-[14px] glass p-1 shadow-[0_24px_50px_-28px_rgba(30,32,80,0.6)]"
               onMouseDown={(e) => e.stopPropagation()}
               onMouseEnter={() => window.clearTimeout(timer.current)}
               onMouseLeave={hide}

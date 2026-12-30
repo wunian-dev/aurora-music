@@ -16,6 +16,9 @@ import { toast } from "@/store/toast";
 import { AccountPanel } from "./AccountPanel";
 import { AudioOutputCard } from "./AudioOutputCard";
 import { BootSoundImport } from "./BootSoundImport";
+import { BootBgSetting } from "./BootBgSetting";
+import { LyricsBgSetting } from "./LyricsBgSetting";
+import { SpectrumBgSetting } from "./SpectrumBgSetting";
 import { SnifferRulesPanel } from "./SnifferRulesPanel";
 import { getCachedUpdate, onCachedUpdate, startUpdateDownload, startUpdateInstall, useUpdateDlState } from "./UpdateNotice";
 import { SourcesPanel } from "./SourcesPanel";
@@ -289,9 +292,9 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
 
       {tab === "appearance" && (
         /*
-          排列顺序（用户 2026-12-12 指定）：
-            ① 主题色  ② 开场动画自动跳转  ③ 开场主题音  ④ 界面说明
-          顺序逻辑：先外观（选色）→ 再启动体验（动画/音）→ 最后说明文档。
+          排列顺序（用户 2026-12-12 指定，2026-12-30 在主题音后追加开场背景图）：
+            ① 主题色  ② 关闭窗口时  ③ 开场动画自动跳转  ④ 开场主题音  ⑤ 开场背景图
+          顺序逻辑：先外观（选色）→ 再启动体验（动画/音/背景图）→ 最后说明文档。
 
           🔴 「听不到声音？按顺序排查」已从本页移除 —— 关于页有同一份更完整的
              排查指引（含设备合成器、直出回退），两处重复维护必然走偏。
@@ -384,6 +387,15 @@ export function SettingsDialog({ open, onClose, initialTab, anchor }: Props) {
               label="开场主题音"
             />
           </div>
+
+          {/* ④ 开场背景图（内置默认插画 + 自定义底图 + 柔光保护 + 预览开场 + 透明度滑块） */}
+          <BootBgSetting />
+
+          {/* ⑤ 歌词栏背景图（两张内置特写插画 + 自定义 + 主题自适应柔光 + 透明度滑块） */}
+          <LyricsBgSetting />
+
+          {/* ⑥ 频谱背景图（两张内置氛围插画 + 自定义 + 主题自适应柔光 + 透明度滑块，默认 20%） */}
+          <SpectrumBgSetting />
 
         </div>
       )}
@@ -980,7 +992,8 @@ function OnlineCacheCard() {
     setBusy(true);
     try {
       const r = await api.onlineClearCache();
-      toast.success(`已清理在线缓存（${r.removed} 个文件，移除 ${r.removedSongs} 首在线歌）`);
+      const mb = r.freedBytes ? `，释放 ${(r.freedBytes / (1024 * 1024)).toFixed(1)} MB` : "";
+      toast.success(`已清理 ${r.removed} 个音频缓存${mb}（歌单收藏已保留；未缓存的在线歌已置灰标缺失，点击自动重新缓存）`);
       const snap = await api.snapshot();
       useApp.getState().applySnapshot(snap);
       load();
@@ -998,7 +1011,7 @@ function OnlineCacheCard() {
         <div className="min-w-0">
           <p className="text-[11.5px] font-semibold text-ink-2">在线收听缓存</p>
           <p className="mt-0.5 text-[10px] leading-relaxed text-ink-3">
-            已用 {mb} · {stats?.files ?? 0} 个文件（上限 {stats ? Math.round(stats.limit / 1024 / 1024) : 1024} MB，超出仅淘汰最旧在线缓存，不影响本地歌曲）
+            已用 {mb} · {stats?.files ?? 0} 个文件（音频缓存上限 {stats ? Math.round(stats.limit / 1024 / 1024) : 1024} MB，超出仅清理最久未播的缓存文件，曲库与歌单收藏保留）
           </p>
           {stats?.dir && (
             <p

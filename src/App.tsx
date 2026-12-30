@@ -229,17 +229,11 @@ export default function App() {
 
   // ------------------------------------------------------------- 下载完成入库（常驻）
   //
-  // 🔴 必须挂在 App 层，不能放在 DownloadDialog 里：
-  //    歌单右键「下载到本地」是一键静默入队，用户不会打开下载弹窗；
-  //    若监听随弹窗开关而注册，任务完成后没人调 downloadIngest →
-  //    任务停在"已完成"但歌曲不入音乐库、在线歌也不替换。
-  //    弹窗只订阅列表展示用，完成入库由这里唯一负责（ingested 防重）。
+  // 🔴 第三批起：下载完成入库由 **Rust 后端在任务完成时直接执行事务**（并持久化 task.ingested），
+  //    不再依赖前端窗口在线监听 `done` 事件去调 downloadIngest（杜绝 Ctrl+R 间隙漏入库 / 重复弹两条 toast）。
+  //    前端 App 层这里只负责「提示展示 + 兜底刷新曲库快照」（StrictMode 下用 disposed + notified 防重复提示）。
   useEffect(() => {
-    const ingested = new Set<string>();
-    // 🔴 React.StrictMode 会 setup → cleanup → setup。listen() 返回 Promise，
-    //    若 cleanup 发生在 resolve 之前，unsub 还是 null → 旧监听永久泄漏，
-    //    于是有两份 ingested 并发调 downloadIngest（正是「一首歌变两首」的成因）。
-    //    disposed 守卫保证：延迟到达的退订函数也会被立刻调用。
+    const notified = new Set<string>();
     let disposed = false;
     let unsub: (() => void) | null = null;
     void listen<{ kind: string; task: DownloadTask; stats: QueueStats }>(
@@ -247,25 +241,32 @@ export default function App() {
       (e) => {
         if (disposed) return;
         const { kind, task } = e.payload;
-        if (kind === "done" && !ingested.has(task.id)) {
-          ingested.add(task.id);
+        if (kind === "done" && !notified.has(task.id)) {
+          notified.add(task.id);
+          const ingestOk = task.ingested === true || (task.ingested === undefined && !task.ingestError);
+          useApp.getState().noteIngestStatus(task.id, ingestOk ? "ok" : "failed");
           void api
-            .downloadIngest(task.id)
-            .then((snap) => {
-              useApp.getState().noteIngestStatus(task.id, "ok");
-              useApp.getState().applySnapshot(snap);
-              toast.success(
-                `已导入「${task.song.name}」${
-                  task.actualQuality ? ` · ${QUALITY_LABEL[task.actualQuality]}` : ""
-                }`
-              );
-            })
-            .catch((err) => {
-              // 失败后释放防重标记：任务手动重试再次完成时仍能自动入库
-              ingested.delete(task.id);
-              useApp.getState().noteIngestStatus(task.id, "failed");
-              toast.error(`入库失败：${err}`);
-            });
+            .snapshot()
+            .then((snap) => useApp.getState().applySnapshot(snap))
+            .catch(() => {});
+          if (ingestOk) {
+            toast.success(
+              `已导入「${task.song.name}」${
+                task.actualQuality ? ` · ${QUALITY_LABEL[task.actualQuality]}` : ""
+              }`
+            );
+          } else {
+            toast.error(
+              `「${task.song.name}」已下载到本地，但写入歌曲列表失败：${task.ingestError || "未知原因"}（可在下载列表点「重新入库」）`
+            );
+          }
+        } else if (kind === "ingest") {
+          // 手动点「重新入库」完成后后端推来的状态更新（按钮处已给反馈，这里只刷新列表与曲库快照）
+          useApp.getState().noteIngestStatus(task.id, task.ingested === false ? "failed" : "ok");
+          void api
+            .snapshot()
+            .then((snap) => useApp.getState().applySnapshot(snap))
+            .catch(() => {});
         } else if (kind === "failed") {
           toast.error(`「${task.song.name}」下载失败：${task.error ?? task.message}`);
         }

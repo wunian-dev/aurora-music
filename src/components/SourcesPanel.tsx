@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
@@ -16,8 +17,15 @@ import {
   Upload,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import { onStatus, runtimeStatus, syncActiveRuntime, type RuntimeStatus } from "@/lib/sources-runtime";
-import type { UserSourceInfo, UserSourceState } from "@/lib/types";
+import {
+  fetchProbeCandidates,
+  inspectScript,
+  onStatus,
+  runtimeStatus,
+  syncActiveRuntime,
+  type RuntimeStatus,
+} from "@/lib/sources-runtime";
+import type { ScriptHealth, UserSourceInfo, UserSourceState } from "@/lib/types";
 import { toast } from "@/store/toast";
 import { Button } from "./ui/Button";
 import { Badge } from "./ui/Badge";
@@ -44,6 +52,112 @@ const LX_SOURCE_MIRROR_URL = "https://lx-ms.netlify.app";
  * ① 导入（本地 .js / 在线链接）② 列表（名称/版本/作者/平台/启用/删除）
  * ③ 当前启用状态 ④ 免责提示。
  */
+type HealthBadgeTone = "muted" | "success" | "warn" | "danger";
+
+function fmtClock(ms: number): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (d.toDateString() !== now.toDateString()) return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+  return hm;
+}
+
+/** 计算一张脚本卡片的状态徽标与一行原因（严格只用于设置页） */
+export function describeScriptHealth(
+  isActive: boolean,
+  rt: RuntimeStatus,
+  h: ScriptHealth | undefined,
+  isTesting: boolean
+): { label: string; tone: HealthBadgeTone; reason: string; severity: "ok" | "muted" | "warn" | "danger" } {
+  if (isTesting) {
+    return {
+      label: "检测中…",
+      tone: "warn",
+      reason: "正在用独立沙箱实测各平台取链与链接可达性（不影响当前启用源与播放/下载）…",
+      severity: "warn",
+    };
+  }
+  if (isActive) {
+    if (rt.state === "loading") {
+      return { label: "初始化中", tone: "warn", reason: "脚本正在沙箱内初始化…", severity: "warn" };
+    }
+    if (rt.state === "error") {
+      return {
+        label: "初始化失败",
+        tone: "danger",
+        reason: h?.status === "init_failed" && h.reason ? h.reason : `初始化失败：${rt.message || "未知错误"}`,
+        severity: "danger",
+      };
+    }
+    if (rt.state === "ready") {
+      if (h?.status === "failed") {
+        return {
+          label: "疑似失效",
+          tone: "danger",
+          reason: `疑似失效，请更换其他可用音源（建议停用或删除该脚本）。检测到的原因：${h.reason || "多平台取链或链接不可用"}`,
+          severity: "danger",
+        };
+      }
+      if (h?.status === "partial") {
+        return { label: "部分异常", tone: "warn", reason: h.reason || "部分平台取链/链接异常", severity: "warn" };
+      }
+      if (h?.status === "ok") {
+        return {
+          label: "已验证",
+          tone: "success",
+          reason: `已实测可正常出链${h.lastOkAt || h.checkedAt ? `（最近确认 ${fmtClock(h.lastOkAt || h.checkedAt)}）` : ""}`,
+          severity: "ok",
+        };
+      }
+      return {
+        label: "已加载",
+        tone: "muted",
+        reason: "脚本已加载成功（尚未验证出链；点右侧「检测」可立即实测）",
+        severity: "muted",
+      };
+    }
+    return { label: "未运行", tone: "muted", reason: h?.reason || "", severity: "muted" };
+  }
+
+  const when = h?.checkedAt ? `（记录于 ${fmtClock(h.checkedAt)}）` : "";
+  switch (h?.status) {
+    case "ok":
+      return { label: "已验证", tone: "success", reason: `上次实测出链正常${when}`, severity: "ok" };
+    case "partial":
+      return {
+        label: "部分异常",
+        tone: "warn",
+        reason: `${h.reason || "部分平台取链异常"}${when}`,
+        severity: "warn",
+      };
+    case "failed":
+      return {
+        label: "疑似失效",
+        tone: "danger",
+        reason: `疑似失效，请更换其他可用音源（如需再次确认可点「检测」）。检测到的原因：${h.reason || "多平台取链或链接不可用"}${when}`,
+        severity: "danger",
+      };
+    case "init_failed":
+      return {
+        label: "初始化失败",
+        tone: "danger",
+        reason: `${h.reason || "初始化失败"}${when}`,
+        severity: "danger",
+      };
+    case "loaded":
+      return { label: "已加载", tone: "muted", reason: `上次加载成功但未验证出链${when}`, severity: "muted" };
+    default:
+      return {
+        label: "未验证",
+        tone: "muted",
+        reason: "未启用也未检测过；点「检测」可立即实测（不改变启用状态）",
+        severity: "muted",
+      };
+  }
+}
+
 export function SourcesPanel() {
   const [state, setState] = useState<UserSourceState | null>(null);
   const [busy, setBusy] = useState(false);
@@ -53,6 +167,10 @@ export function SourcesPanel() {
   /** 新手说明折叠状态：null = 未手动点过（无音源时默认展开引导，有音源后默认收起） */
   const [guideToggled, setGuideToggled] = useState<boolean | null>(null);
   const [rt, setRt] = useState<RuntimeStatus>(runtimeStatus());
+  /** 音源健康状态：只在当前设置页展示，不弹窗、不 toast */
+  const [healthMap, setHealthMap] = useState<Record<string, ScriptHealth>>({});
+  const [testingIds, setTestingIds] = useState<string[]>([]);
+  const [testingAll, setTestingAll] = useState(false);
 
   const load = useCallback(() => {
     return api
@@ -61,10 +179,103 @@ export function SourcesPanel() {
       .catch((e) => setMsg(`读取音源失败: ${e}`));
   }, []);
 
+  const refreshHealth = useCallback(() => {
+    return api
+      .sourcesHealthList()
+      .then((list) => {
+        const m: Record<string, ScriptHealth> = {};
+        for (const h of list || []) {
+          if (h && h.scriptId) m[h.scriptId] = h;
+        }
+        setHealthMap(m);
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     load();
-    return onStatus(setRt);
-  }, [load]);
+    void refreshHealth();
+    const off = onStatus(setRt);
+    // 仅在设置页停留期间每 8s 同步一次内存中的被动健康记录（纯内存读取，零网络请求）
+    const timer = window.setInterval(() => void refreshHealth(), 8000);
+    return () => {
+      off();
+      window.clearInterval(timer);
+    };
+  }, [load, refreshHealth]);
+
+  // 主沙箱初始化完成/失败后会异步上报 health，延迟拉一次让「已加载」等徽标及时刷新
+  useEffect(() => {
+    if (rt.state !== "ready" && rt.state !== "error") return;
+    const t = window.setTimeout(() => void refreshHealth(), 700);
+    return () => window.clearTimeout(t);
+  }, [rt.state, state?.activeId, refreshHealth]);
+
+  const apis = state?.apis ?? [];
+  const active = apis.find((a) => a.id === state?.activeId) ?? null;
+
+  const testOne = useCallback(
+    async (item: UserSourceInfo) => {
+      if (testingAll || testingIds.includes(item.id)) return;
+      setTestingIds((prev) => [...prev, item.id]);
+      setMsg("");
+      try {
+        const cand = await fetchProbeCandidates();
+        if (!cand.ok) {
+          setMsg(`「${item.name}」本次未检测：当前网络搜索不可用，未获取到测试曲目（未修改音源状态）`);
+          return;
+        }
+        const r = await inspectScript(item.id, cand.byLx);
+        await refreshHealth();
+        if (r.initFailed) {
+          setMsg(`「${item.name}」检测完成：初始化未通过，疑似失效，请更换其他音源（具体原因见下方卡片）`);
+        } else if (r.aborted) {
+          setMsg(`「${item.name}」${r.message}`);
+        } else {
+          setMsg(`「${item.name}」检测完成：${r.message}`);
+        }
+      } catch (e) {
+        setMsg(`「${item.name}」检测中断：${e}`);
+        await refreshHealth();
+      } finally {
+        setTestingIds((prev) => prev.filter((x) => x !== item.id));
+      }
+    },
+    [testingAll, testingIds, refreshHealth]
+  );
+
+  const testAll = useCallback(async () => {
+    if (testingAll || testingIds.length > 0 || apis.length === 0) return;
+    setTestingAll(true);
+    setMsg("");
+    try {
+      const cand = await fetchProbeCandidates();
+      if (!cand.ok) {
+        setMsg("一键检测已取消：当前网络搜索不可用，未获取到测试曲目（未修改任何音源状态）");
+        return;
+      }
+      setTestingIds(apis.map((a) => a.id));
+      let verified = 0;
+      let withIssue = 0;
+      let untested = 0;
+      for (const item of apis) {
+        const r = await inspectScript(item.id, cand.byLx);
+        if (r.aborted) untested++;
+        else if (r.ok && !r.initFailed) verified++;
+        else withIssue++;
+        await refreshHealth();
+      }
+      setMsg(
+        `一键检测完成：共 ${apis.length} 个音源，${verified} 个实测可出链` +
+          `${withIssue > 0 ? `，${withIssue} 个存在失效/异常（原因见各卡片）` : "，全部正常"}` +
+          `${untested > 0 ? `，${untested} 个因缺少测试曲目未完成` : ""}`
+      );
+    } finally {
+      setTestingIds([]);
+      setTestingAll(false);
+      await refreshHealth();
+    }
+  }, [testingAll, testingIds.length, refreshHealth, apis]);
 
   const importFile = useCallback(async () => {
     const picked = await openDialog({
@@ -171,8 +382,6 @@ export function SourcesPanel() {
     [load, state?.activeId]
   );
 
-  const apis = state?.apis ?? [];
-  const active = apis.find((a) => a.id === state?.activeId) ?? null;
   const guideOpen = guideToggled ?? apis.length === 0;
 
   const openGuideUrl = (target: string) => {
@@ -356,9 +565,25 @@ export function SourcesPanel() {
         </div>
       ) : (
         <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+            <span className="text-[10px] text-ink-3">
+              健康状态仅在此处标注，不弹窗；失效脚本下载时仍会自动尝试内置兜底
+            </span>
+            <Button
+              size="sm"
+              variant="glass"
+              disabled={busy || testingAll || testingIds.length > 0}
+              onClick={() => void testAll()}
+              title="逐个用独立沙箱实测全部已导入脚本（顺序执行，不切换当前启用音源）"
+            >
+              <Activity size={12} /> {testingAll ? "正在检测全部…" : "一键检测全部"}
+            </Button>
+          </div>
           {apis.map((item) => {
             const isActive = state?.activeId === item.id;
             const deleting = confirmDelete === item.id;
+            const isTesting = testingAll || testingIds.includes(item.id);
+            const hv = describeScriptHealth(isActive, rt, healthMap[item.id], isTesting);
             return (
               <div
                 key={item.id}
@@ -369,16 +594,30 @@ export function SourcesPanel() {
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="flex items-center gap-1.5 text-[11.5px] font-semibold text-ink">
+                  <div className="min-w-0 flex-1">
+                    <p className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-semibold text-ink">
                       <span className="truncate">{item.name || "未命名音源"}</span>
                       {item.version && <Badge tone="muted">v{item.version}</Badge>}
-                      {isActive && rt.state === "ready" && <Badge tone="success">运行中</Badge>}
-                      {isActive && rt.state === "error" && <Badge tone="danger">初始化失败</Badge>}
-                      {isActive && rt.state === "loading" && <Badge tone="warn">初始化中</Badge>}
+                      <Badge tone={hv.tone} title={hv.reason}>{hv.label}</Badge>
                     </p>
                     {item.description && (
                       <p className="mt-0.5 line-clamp-2 text-[10px] text-ink-2">{item.description}</p>
+                    )}
+                    {hv.reason && (
+                      <p
+                        title={hv.reason}
+                        className={`mt-1 text-[10px] leading-snug ${
+                          hv.severity === "danger"
+                            ? "text-[#B71F35]"
+                            : hv.severity === "warn"
+                              ? "text-[#A0560F]"
+                              : hv.severity === "ok"
+                                ? "text-[#0F7B5E]"
+                                : "text-ink-3"
+                        }`}
+                      >
+                        {hv.reason}
+                      </p>
                     )}
                     <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9.5px] text-ink-3">
                       {item.author && <span>作者：{item.author}</span>}
@@ -410,8 +649,17 @@ export function SourcesPanel() {
                   <div className="flex shrink-0 items-center gap-1">
                     <Button
                       size="sm"
+                      variant="ghost"
+                      disabled={busy || testingAll || testingIds.includes(item.id)}
+                      onClick={() => void testOne(item)}
+                      title="用独立沙箱实测该脚本取链与音频链接（不切换启用状态，不影响正在播放/下载）"
+                    >
+                      <Activity size={12} /> {testingIds.includes(item.id) && !testingAll ? "检测中" : "检测"}
+                    </Button>
+                    <Button
+                      size="sm"
                       variant={isActive ? "ghost" : "glass"}
-                      disabled={busy}
+                      disabled={busy || isTesting}
                       onClick={() => toggleActive(item)}
                       title={isActive ? "点击停用" : "点击启用"}
                     >

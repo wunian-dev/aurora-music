@@ -7,9 +7,11 @@ import {
   KeyRound,
   Loader2,
   LogOut,
+  QrCode,
   ShieldCheck,
   TriangleAlert,
 } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import type { CredentialStatus } from "@/lib/types";
@@ -18,21 +20,18 @@ import { toast } from "@/store/toast";
 import { Button } from "./ui/Button";
 
 /**
- * 音源账号面板 —— **只支持手动填写 Cookie，没有一键登录**。
+ * 音源账号面板 —— 支持「软件内扫码自动登录」为主、「手动填写 Cookie」为备用。
  *
- * 🔴 为什么不做「内嵌 webview 打开平台登录页、自动读取 cookie」：
- * 实机验证失败，三条障碍都无法绕开 ——
- * 1. 三个平台的页面都做了反嵌入检测（判断 `top.location`），
- *    webview 加载后主动清空页面 → 白屏。
- * 2. Windows WebView2 的 `cookies()` 在同步/阻塞上下文里会锁死消息循环
- *    （wry#583），表现为窗口白屏且点关闭无响应。
- * 3. 登录常跳到 passport/ptlogin 子域，cookie 落子域，主域读不到。
+ * 一键扫码登录方案（`login_browser.rs`）已针对旧版 `<iframe>` 内嵌失败的三个原因做了规避：
+ * 1. 反嵌入：使用 Tauri 原生顶层 WebView2 窗口直接加载官方登录页（`top === self`，非 iframe 嵌入），
+ *    不会触发 `X-Frame-Options` / `top.location` 反嵌入白屏。
+ * 2. Cookie 死锁：所有 `cookies()` 调用都放在**独立后台线程**执行（绝不在同步命令/主线程里调），
+ *    主线程消息泵正常响应，避开 wry#583。
+ * 3. 跨子域：一次读取独立 WebView2 Profile 下的全部 Cookie（含 HttpOnly），按严格域名后缀筛选合并。
  *
- * 所以保留手动填写（用户从浏览器 F12 复制），并把获取步骤写清楚。
- *
- * 另外两条约束：
- * 1. **凭据只写不读** —— 保存后前端只拿到脱敏摘要，换一次必须整段重填。
- * 2. 未登录不是错误状态，只是「用不了 VIP 曲目」，文案要这么写。
+ * 约束保持不变：
+ * 1. **凭据只写不读** —— 前端只拿到脱敏摘要；扫码 Cookie 由后端直接写入系统凭据库，不经过前端 JS。
+ * 2. 未登录不是错误状态，只是「用不了 VIP 曲目」。
  * 3. 凭据落系统凭据管理器；它不可用时明确告知「仅本次运行有效」。
  */
 export function AccountPanel() {
@@ -44,6 +43,10 @@ export function AccountPanel() {
   const [saving, setSaving] = useState(false);
   /** 正在展开手动填写的平台 */
   const [manual, setManual] = useState<string | null>(null);
+  /** 正在弹出登录窗口并等待扫码的平台集合 */
+  const [loggingIn, setLoggingIn] = useState<Set<string>>(new Set());
+  /** 登录各阶段的提示文字（等待扫码 → 已获取信息核验中 → 完成） */
+  const [loginStage, setLoginStage] = useState<Record<string, string>>({});
   // 切换平台时清空上一份草稿，防止把 A 平台的 Cookie/备注提交给 B 平台
   const openManual = (platform: string) => {
     setDraft({});
@@ -65,6 +68,98 @@ export function AccountPanel() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 订阅后端登录窗口监听线程的状态事件（成功自动写库后实时刷新账号卡片）
+  useEffect(() => {
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    listen<{ platform: string; state: string; message: string }>(
+      "credential-login-changed",
+      (e) => {
+        if (disposed) return;
+        const { platform, state, message } = e.payload;
+        if (state === "waiting" || state === "verifying") {
+          setLoggingIn((prev) => {
+            const next = new Set(prev);
+            next.add(platform);
+            return next;
+          });
+          setLoginStage((prev) => ({
+            ...prev,
+            [platform]:
+              state === "verifying"
+                ? message.includes("已获取")
+                  ? "已获取信息，核验中…"
+                  : "已获取信息…"
+                : "等待扫码…",
+          }));
+          return;
+        }
+        // success / cancelled / timeout / error → 结束等待态并刷新凭据状态
+        setLoggingIn((prev) => {
+          const next = new Set(prev);
+          next.delete(platform);
+          return next;
+        });
+        setLoginStage((prev) => {
+          const next = { ...prev };
+          delete next[platform];
+          return next;
+        });
+        void load();
+        if (state === "success") {
+          toast.success(message || `${platformName(platform)} 登录成功`);
+        } else if (state === "timeout" || state === "error") {
+          toast.error(message);
+        } else if (state === "cancelled") {
+          toast.info(message || "已取消登录");
+        }
+      }
+    )
+      .then((fn) => {
+        if (disposed) fn();
+        else unsub = fn;
+      })
+      .catch(() => {}); // 浏览器预览环境无 Tauri 事件桥，静默忽略
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  }, [load]);
+
+  const startWebLogin = async (platform: string) => {
+    try {
+      setLoggingIn((prev) => {
+        const next = new Set(prev);
+        next.add(platform);
+        return next;
+      });
+      const active = await api.credentialLoginOpen(platform);
+      setLoggingIn(new Set(active));
+      toast.info(`已打开${platformName(platform)}官方登录窗口，扫码确认后将自动登录`);
+    } catch (e) {
+      setLoggingIn((prev) => {
+        const next = new Set(prev);
+        next.delete(platform);
+        return next;
+      });
+      toast.error(`打开登录窗口失败：${e}`);
+    }
+  };
+
+  const cancelWebLogin = async (platform: string) => {
+    try {
+      const active = await api.credentialLoginCancel(platform);
+      setLoggingIn(new Set(active));
+      setLoginStage((prev) => {
+        const next = { ...prev };
+        delete next[platform];
+        return next;
+      });
+    } catch (e) {
+      toast.error(`取消登录失败：${e}`);
+    }
+  };
 
   const save = async (platform: string) => {
     setSaving(true);
@@ -109,9 +204,7 @@ export function AccountPanel() {
       <div className="flex items-start gap-2 rounded-inner border border-white/60 bg-white/40 p-3">
         <ShieldCheck size={14} className="mt-0.5 shrink-0 text-accent-deep" />
         <p className="text-[10.5px] leading-relaxed text-ink-3">
-          登录信息保存在<strong className="text-ink-2">系统凭据管理器</strong>
-          （Windows 凭据管理器 / macOS 钥匙串），不写入本地 JSON 配置。
-          登录只用于获取你自己账号本来有权限的音质，不会上传或共享。
+          点击「<strong className="text-ink-2">扫码登录</strong>」会在软件内弹出官方登录窗口，扫码确认后<strong className="text-ink-2">自动读取登录状态并写回</strong>，无需手动复制 Cookie。登录信息保存在<strong className="text-ink-2">系统凭据管理器</strong>中，不会上传或共享。
         </p>
       </div>
 
@@ -146,20 +239,37 @@ export function AccountPanel() {
                 <CheckCircle2 size={9} /> {p.summary}
               </span>
             )}
-            <div className="ml-auto flex items-center gap-1.5">
-              {p.loggedIn ? (
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+              {loggingIn.has(p.platform) ? (
                 <>
+                  <span className="flex items-center gap-1 whitespace-nowrap rounded-[8px] bg-accent/10 px-2 py-1 text-[10.5px] font-medium text-accent-deep">
+                    <Loader2 size={11} className="animate-spin" /> {loginStage[p.platform] ?? "等待扫码…"}
+                  </span>
+                  <Button variant="ghost" size="xs" onClick={() => void cancelWebLogin(p.platform)}>
+                    取消
+                  </Button>
+                </>
+              ) : p.loggedIn ? (
+                <>
+                  <Button variant="soft" size="xs" onClick={() => void startWebLogin(p.platform)}>
+                    <QrCode size={11} /> 扫码换号
+                  </Button>
                   <Button variant="ghost" size="xs" onClick={() => openManual(p.platform)}>
-                    <KeyRound size={11} /> 更换
+                    <KeyRound size={11} /> 手动
                   </Button>
                   <Button variant="danger" size="xs" onClick={() => void clear(p.platform)}>
                     <LogOut size={11} /> 退出
                   </Button>
                 </>
               ) : (
-                <Button variant="soft" size="xs" onClick={() => openManual(p.platform)}>
-                  <KeyRound size={11} /> 登录
-                </Button>
+                <>
+                  <Button variant="soft" size="xs" onClick={() => void startWebLogin(p.platform)}>
+                    <QrCode size={11} /> 扫码登录
+                  </Button>
+                  <Button variant="ghost" size="xs" onClick={() => openManual(p.platform)}>
+                    <KeyRound size={11} /> 手动
+                  </Button>
+                </>
               )}
             </div>
           </div>
@@ -243,10 +353,10 @@ export function AccountPanel() {
  * 步骤由后端下发（`CredentialStatus.steps`），前端只负责渲染 ——
  * 平台页面结构一变，改 Rust 一处即可，不用动这里。
  *
- * 默认展开：第一次用的人正是需要看这个的时候，藏起来等于没写。
+ * 默认收起（用户点「手动」进入手动 Cookie 模式时再按需展开，避免喧宾夺主）。
  */
 function HowToGet({ status }: { status: CredentialStatus }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
   if (status.steps.length === 0) return null;
 
   const openSite = () => {

@@ -6,6 +6,7 @@ mod commands;
 mod download;
 mod logger;
 mod library_health;
+mod login_browser;
 mod rename;
 mod local_delete;
 mod lrc;
@@ -21,6 +22,11 @@ mod tray_icon;
 
 use state::AppState;
 use tauri::{Emitter, Manager, WindowEvent};
+
+/// 主窗口出厂默认内框逻辑尺寸（与 tauri.conf.json main.width/height 保持一致）：
+/// 新装首次启动、顶部「恢复默认窗口尺寸」按钮共用此口径。
+pub const MAIN_WINDOW_DEFAULT_WIDTH: u32 = 1490;
+pub const MAIN_WINDOW_DEFAULT_HEIGHT: u32 = 960;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -58,6 +64,8 @@ pub fn run() {
             app.manage(st);
             let st = app.state::<AppState>();
             logger::init(&st.dir);
+            // 凭据 load_all() 在 logger::init 之前跑完，此处回放启动恢复诊断，保证「重启后凭据在不在」有日志可查
+            st.credentials.flush_load_logs();
             // 曲库「内嵌标签优先」启动同步：修正已入库歌曲中被文件名长度规则判反/未读标签的字段。
             // 只读文件头标签（后台线程、延迟 1.5s 让前端先拿首屏快照），有改动才写库并发 library-changed。
             {
@@ -102,9 +110,9 @@ pub fn run() {
                 st.read(|d| d.playlists.len())
             ));
 
-            // 恢复上次窗口尺寸
-            let w = st.get_u64("windowWidth", 1320);
-            let h = st.get_u64("windowHeight", 860);
+            // 恢复上次窗口尺寸（无历史记录时用默认 1490×960，与 tauri.conf.json main 一致）
+            let w = st.get_u64("windowWidth", MAIN_WINDOW_DEFAULT_WIDTH as u64);
+            let h = st.get_u64("windowHeight", MAIN_WINDOW_DEFAULT_HEIGHT as u64);
             // 系统托盘：常驻图标 + 菜单（失败只写日志，不影响播放）
             tray::init(app.handle());
             if let Some(win) = app.get_webview_window("main") {
@@ -167,9 +175,12 @@ pub fn run() {
             commands::probe_durations,
             commands::reparse_titles,
             commands::remove_songs,
+            commands::relocate_song,
+            commands::resolve_song_for_play,
             commands::delete_local_files,
             commands::health_scan,
             commands::health_detail,
+            commands::align_meta_names,
             commands::write_text_file,
             commands::read_text_file,
             commands::read_image_data_url,
@@ -204,6 +215,7 @@ pub fn run() {
             commands::mini_begin_drag,
             commands::open_main_window,
             commands::save_window_size,
+            commands::reset_main_window_size,
             commands::save_lyrics_geometry,
             commands::quit_app,
             commands::sniffer_rules_get,
@@ -222,6 +234,9 @@ pub fn run() {
             commands::sources_http,
             commands::sources_crypto,
             commands::sources_set_declared,
+            commands::sources_health_list,
+            commands::sources_health_report,
+            commands::sources_probe_audio_url,
             commands::sources_runtime_status,
             commands::sources_bridge_poll,
             commands::sources_bridge_respond,
@@ -252,8 +267,12 @@ pub fn run() {
             commands::credential_status,
             commands::credential_save,
             commands::credential_clear,
+            login_browser::credential_login_open,
+            login_browser::credential_login_cancel,
             commands::resolve_track,
             commands::download_enqueue,
+            commands::download_enqueue_by_ref,
+            commands::download_enqueue_batch,
             commands::download_list,
             commands::download_pause,
             commands::download_resume,

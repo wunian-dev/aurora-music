@@ -3,6 +3,7 @@
  * 不会进入正式构建的产物）。
  */
 import type {
+  LazyEnqueueRequest,
   ChartResponse,
   CoverArt,
   CredentialStatus,
@@ -154,6 +155,8 @@ export const api = {
   rescanFolders: async () => null,
   probeDurations: async () => (await wait(200), snapshot()),
   removeSongs: async () => snapshot(),
+  relocateSong: async () => snapshot(),
+  resolveSongForPlay: async () => ({ status: "ok", song: null, snapshot: snapshot() }),
   deleteLocalFiles: async (ids: string[] = []): Promise<DeleteReport> => {
     await wait(80);
     const list = ids.length ? ids : [];
@@ -161,6 +164,7 @@ export const api = {
       trashed: list.length,
       missing: 0,
       skipped: 0,
+      trashedLyrics: 0,
       items: list.map((id) => {
         const s = songs.find((x) => x.id === id);
         return {
@@ -305,6 +309,7 @@ export const api = {
       { key: "all", label: "全部歌曲", count: 128, items: [], ids: [] },
     ],
   }),
+  alignMetaNames: async () => ({ renamedFiles: 0, wroteTags: 0, failed: [], snapshot: snapshot() }),
   healthDetail: async (dim: string) => {
     const label: Record<string, string> = {
       missing: "缺失文件", duplicate: "重复曲目", tags: "标签残缺",
@@ -365,10 +370,11 @@ export const api = {
         newPath: `C:/Music/示例专辑/${stem}.mp3`,
         status: i === 2 ? "conflict" : "ok",
         message: i === 2 ? "同名文件已存在，为避免覆盖已跳过" : "",
+        template: "titleOnly",
       };
     }),
   renameApply: async () => ({ outcome: { renamed: 0, skipped: 0, failed: [] }, snapshot: snapshot() }),
-  renameUndo: async () => "预览环境不支持撤销",
+  renameUndo: async () => ({ ok: 0, failed: 0, message: "预览环境不支持撤销", snapshot: snapshot() }),
   renameCanUndo: async () => false,
   writeTextFile: async () => {},
   readTextFile: async () => "{}",
@@ -384,6 +390,10 @@ export const api = {
     w.__previewOpenMainCount = (w.__previewOpenMainCount ?? 0) + 1;
   },
   saveWindowSize: async () => {},
+  resetMainWindowSize: async () => {
+    const w = window as unknown as { __previewResetWindowSizeCount?: number };
+    w.__previewResetWindowSizeCount = (w.__previewResetWindowSizeCount ?? 0) + 1;
+  },
   saveLyricsGeometry: async () => {},
 
   // 预览替身：原生引擎不存在，全部返回"未启动"
@@ -507,6 +517,13 @@ export const api = {
     return null;
   },
   sourcesSetDeclared: async () => {},
+  sourcesHealthList: async () => [],
+  sourcesHealthReport: async (_scriptId: string, _payload: Record<string, unknown>) => null,
+  sourcesProbeAudioUrl: async (_url: string, _referer?: string | null) => ({
+    ok: true,
+    format: "flac",
+    message: "预检通过（flac）",
+  }),
   sourcesBridgePoll: async () => null as [number, string] | null,
   sourcesBridgeRespond: async (_slotId: number, _ok: boolean, _json: string) => false,
   sourcesBridgeCancel: async () => {},
@@ -568,7 +585,7 @@ export const api = {
     if (hook) return hook();
     return { kind: "failed" as const, message: "preview 不支持在线收听" };
   },
-  onlineClearCache: async () => ({ removed: 0, removedSongs: 0 }),
+  onlineClearCache: async () => ({ removed: 0, removedSongs: 0, freedBytes: 0 }),
   onlineCacheStats: async () => ({
     bytes: 0,
     files: 0,
@@ -613,6 +630,9 @@ export const api = {
     sourceRef: "",
   }),
   downloadEnqueue: async () => `dl-${Date.now()}`,
+  downloadEnqueueByRef: async (req: LazyEnqueueRequest) => `dl-lazy-${req.trackId}-${Date.now()}`,
+  downloadEnqueueBatch: async (reqs: LazyEnqueueRequest[]) =>
+    reqs.map((r, i) => `dl-lazy-${r.trackId}-${Date.now()}-${i}`),
   downloadList: async (): Promise<[DownloadTask[], QueueStats]> => [
     [],
     { total: 0, active: 0, queued: 0, completed: 0, failed: 0, paused: 0, bytesDone: 0 },
@@ -708,6 +728,8 @@ export const api = {
     (await api.credentialStatus()).map((s) =>
       s.platform === platform ? { ...s, loggedIn: false, summary: "未登录" } : s
     ),
+  credentialLoginOpen: async (_platform: string) => [],
+  credentialLoginCancel: async (_platform: string) => [],
 
   // ---- 关键词搜索（预览：假数据只驱动 UI）----
   musicSearch: async (query: string): Promise<SearchResponse> => {

@@ -19,12 +19,21 @@ export interface Song {
   addedAt: number;
   /** 非空 = 在线收听（缓存到本地的在线歌）；空/未定义 = 本地歌曲 */
   online?: OnlineMeta | null;
+  /** 本地歌曲软失效标记：文件暂不在原位置（保留 id 与歌单位置），文件恢复/重定位后自动为 false */
+  missing?: boolean;
 }
 
 export interface Playlist {
   id: string;
   name: string;
   songIds: string[];
+}
+
+/** 起播前本地文件实时核查结果（ok / relocated 自动重定位 / missing 已标灰） */
+export interface ResolvePlayResult {
+  status: "ok" | "relocated" | "missing";
+  song: Song | null;
+  snapshot: Snapshot;
 }
 
 export interface Snapshot {
@@ -133,6 +142,20 @@ export interface QualityAttempt {
   ok: boolean;
 }
 
+/** 懒解析入队载荷：只带曲目身份与元信息，直链由后端 Worker 轮到时现场解析 */
+export interface LazyEnqueueRequest {
+  sourceId: string;
+  trackId: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  durationSecs?: number;
+  coverUrl?: string;
+  preferred?: Quality | null;
+  /** 体检「重下高音质」专用：下载完成后入库替换低码率旧文件（持久化在任务上） */
+  replaceLowerQuality?: boolean;
+}
+
 export interface DownloadTask {
   id: string;
   song: RemoteSong;
@@ -156,6 +179,14 @@ export interface DownloadTask {
   createdAt: number;
   updatedAt: number;
   size: number;
+  /** 懒解析曲目引用（非空 = 尚未取直链，由 Worker 现场解析） */
+  lazyRef?: LazyEnqueueRequest | null;
+  /** 重下高音质替换旧文件标记（持久化在任务上） */
+  replaceLowerQuality?: boolean;
+  /** 是否已写入音乐库（由后端自治入库维护并持久化） */
+  ingested?: boolean;
+  /** 最近一次自动入库失败原因 */
+  ingestError?: string | null;
 }
 
 export interface QueueStats {
@@ -208,6 +239,8 @@ export interface SearchResult {
   /** 按降级链实际会拿到的音质；null = 拿不到音频 */
   effectiveQuality: Quality | null;
   downgraded: boolean;
+  /** 后端按实测/脚本声明给出的具体不可下载原因（优先于前端平台默认文案） */
+  note?: string;
 }
 
 /** 嗅探规则：前端可编辑，但实际请求由后端执行（CORS / Referer / Cookie 限制） */
@@ -243,6 +276,20 @@ export interface UserSourceState {
   activeId: string | null;
   /** 每次启用/停用/删除激活项递增，运行时据此判断 iframe 是否过期 */
   activeVersion?: number;
+}
+
+/** 音源脚本健康记录（只在设置 → 音源脚本展示） */
+export interface ScriptHealth {
+  scriptId: string;
+  /** unknown 未验证 | loaded 已加载未验证链接 | ok 已验证 | partial 部分异常 | failed 疑似失效 | init_failed 初始化失败 */
+  status: string;
+  reason: string;
+  platformsOk: string[];
+  platformsBad: string[];
+  platformReasons: Record<string, string>;
+  consecutiveFails: number;
+  checkedAt: number;
+  lastOkAt: number;
 }
 
 export type SourceState = "ok" | "empty" | "timeout" | "error";
@@ -372,6 +419,8 @@ export interface DeleteReport {
   /** 被拦住的数量（这些只从音乐库移出，文件保留） */
   skipped: number;
   items: DeleteItemResult[];
+  /** 随本地音频一并移入回收站的配套歌词文件数量（.lrc / .srt） */
+  trashedLyrics: number;
 }
 
 // ---- 歌词 / 封面抓取 ----
@@ -489,7 +538,16 @@ export type HealthDimKey =
   | "lyric"
   | "cover"
   | "naming"
+  | "metaname"
   | "all";
+
+/** 体检「歌名与文件名不同」一键对齐结果 */
+export interface AlignMetaReport {
+  renamedFiles: number;
+  wroteTags: number;
+  failed: string[];
+  snapshot: Snapshot;
+}
 
 /** 「全部歌曲」维度的详细信息（来自后端读容器 + 标签） */
 export interface HealthIssueMeta {
@@ -550,7 +608,7 @@ export interface HealthOverview {
 
 // ---- 批量改名 ----
 
-export type RenameTemplate = "artistTitle" | "trackTitle";
+export type RenameTemplate = "titleOnly" | "artistTitle" | "trackTitle";
 
 export interface RenamePlanItem {
   id: string;
@@ -562,6 +620,8 @@ export interface RenamePlanItem {
    *  / `missing` 源不存在 / `invalid` 算不出新名 */
   status: "ok" | "unchanged" | "conflict" | "missing" | "invalid";
   message: string;
+  /** 后端生成计划所用模板（用于剥前缀写标签 title）；旧调用可缺省 */
+  template?: string;
 }
 
 export interface RenameOutcome {
@@ -570,11 +630,21 @@ export interface RenameOutcome {
   failed: [string, string][];
   /** 实际在磁盘上改名成功的条目：[原路径, 新路径] */
   moved?: [string, string][];
+  /** 本次实际跟着改名搬动的主歌词文件：[原路径, 新路径] */
+  lrcMoved?: [string, string][];
 }
 
 /** 改名返回：结果 + 改名后的完整快照（前端靠它刷新列表） */
 export interface RenameApplyResult {
   outcome: RenameOutcome;
+  snapshot: Snapshot;
+}
+
+/** 撤销改名返回：真实撤销成功/失败计数 + 对齐后的完整快照 */
+export interface RenameUndoReport {
+  ok: number;
+  failed: number;
+  message: string;
   snapshot: Snapshot;
 }
 

@@ -19,8 +19,10 @@ import {
   markSeen as markSeenInPlace,
   normalizeData,
   pruneCounters,
-  recordPlayStart,
+  recordSongMeta,
+  settleSession,
   type AchievementData,
+  type SessionProgress,
   type UnlockEvent,
 } from "@/lib/achievements";
 
@@ -28,6 +30,9 @@ function freshData(): AchievementData {
   // 不能 {...EMPTY_DATA} 浅拷贝：会把 EMPTY_DATA 的 unlocked/hidden/seen 引用共享出去并原地污染
   return {
     listeningMs: 0,
+    earlyMorningMs: 0,
+    bestDayMs: 0,
+    bestDayKey: "",
     uniqueSongs: [],
     streakDays: 0,
     longestStreakDays: 0,
@@ -36,6 +41,7 @@ function freshData(): AchievementData {
     unlocked: {},
     hidden: {},
     seen: {},
+    songMeta: {},
     counters: { dayMs: {}, daySongs: {}, songPlays: {}, songMs: {} },
   };
 }
@@ -89,10 +95,11 @@ export const useAchievements = create<AchievementsState>((set, get) => ({
       toast.error(`重置成就失败：${e instanceof Error ? e.message : String(e)}`);
       return;
     }
-    lastTickAt = 0;
-    lastPos = null;
-    lastTickSongId = "";
+    notePause();
+    resetSession();
     set({ data: freshData(), lastUnlock: null, tick: get().tick + 1 });
+    // 立即把干净的空数据写盘（覆盖后端写入的空对象），杜绝旧 .bak 或旧快照复活
+    await flush();
   },
 
   markSeen(id: string) {
@@ -115,6 +122,13 @@ let lastPos: number | null = null;
 let lastTickSongId = "";
 let saveTimer = 0;
 let uiTimer = 0;
+/** 当前播放轮次会话：用于「次数 / 不同歌曲」有效播放门槛（暂停不清零，切歌开启新一轮） */
+let sess: SessionProgress = { songId: "", ms: 0, countedUnique: false, countedPlay: false };
+let lastDurationMs = 0;
+
+function resetSession(): void {
+  sess = { songId: "", ms: 0, countedUnique: false, countedPlay: false };
+}
 
 function logErr(msg: string, e: unknown) {
   console.warn(msg, e);
@@ -187,13 +201,16 @@ function announce(events: UnlockEvent[]) {
   }
 }
 
-/** 一首歌开始播放（playIndex / 单曲循环重播 / 自动切歌时由 player.ts 调用）→ 单曲次数 +1 */
-export function noteSongStart(songId: string) {
+/** 一首歌起播成功（playIndex 的 playFile 成功后 / 单曲循环重播时由 player.ts 调用）：
+ *  开启新一轮会话并记录歌名/歌手快照；单曲次数在达到有效播放门槛或自然播完时才 +1，防秒切刷次数。 */
+export function noteSongStart(songId: string, title?: string, artist?: string) {
   try {
     if (!songId) return;
     const st = useAchievements.getState();
     if (!st.loaded) return;
-    recordPlayStart(st.data, songId);
+    sess = { songId, ms: 0, countedUnique: false, countedPlay: false };
+    lastDurationMs = 0;
+    recordSongMeta(st.data, songId, title, artist);
     const events = evaluateUnlocks(st.data, Date.now());
     if (events.length) {
       announce(events);
@@ -211,15 +228,40 @@ export function noteSongStart(songId: string) {
   }
 }
 
+/** 自然播完当前曲目（player.ts 的 EOF 分支调用）：结算本轮会话，短曲自然听完也算一次有效播放 */
+export function noteTrackFinished(songId?: string) {
+  try {
+    const st = useAchievements.getState();
+    if (!st.loaded) return;
+    const id = songId || sess.songId;
+    if (!id || sess.songId !== id) return;
+    const changed = settleSession(st.data, sess, Date.now(), lastDurationMs, true);
+    if (!changed) return;
+    const events = evaluateUnlocks(st.data, Date.now());
+    if (events.length) {
+      announce(events);
+      useAchievements.setState({
+        tick: st.tick + 1,
+        lastUnlock: { event: events[events.length - 1], at: Date.now() },
+      });
+    }
+    useAchievements.setState({ tick: useAchievements.getState().tick + 1 });
+    scheduleSave(true);
+  } catch (e) {
+    console.warn("[achievements] noteTrackFinished 异常", e);
+  }
+}
+
 /**
  * 引擎 tick：每 100ms 一次。只在真实播放时累计（A 方案）。
  * 注意：`playing` 由调用方传入（已考虑切歌/拖动屏蔽窗口）。
  */
-export function noteTick(playing: boolean, songId: string, positionMs?: number) {
+export function noteTick(playing: boolean, songId: string, positionMs?: number, durationMs?: number) {
   try {
     const now = performance.now();
     const pos = typeof positionMs === "number" && Number.isFinite(positionMs) ? positionMs : null;
     const rawDelta = lastTickAt ? now - lastTickAt : 0;
+    if (typeof durationMs === "number" && durationMs > 0) lastDurationMs = durationMs;
     // 严格校验位置连续性：切歌/seek 跳变时不把跨度计入播放时长，只重锚采样基准
     if (pos !== null && lastPos !== null && lastTickSongId === songId && lastTickSongId !== "") {
       const adv = pos - lastPos;
@@ -232,12 +274,19 @@ export function noteTick(playing: boolean, songId: string, positionMs?: number) 
     lastTickAt = now;
     lastPos = pos;
     lastTickSongId = songId;
+    if (songId && sess.songId !== songId) {
+      sess = { songId, ms: 0, countedUnique: false, countedPlay: false };
+    }
     if (!playing || rawDelta <= 0) return;
-    const deltaMs = rawDelta;
+    const deltaMs = Math.min(rawDelta, 5000);
 
     const st = useAchievements.getState();
     if (!st.loaded) return;
     applyPlaySample(st.data, { deltaMs, songId, playing: true, now: Date.now() });
+    if (songId) {
+      sess.ms += deltaMs;
+      settleSession(st.data, sess, Date.now(), durationMs && durationMs > 0 ? durationMs : lastDurationMs, false);
+    }
     const events = evaluateUnlocks(st.data, Date.now());
     if (events.length) {
       announce(events);

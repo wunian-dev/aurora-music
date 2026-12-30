@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, ChevronsUpDown, Clock, Disc3, Download, GripVertical, Headphones, History, ListMusic, Loader2, MoreHorizontal, Music4, PenLine, Play, Plus, Search, Trash2, FolderSearch, FileMusic, Sparkles, X, FileX2, Cloud } from "lucide-react";
+import { ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, ChevronsUpDown, Clock, Disc3, Download, GripVertical, Headphones, History, ListMusic, Loader2, MoreHorizontal, Music4, PenLine, Play, Plus, RefreshCw, Search, Trash2, FolderSearch, FileMusic, Sparkles, X, FileX2, Cloud } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { createPortal } from "react-dom";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -18,7 +18,7 @@ import { SongAvatar, useHasCover } from "./AlbumArt";
 import type { DownloadTab } from "./DownloadDialog";
 import { DeleteLocalDialog } from "./DeleteLocalDialog";
 import { useRemoteCover } from "@/lib/cover";
-import { enqueueOnlineResult, listenToOnlineResult } from "@/lib/onlineActions";
+import { enqueueOnlineResult, findInFlightDownload, inFlightLabel, listenToOnlineResult } from "@/lib/onlineActions";
 import {
   ONLINE_DEBOUNCE_MS,
   SCOPE_OPTIONS,
@@ -62,16 +62,25 @@ export function QueuePanel({
   /** 编辑歌曲信息（右键菜单入口） */
   onEditSongInfo(songs: Song[]): void;
 }) {
-  const songs = usePlayer((s) => s.queue);
-  const currentSong = usePlayer((s) => s.current());
+  // 浏览列表来自当前选中的歌单（与 player.queue 播放队列解耦：切歌单浏览不影响正在播放的队列）。
+  // 🔴 禁止写成 useApp((s) => s.songsOf(s.currentId))：songsOf 内部 filter/map 每次返回新数组引用，
+  //    Zustand 默认 Object.is 比较会判定每次都变化 → 无限重渲染 Maximum update depth exceeded。
   const librarySongs = useApp((s) => s.songs);
-  const onlineCount = useMemo(() => librarySongs.filter((s) => Boolean(s.online)).length, [librarySongs]);
-  const playing = usePlayer((s) => s.playing);
-  const playIndex = usePlayer((s) => s.playIndex);
-  const toggle = usePlayer((s) => s.toggle);
-
   const playlists = useApp((s) => s.playlists);
   const currentId = useApp((s) => s.currentId);
+  const songs = useMemo(() => {
+    if (!currentId || currentId === LIBRARY_ID) return librarySongs;
+    if (currentId === ONLINE_ID) return librarySongs.filter((s) => Boolean(s.online));
+    const pl = playlists.find((p) => p.id === currentId);
+    if (!pl) return [];
+    const map = new Map(librarySongs.map((s) => [s.id, s]));
+    return pl.songIds.map((id) => map.get(id)).filter((s): s is Song => Boolean(s));
+  }, [librarySongs, playlists, currentId]);
+  const currentSong = usePlayer((s) => s.current());
+  const onlineCount = useMemo(() => librarySongs.filter((s) => Boolean(s.online)).length, [librarySongs]);
+  const playing = usePlayer((s) => s.playing);
+  const playFromList = usePlayer((s) => s.playFromList);
+  const toggle = usePlayer((s) => s.toggle);
   const dirName = useApp((s) => s.dirName);
   const goTo = useApp((s) => s.goTo);
   const createPlaylist = useApp((s) => s.createPlaylist);
@@ -586,29 +595,82 @@ export function QueuePanel({
     if (typeof picked === "string") await importFolder(picked);
   };
 
+  // 手动「刷新曲库」：重扫已导入文件夹（relink 移动文件、刷新缺失软标记、补入新增音频），保留歌单引用
+  const [refreshing, setRefreshing] = useState(false);
+  const doRefreshLibrary = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const res = await api.rescanFolders();
+      if (res) {
+        useApp.getState().applySnapshot(res.snapshot);
+        toast.success(
+          res.added > 0
+            ? `曲库已刷新：新增 ${res.added} 首，已核对文件位置与缺失标记`
+            : "曲库已刷新：已重新核对文件位置与缺失标记（无新增歌曲）"
+        );
+      } else {
+        toast.error("刷新曲库失败，请稍后重试");
+      }
+    } catch (e) {
+      toast.error(`刷新曲库失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   /** 在线歌一键下载：复用搜索页的 resolveTrack → downloadEnqueue，不弹窗、不重新搜索。 */
   const downloadOnlineSong = async (song: Song) => {
     const meta = song.online;
     if (!meta) return;
     try {
-      // 不传 preferred → 后端按当前下载设置（downloadQuality）取链并自动降级
-      const remote = await api.resolveTrack(meta.sourceId, meta.trackId, undefined, {
-        name: song.title,
+      const inflight = await findInFlightDownload(meta.sourceId, meta.trackId);
+      if (inflight) {
+        toast.info(`该曲目已在下载队列中（${inFlightLabel(inflight)}）：${song.title}`);
+        return;
+      }
+      // 懒解析入队：秒级入队，后端 Worker 轮到时按当前下载设置音质现场解析直链并自动降级
+      await api.downloadEnqueueByRef({
+        sourceId: meta.sourceId,
+        trackId: meta.trackId,
+        title: song.title,
         artist: song.artist,
         album: song.album,
         durationSecs: song.duration > 0 ? Math.round(song.duration / 1000) : undefined,
       });
-      await api.downloadEnqueue(remote);
       toast.info(`已加入下载队列：${song.title}`);
     } catch (err) {
       toast.error(`加入下载队列失败：${err}`);
     }
   };
 
+  const relocateSongFor = async (song: Song) => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        title: "重新定位音频文件（保留歌单与记录）",
+        filters: [{ name: "音频文件", extensions: ["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"] }],
+      });
+      if (typeof picked !== "string" || !picked) return;
+      const snap = await api.relocateSong(song.id, picked);
+      useApp.getState().applySnapshot(snap);
+      toast.success("已重新定位到新文件（原 id、歌单顺序与播放记录保持不变）");
+    } catch (e) {
+      toast.error(`重新定位失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
   const rowMenu = (e: React.MouseEvent, song: Song) => {
     const inPlaylist = currentId !== LIBRARY_ID && currentId !== ONLINE_ID;
     menu.open(e, [
-      { label: "播放", icon: <Play size={13} />, onSelect: () => void playIndex(songs.findIndex((s) => s.id === song.id)) },
+      { label: "播放", icon: <Play size={13} />, onSelect: () => void playFromList(songs, song.id, currentId) },
+      ...(song.missing && !song.online
+        ? [{
+            label: "重新定位文件…",
+            icon: <FolderSearch size={13} />,
+            onSelect: () => void relocateSongFor(song).catch((err) => toast.error(String(err))),
+          }]
+        : []),
       ...(song.online
         ? [{
             label: "下载到本地",
@@ -685,8 +747,9 @@ export function QueuePanel({
 
   const playLocalSong = (song: Song) => {
     if (query.trim()) recordSearch(query);
-    if (currentSong?.id === song.id) toggle();
-    else void playIndex(songIndexMap.get(song.id) ?? 0);
+    // 仅「正在播放本曲」时点击切换暂停；高亮但暂停中（尤其是缺失恢复/引擎装载不一致）走 playFromList 重新核查起播
+    if (currentSong?.id === song.id && playing) toggle();
+    else void playFromList(songs, song.id, currentId);
   };
 
   const runOnlineListen = async (r: SearchResult) => {
@@ -726,8 +789,8 @@ export function QueuePanel({
                   active={isCurrent}
                   playing={isCurrent && playing}
                   onPlay={() => {
-                    if (isCurrent) toggle();
-                    else void playIndex(songIndexMap.get(song.id) ?? 0);
+                    if (isCurrent && playing) toggle();
+                    else void playFromList(songs, song.id, currentId);
                   }}
                   onContext={(e) => rowMenu(e, song)}
                   // ---- 拖拽（pointer 实现，见 dragFrom 的注释） ----
@@ -1215,13 +1278,40 @@ export function QueuePanel({
         )}
       </div>
 
-      {/* 底部导入 */}
-      <div className="grid grid-cols-2 gap-2 border-t border-[var(--line)] p-3">
-        <Button variant="glass" size="sm" onClick={doImportFiles}>
-          <Plus size={13} strokeWidth={2.4} /> 导入文件
+      {/* 底部导入与刷新：三按钮同排，紧凑内边距保证「导入文件夹」文字不换行 */}
+      <div className="grid grid-cols-[1fr_1.15fr_1fr] gap-1.5 border-t border-[var(--line)] px-2.5 py-3">
+        <Button
+          variant="glass"
+          size="sm"
+          className="gap-1 whitespace-nowrap px-1 text-[11px]"
+          disabled={busy !== null || refreshing}
+          onClick={doImportFiles}
+        >
+          <Plus size={12} strokeWidth={2.4} /> 导入文件
         </Button>
-        <Button variant="glass" size="sm" onClick={doImportFolder}>
-          <FolderSearch size={13} strokeWidth={2.2} /> 导入文件夹
+        <Button
+          variant="glass"
+          size="sm"
+          className="gap-1 whitespace-nowrap px-1 text-[11px]"
+          disabled={busy !== null || refreshing}
+          onClick={doImportFolder}
+        >
+          <FolderSearch size={12} strokeWidth={2.2} /> 导入文件夹
+        </Button>
+        <Button
+          variant="glass"
+          size="sm"
+          className="gap-1 whitespace-nowrap px-1 text-[11px]"
+          title="重新扫描已导入文件夹：自动重定位移动过的文件、更新缺失状态并补入新增歌曲"
+          disabled={busy !== null || refreshing}
+          onClick={() => void doRefreshLibrary()}
+        >
+          {refreshing ? (
+            <Loader2 size={12} className="animate-spin" />
+          ) : (
+            <RefreshCw size={12} strokeWidth={2.2} />
+          )}
+          {refreshing ? "刷新中" : "刷新曲库"}
         </Button>
       </div>
 
@@ -1501,16 +1591,32 @@ function SongRow({
           <p
             className={cn(
               "min-w-0 truncate text-[12.5px] font-semibold leading-tight",
-              active ? "text-accent-deep" : "text-ink"
+              song.missing ? "text-ink-3" : active ? "text-accent-deep" : "text-ink"
             )}
           >
             {song.title}
           </p>
-          {/* 在线收听标识：缓存到本地的在线歌（点击可播放缓存），本地歌不标 */}
+          {song.missing && (
+            <span
+              className="shrink-0 rounded-full bg-black/5 px-1.5 py-[1.5px] text-[9px] font-semibold leading-none text-ink-3"
+              title={
+                song.online
+                  ? "本地缓存已清理（索引与歌单收藏已保留），点击将自动重新缓存并播放"
+                  : `文件暂不在原位置（索引与歌单已保留，可右键「重新定位文件…」）：${song.filepath}`
+              }
+            >
+              缺失
+            </span>
+          )}
+          {/* 在线收听标识：缓存在本地可离线播；缓存已清理时提示点击自动重下 */}
           {song.online && (
             <span
               className="flex shrink-0 items-center gap-0.5 rounded-full bg-accent/12 px-1.5 py-[1.5px] text-[9px] font-semibold leading-none text-accent-deep"
-              title={`在线收听（已缓存到本地 · ${song.online.sourceId}${song.online.quality ? " · " + song.online.quality : ""}），缓存文件可离线播放`}
+              title={
+                song.missing
+                  ? `在线收听（本地缓存已清理 · ${song.online.sourceId}，点击将自动重新缓存）`
+                  : `在线收听（已缓存到本地 · ${song.online.sourceId}${song.online.quality ? " · " + song.online.quality : ""}），缓存文件可离线播放`
+              }
             >
               <Cloud size={9} strokeWidth={2.2} />
               在线
@@ -1657,7 +1763,7 @@ function OnlineResultRow({
         className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
         disabled={noAudio}
         onClick={onListen}
-        title={noAudio ? "当前音源暂无可用音频" : "点击在线听（验证可播后才入列表）"}
+        title={noAudio ? item.note || "当前音源暂无可用音频" : "点击在线听（验证可播后才入列表）"}
       >
         <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-[8px] bg-[linear-gradient(150deg,var(--accent-soft),rgba(255,255,255,0.7))]">
           {cover.url ? (

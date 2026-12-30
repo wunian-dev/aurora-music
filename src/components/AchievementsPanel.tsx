@@ -11,6 +11,7 @@ import {
   STREAK_TIERS,
   TIME_TIERS,
   currentTierIndex,
+  effectiveStreakDays,
   formatDuration,
   formatThreshold,
   isHiddenUnlocked,
@@ -198,7 +199,8 @@ export function AchievementsPanel({ open, anchor, onClose }: Props) {
 
   const timeIdx = currentTierIndex(TIME_TIERS, data.listeningMs);
   const songIdx = currentTierIndex(SONG_TIERS, data.uniqueSongs.length);
-  const streakIdx = currentTierIndex(STREAK_TIERS, data.streakDays);
+  const streakIdx = currentTierIndex(STREAK_TIERS, data.longestStreakDays);
+  const effStreak = effectiveStreakDays(data);
   const hiddenUnlocked = HIDDEN_ACHIEVEMENTS.filter((h) => isHiddenUnlocked(data, h.id)).length;
 
   /** 回放达成动画（与解锁时的动画联动）：同一成就 2.5 秒内限流 */
@@ -245,7 +247,7 @@ export function AchievementsPanel({ open, anchor, onClose }: Props) {
               {
                 icon: <Flame size={13} />,
                 label: "连续天数",
-                value: `${data.streakDays} 天`,
+                value: `${effStreak} 天`,
                 sub: STREAK_TIERS[Math.max(0, streakIdx)]?.name ?? "未上榜",
               },
             ].map((c) => (
@@ -321,7 +323,7 @@ export function AchievementsPanel({ open, anchor, onClose }: Props) {
               ))}
               <div className="mt-2 rounded-[10px] border border-white/50 bg-white/30 p-2">
                 <p className="text-[10px] leading-relaxed text-ink-3">
-                  听过的每首不同歌曲都会计入「不同歌曲数」，与歌单无关。
+                  单曲有效播放满 15 秒（短曲按 1/4 时长）或完整听完计入「不同歌曲数」，与当前浏览哪个歌单无关；总时长始终按真实播放累计。
                 </p>
               </div>
             </Section>
@@ -339,7 +341,7 @@ export function AchievementsPanel({ open, anchor, onClose }: Props) {
                   current={streakIdx}
                   data={data}
                   kind="streak"
-                  value={data.streakDays}
+                  value={data.longestStreakDays}
                   onClick={(el) =>
                     openDetail({
                       id: t.id,
@@ -354,7 +356,7 @@ export function AchievementsPanel({ open, anchor, onClose }: Props) {
               ))}
               <div className="mt-2 rounded-[10px] border border-white/50 bg-white/30 p-2">
                 <p className="text-[10px] leading-relaxed text-ink-3">
-                  每天有播放就延续一天；断一天后从 1 重新开始。
+                  当前连续 {effStreak} 天 · 历史最长 {data.longestStreakDays} 天（段位进度按历史最长记录，断签不倒退）。今天尚未播放时保留昨日连续，隔日断签归零。
                 </p>
               </div>
             </Section>

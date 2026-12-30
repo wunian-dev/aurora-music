@@ -863,20 +863,18 @@ function ResultRow({
 }
 
 /**
- * 推断「为什么下不了」。
- *
- * 后端目前只给「音质列表为空」这一个信号，没有细分原因，
- * 所以这里按平台给最常见的解释。措辞要让人知道**可以怎么办**，
- * 而不是只报一句「失败」。
+ * 展示「为什么下不了」。
+ * 优先用后端实测返回的具体原因（`note`：区分未登录、会员/付费权益受限、版权/格式缺失、脚本未声明等），
+ * 后端没给原因时才退到中性兜底文案——绝不能对已登录用户硬说「需登录」。
  */
 function unavailableReason(r: SearchResult): string {
-  if (r.sourceId === "qqmusic") return "QQ 音乐需登录后才能获取音频（设置 → 音源账号）";
-  if (r.sourceId === "kugou")
-    return "酷狗该曲目需付费/VIP（未登录只能下免费曲目，登录后见设置 → 音源账号）";
-  if (r.sourceId === "netease") return "网易云该曲目需要会员或已下架";
-  // 2026-12-16：酷我 / 咪咕只开放搜索入口，取链走自定义音源
-  if (r.sourceId === "kuwo") return "酷我需启用支持它的自定义音源（设置 → 音源脚本）";
-  if (r.sourceId === "migu") return "咪咕需启用支持它的自定义音源（设置 → 音源脚本）";
+  if (r.note && r.note.trim()) return r.note.trim();
+  if (r.sourceId === "qqmusic") return "QQ 音乐该曲目未返回可下载音频（可能需会员权益或版权受限，可换其它平台结果）";
+  if (r.sourceId === "kugou") return "酷狗该曲目未返回可下载音频（可能需付费/VIP 或版权受限，可换其它平台结果）";
+  if (r.sourceId === "netease") return "网易云该曲目未返回可下载音频（可能需会员或版权受限，可换其它平台结果）";
+  if (r.sourceId === "kuwo" || r.sourceId === "migu") {
+    return `${r.sourceId === "kuwo" ? "酷我" : "咪咕"}需当前启用的自定义音源脚本支持取链（可在 设置 → 音源脚本 查看）`;
+  }
   return "该音源没有提供可下载的音频";
 }
 

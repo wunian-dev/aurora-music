@@ -66,26 +66,37 @@ export function StatsPanel({ open, anchor, onClose }: Props) {
     const songMs = data.counters.songMs ?? {};
     const dayMs = data.counters.dayMs ?? {};
     const daySongs = data.counters.daySongs ?? {};
+    const songMeta = data.songMeta ?? {};
     const songById = new Map(songs.map((s) => [s.id, s]));
 
-    // ---- 最常听歌曲 / 歌手 ----
+    // ---- 最常听歌曲 / 歌手（历史事实保留：移出曲库的歌不凭空消失，用最后快照兜底） ----
     const topSongIds = Object.entries(plays)
       .sort((a, b) => b[1] - a[1])
       .slice(0, 8)
-      .map(([id, count]) => ({ id, count, song: songById.get(id) ?? null }))
-      .filter((x) => x.song);
+      .map(([id, count]) => {
+        const song = songById.get(id) ?? null;
+        const snap = songMeta[id];
+        return {
+          id,
+          count,
+          title: song?.title || snap?.title || "历史播放曲目",
+          artist: song?.artist ?? snap?.artist ?? "",
+          removed: !song,
+        };
+      });
 
     const artistPlays = new Map<string, { count: number; ms: number }>();
-    for (const [id, count] of Object.entries(plays)) {
+    const allSongIds = new Set([...Object.keys(plays), ...Object.keys(songMs)]);
+    for (const id of allSongIds) {
       const song = songById.get(id);
-      if (!song) continue;
-      const name = song.artist || "未知艺术家";
+      const name = song?.artist || songMeta[id]?.artist || "未知艺术家";
       const cur = artistPlays.get(name) ?? { count: 0, ms: 0 };
-      cur.count += count;
+      cur.count += plays[id] ?? 0;
       cur.ms += songMs[id] ?? 0;
       artistPlays.set(name, cur);
     }
     const topArtists = [...artistPlays.entries()]
+      .filter(([, v]) => v.count > 0)
       .sort((a, b) => b[1].count - a[1].count)
       .slice(0, 8)
       .map(([name, v]) => ({ name, ...v }));
@@ -116,18 +127,14 @@ export function StatsPanel({ open, anchor, onClose }: Props) {
     const totalSongs = Object.values(plays).reduce((a, b) => a + b, 0);
     const today = lastDays(1)[0];
     const todayMs = dayMs[today] ?? 0;
-    const totalMs = Object.values(songMs).reduce((a, b) => a + b, 0);
-    const avgPerPlay = totalSongs > 0 ? totalMs / totalSongs : 0;
+    const songMsValues = Object.values(songMs);
+    const totalSongMs = songMsValues.reduce((a, b) => a + b, 0);
+    // 曲目均时：分子分母同为 songMs 口径（有播放时长的曲目平均累计听多久），不与 listeningMs 混用
+    const avgPerPlay = songMsValues.length > 0 ? totalSongMs / songMsValues.length : 0;
 
-    // 历史上听歌最多的一天 / 最长连续
-    let bestDayKey = "";
-    let bestDayMs = 0;
-    for (const [k, ms] of Object.entries(dayMs)) {
-      if (ms > bestDayMs) {
-        bestDayMs = ms;
-        bestDayKey = k;
-      }
-    }
+    // 历史上听歌最多的一天（持久化增量字段，不受 dayMs 400 天裁剪影响）
+    const bestDayKey = data.bestDayKey || "";
+    const bestDayMs = data.bestDayMs || 0;
 
     // 本月听歌时长
     const monthPrefix = today.slice(0, 7);
@@ -287,8 +294,9 @@ export function StatsPanel({ open, anchor, onClose }: Props) {
                   <li key={x.id} className="flex items-center gap-2">
                     <span className="w-4 shrink-0 text-[10px] font-bold tabular-nums text-ink-3">{i + 1}</span>
                     <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
-                      {x.song?.title}
-                      <span className="ml-1 text-[10.5px] font-normal text-ink-3">{x.song?.artist}</span>
+                      {x.title}
+                      <span className="ml-1 text-[10.5px] font-normal text-ink-3">{x.artist}</span>
+                      {x.removed && <span className="ml-1 text-[10px] font-normal text-ink-3">（已移出）</span>}
                     </span>
                     <span className="shrink-0 text-[10.5px] tabular-nums text-ink-2">{x.count} 次</span>
                   </li>
@@ -342,10 +350,10 @@ export function StatsPanel({ open, anchor, onClose }: Props) {
                 })}
               </div>
               <p className="mt-2 text-[10px] text-ink-3">
-                累计 {formatDuration(stats.weekdayTotal)}
+                近 400 天合计 {formatDuration(stats.weekdayTotal)}
                 {stats.weekdayTotal > 0 && (
                   <>
-                    {" "}· 平均每天 {formatDuration(stats.weekdayTotal / 7)}
+                    {" "}· 日均 {formatDuration(stats.weekdayTotal / 7)}
                   </>
                 )}
               </p>
@@ -368,7 +376,7 @@ export function StatsPanel({ open, anchor, onClose }: Props) {
               },
               {
                 icon: <TrendingUp size={12} />,
-                label: "平均每首歌",
+                label: "曲目均时",
                 value: stats.avgPerPlay > 0 ? formatDuration(stats.avgPerPlay) : "—",
               },
               {

@@ -27,12 +27,22 @@ export interface AchievementCounters {
   songMs: Record<string, number>;
 }
 
+export interface SongMetaSnap {
+  title: string;
+  artist: string;
+}
+
 export interface AchievementData {
   /** 累计真实播放时长（ms） */
   listeningMs: number;
-  /** 听过的不同歌曲 id */
+  /** 清晨（05:00–08:00）累计播放时长（ms），用于晨光彩蛋成就 */
+  earlyMorningMs: number;
+  /** 历史最高单日播放时长（ms）与日期（独立于 400 天 dayMs 窗口，永久保留不被裁剪） */
+  bestDayMs: number;
+  bestDayKey: string;
+  /** 听过的不同歌曲 id（需满足有效播放门槛或自然播完才计入） */
   uniqueSongs: string[];
-  /** 当前连续天数 */
+  /** 当前连续天数（推进时的记录值；展示当前有效连续请用 effectiveStreakDays） */
   streakDays: number;
   /** 历史最长连续天数（旧数据缺省时以当前 streakDays 为下限补齐） */
   longestStreakDays: number;
@@ -50,11 +60,16 @@ export interface AchievementData {
    * 持久化在 achievements.json 里，重启保留；不占 settings。
    */
   seen: Record<string, boolean>;
+  /** 曲目最后播放时的歌名/歌手快照：移出曲库后统计页仍能显示当时曲目与归属歌手 */
+  songMeta: Record<string, SongMetaSnap>;
   counters: AchievementCounters;
 }
 
 export const EMPTY_DATA: AchievementData = {
   listeningMs: 0,
+  earlyMorningMs: 0,
+  bestDayMs: 0,
+  bestDayKey: "",
   uniqueSongs: [],
   streakDays: 0,
   longestStreakDays: 0,
@@ -63,8 +78,13 @@ export const EMPTY_DATA: AchievementData = {
   unlocked: {},
   hidden: {},
   seen: {},
+  songMeta: {},
   counters: { dayMs: {}, daySongs: {}, songPlays: {}, songMs: {} },
 };
+
+/** h6~h12 历史上是公开段位的同名镜像，现替换为独立彩蛋：清理 hidden/seen 中的旧镜像 id，
+ *  普通段位奖杯在 unlocked 中原样保留（不回收用户荣誉、也不留幽灵红点）。 */
+const LEGACY_MIRROR_HIDDEN_IDS = ["h6", "h7", "h8", "h9", "h10", "h11", "h12"];
 
 /** 容错归一化：磁盘上的脏数据（缺字段 / 类型不对）一律补齐，绝不抛错 */
 export function normalizeData(raw: unknown): AchievementData {
@@ -85,26 +105,50 @@ export function normalizeData(raw: unknown): AchievementData {
     return out;
   };
   const c = rec(o.counters);
+  const dayMs = numRec(c.dayMs);
+  const daySongs = arrRec(c.daySongs);
+  // 历史最高单日：优先持久化值；旧数据没有该字段时从现有 dayMs 求最大值兜底
+  let initBestMs = 0;
+  let initBestKey = "";
+  for (const [k, v] of Object.entries(dayMs)) {
+    if (v > initBestMs) {
+      initBestMs = v;
+      initBestKey = k;
+    }
+  }
+  const songMeta: Record<string, SongMetaSnap> = {};
+  for (const [k, v] of Object.entries(rec(o.songMeta))) {
+    const item = rec(v);
+    songMeta[k] = { title: str(item.title), artist: str(item.artist) };
+  }
+  const hidden = numRec(o.hidden);
+  const seen: Record<string, boolean> = {};
+  for (const [k, x] of Object.entries(rec(o.seen))) if (x) seen[k] = true;
+  for (const id of LEGACY_MIRROR_HIDDEN_IDS) {
+    delete hidden[id];
+    delete seen[id];
+  }
+  let bestMs = num(o.bestDayMs);
+  let bestKey = str(o.bestDayKey);
+  if (initBestMs > bestMs) {
+    bestMs = initBestMs;
+    bestKey = initBestKey;
+  }
   return {
     listeningMs: num(o.listeningMs),
+    earlyMorningMs: num(o.earlyMorningMs),
+    bestDayMs: bestMs,
+    bestDayKey: bestKey,
     uniqueSongs: strArr(o.uniqueSongs),
     streakDays: num(o.streakDays),
     longestStreakDays: Math.max(num(o.longestStreakDays), num(o.streakDays)),
     lastDay: str(o.lastDay),
     nightMs: num(o.nightMs),
     unlocked: numRec(o.unlocked),
-    hidden: numRec(o.hidden),
-    seen: (() => {
-      const out: Record<string, boolean> = {};
-      for (const [k, x] of Object.entries(rec(o.seen))) if (x) out[k] = true;
-      return out;
-    })(),
-    counters: {
-      dayMs: numRec(c.dayMs),
-      daySongs: arrRec(c.daySongs),
-      songPlays: numRec(c.songPlays),
-      songMs: numRec(c.songMs),
-    },
+    hidden,
+    seen,
+    songMeta,
+    counters: { dayMs, daySongs, songPlays: numRec(c.songPlays), songMs: numRec(c.songMs) },
   };
 }
 
@@ -186,31 +230,28 @@ export interface HiddenAchievement {
 }
 
 /**
- * 19 个隐藏成就（条件不展示，用户只能看到「???」）。
- * 条件判定在 `checkHidden`，与这里的 id 一一对应。
- * 材质/星标（初稿，待用户确认）：
- *   容易（银）: h6 百歌行者 2★ / h9 三日之约 2★ / h10 一周不辍 2★ / h13 一日沉迷 2★
- *   中等（金）: h1 音乐考古学家 3★ / h2 七日乐评 3★ / h3 万卷乐评 3★ / h7 五百唱片 3★ / h11 月度常客 3★ / h14 一日五十曲 3★ / h15 夜猫听众 3★ / h16 单曲循环 3★ / h18 百歌七日 4★
- *   高难（铂金）: h4 深夜档案馆 4★ / h5 五万分钟 5★ / h8 千曲藏馆 4★ / h12 一年四季 5★ / h17 深夜乐评 5★ / h19 千曲百日 5★
+ * 隐藏成就：19 个，与公开段位（时长/歌曲/连续）名称零重叠、条件互不镜像。
+ * 荣誉梯度按达成难度递增，避免同名奖杯一次弹两杯或低级普通杯高于同名隐藏杯。
+ * （h6~h12 已替换为独立彩蛋，老数据在 normalizeData 中自动清理旧镜像记录）
  */
 export const HIDDEN_ACHIEVEMENTS: HiddenAchievement[] = [
   { id: "h1", name: "音乐考古学家", honor: { tier: "gold", stars: 3 }, condition: "累计播放 200 小时，且听过 300 首不同歌曲" },
   { id: "h2", name: "七日乐评", honor: { tier: "gold", stars: 3 }, condition: "累计播放 200 小时，且连续 7 天有播放" },
   { id: "h3", name: "万卷乐评", honor: { tier: "gold", stars: 3 }, condition: "累计播放 200 小时，且听过 500 首不同歌曲" },
-  { id: "h4", name: "深夜档案馆", honor: { tier: "platinum", stars: 4 }, condition: "累计播放 1000 小时" },
-  { id: "h5", name: "五万分钟", honor: { tier: "platinum", stars: 5 }, condition: "累计播放 5000 小时" },
-  { id: "h6", name: "百歌行者", honor: { tier: "silver", stars: 2 }, condition: "听过 100 首不同歌曲" },
-  { id: "h7", name: "五百唱片", honor: { tier: "gold", stars: 3 }, condition: "听过 500 首不同歌曲" },
-  { id: "h8", name: "千曲藏馆", honor: { tier: "platinum", stars: 4 }, condition: "听过 1000 首不同歌曲" },
-  { id: "h9", name: "三日之约", honor: { tier: "silver", stars: 2 }, condition: "连续 3 天有播放" },
-  { id: "h10", name: "一周不辍", honor: { tier: "silver", stars: 2 }, condition: "连续 7 天有播放" },
-  { id: "h11", name: "月度常客", honor: { tier: "gold", stars: 3 }, condition: "连续 30 天有播放" },
-  { id: "h12", name: "一年四季", honor: { tier: "platinum", stars: 5 }, condition: "连续 365 天有播放" },
+  { id: "h4", name: "深夜档案馆", honor: { tier: "platinum", stars: 4 }, condition: "夜间（22:00–04:00）累计播放 100 小时" },
+  { id: "h5", name: "五万分钟", honor: { tier: "platinum", stars: 5 }, condition: "累计播放 50,000 分钟" },
+  { id: "h6", name: "晨光序曲", honor: { tier: "silver", stars: 2 }, condition: "清晨（05:00–08:00）累计播放 1 小时" },
+  { id: "h7", name: "周末留声机", honor: { tier: "gold", stars: 3 }, condition: "在周六或周日，单日累计播放达到 3 小时" },
+  { id: "h8", name: "单曲封神", honor: { tier: "platinum", stars: 4 }, condition: "同一首歌累计播放时长达到 24 小时" },
+  { id: "h9", name: "四季留声", honor: { tier: "gold", stars: 3 }, condition: "在 4 个不同的月份都有过播放记录（无需连续）" },
+  { id: "h10", name: "月度探索家", honor: { tier: "gold", stars: 3 }, condition: "在任意一个自然月内听过 150 首不同的歌曲" },
+  { id: "h11", name: "年度听歌志", honor: { tier: "platinum", stars: 4 }, condition: "在任意一个自然年内累计听过 500 首不同的歌曲" },
+  { id: "h12", name: "沉浸十二时", honor: { tier: "platinum", stars: 5 }, condition: "单日累计播放达到 12 小时" },
   { id: "h13", name: "一日沉迷", honor: { tier: "silver", stars: 2 }, condition: "单日累计播放 4 小时" },
-  { id: "h14", name: "一日五十曲", honor: { tier: "gold", stars: 3 }, condition: "单日听过 50 首不同歌曲" },
+  { id: "h14", name: "一日五十曲", honor: { tier: "gold", stars: 3 }, condition: "单日有效听过 50 首不同歌曲" },
   { id: "h15", name: "夜猫听众", honor: { tier: "gold", stars: 3 }, condition: "22:00–04:00 时段累计播放 10 小时" },
-  { id: "h16", name: "单曲循环", honor: { tier: "gold", stars: 3 }, condition: "同一首歌累计播放 20 次（或 5 小时）" },
-  { id: "h17", name: "深夜乐评", honor: { tier: "platinum", stars: 5 }, condition: "累计播放 200 小时、连续 7 天、听过 300 首" },
+  { id: "h16", name: "单曲循环", honor: { tier: "gold", stars: 3 }, condition: "同一首歌累计有效播放 20 次（或累计播放 5 小时）" },
+  { id: "h17", name: "深夜乐评", honor: { tier: "platinum", stars: 5 }, condition: "累计播放 300 小时、听过 300 首不同歌曲，且连续 14 天有播放" },
   { id: "h18", name: "百歌七日", honor: { tier: "gold", stars: 4 }, condition: "听过 100 首不同歌曲，且连续 7 天有播放" },
   { id: "h19", name: "千曲百日", honor: { tier: "platinum", stars: 5 }, condition: "听过 1000 首不同歌曲，且连续 30 天有播放" },
 ];
@@ -248,6 +289,44 @@ function maxDaySongs(d: AchievementData): number {
   for (const v of Object.values(d.counters.daySongs)) if (v.length > m) m = v.length;
   return m;
 }
+/** 周末（周六 day=6 / 周日 day=0）是否存在单日播放时长 ≥ minMs 的日期 */
+function hasWeekendDayAtLeast(d: AchievementData, minMs: number): boolean {
+  for (const [k, v] of Object.entries(d.counters.dayMs)) {
+    if (v < minMs) continue;
+    const dt = new Date(`${k}T00:00:00`);
+    if (Number.isNaN(dt.getTime())) continue;
+    const w = dt.getDay();
+    if (w === 0 || w === 6) return true;
+  }
+  return false;
+}
+
+/** 在指定粒度（月 "YYYY-MM" 或年 "YYYY"）内去重后的最大不同歌曲数（基于 daySongs 集合求并集） */
+function maxPeriodUniqueSongs(d: AchievementData, keyLen: 7 | 4): number {
+  const groups = new Map<string, Set<string>>();
+  for (const [k, ids] of Object.entries(d.counters.daySongs)) {
+    const g = keyLen === 7 ? k.slice(0, 7) : k.slice(0, 4);
+    let set = groups.get(g);
+    if (!set) {
+      set = new Set();
+      groups.set(g, set);
+    }
+    for (const id of ids) set.add(id);
+  }
+  let m = 0;
+  for (const set of groups.values()) if (set.size > m) m = set.size;
+  return m;
+}
+
+/** 有过播放记录（dayMs > 0）的不同月份（YYYY-MM）个数 */
+function activeMonthCount(d: AchievementData): number {
+  const months = new Set<string>();
+  for (const [k, v] of Object.entries(d.counters.dayMs)) {
+    if (v > 0 && k.length >= 7) months.add(k.slice(0, 7));
+  }
+  return months.size;
+}
+
 /** 单曲累计播放次数最大值 */
 function maxSongPlays(d: AchievementData): number {
   let m = 0;
@@ -256,23 +335,23 @@ function maxSongPlays(d: AchievementData): number {
 }
 
 /** 隐藏成就条件判定（是否达成） */
-export function checkHidden(id: string, d: AchievementData): boolean {
+export function checkHidden(id: string, d: AchievementData, now = Date.now()): boolean {
   const hours = d.listeningMs / HOUR;
   const uniq = d.uniqueSongs.length;
-  const streak = d.streakDays;
+  const streak = effectiveStreakDays(d, now);
   switch (id) {
     case "h1": return hours >= 200 && uniq >= 300;
     case "h2": return hours >= 200 && streak >= 7;
     case "h3": return hours >= 200 && uniq >= 500;
-    case "h4": return hours >= 1000;
-    case "h5": return hours >= 5000;
-    case "h6": return uniq >= 100;
-    case "h7": return uniq >= 500;
-    case "h8": return uniq >= 1000;
-    case "h9": return streak >= 3;
-    case "h10": return streak >= 7;
-    case "h11": return streak >= 30;
-    case "h12": return streak >= 365;
+    case "h4": return d.nightMs >= 100 * HOUR;
+    case "h5": return d.listeningMs >= 50_000 * MINUTE;
+    case "h6": return d.earlyMorningMs >= 1 * HOUR;
+    case "h7": return hasWeekendDayAtLeast(d, 3 * HOUR);
+    case "h8": return Object.values(d.counters.songMs).reduce((m, v) => (v > m ? v : m), 0) >= 24 * HOUR;
+    case "h9": return activeMonthCount(d) >= 4;
+    case "h10": return maxPeriodUniqueSongs(d, 7) >= 150;
+    case "h11": return maxPeriodUniqueSongs(d, 4) >= 500;
+    case "h12": return maxDayMs(d) >= 12 * HOUR;
     case "h13": return maxDayMs(d) >= 4 * HOUR;
     case "h14": return maxDaySongs(d) >= 50;
     case "h15": return d.nightMs >= 10 * HOUR;
@@ -280,7 +359,7 @@ export function checkHidden(id: string, d: AchievementData): boolean {
       const maxMs = Object.values(d.counters.songMs).reduce((m, v) => (v > m ? v : m), 0);
       return maxSongPlays(d) >= 20 || maxMs >= 5 * HOUR;
     }
-    case "h17": return hours >= 200 && streak >= 7 && uniq >= 300;
+    case "h17": return hours >= 300 && uniq >= 300 && streak >= 14;
     case "h18": return uniq >= 100 && streak >= 7;
     case "h19": return uniq >= 1000 && streak >= 30;
     default: return false;
@@ -294,6 +373,16 @@ export function checkHidden(id: string, d: AchievementData): boolean {
  */
 export function isHiddenUnlocked(d: AchievementData, id: string): boolean {
   return Boolean(d.hidden[id]) || checkHidden(id, d);
+}
+
+/** 当前有效连续天数：lastDay 为今天或昨天才有效（今天尚未播放时保留昨日连续），断签超过一天归 0 */
+export function effectiveStreakDays(d: AchievementData, now = Date.now()): number {
+  if (!d.lastDay || d.streakDays <= 0) return 0;
+  const today = localDayKey(now);
+  const yd = new Date(now);
+  yd.setDate(yd.getDate() - 1);
+  const yesterday = localDayKey(yd.getTime());
+  return d.lastDay === today || d.lastDay === yesterday ? d.streakDays : 0;
 }
 
 // ---------------------------------------------------------------- 统计采集
@@ -324,6 +413,77 @@ function isNight(now: number): boolean {
   return h >= 22 || h < 4;
 }
 
+/** 是否清晨时段（本地 05:00–08:00） */
+function isEarlyMorning(now: number): boolean {
+  const h = new Date(now).getHours();
+  return h >= 5 && h < 8;
+}
+
+// ---------------------------------------------------------------- 有效播放门槛（防秒切/连点刷首数与次数）
+
+/** 「不同歌曲数」有效播放门槛：满 1 分钟的曲目听满 15 秒；短曲按 1/4 时长（最少 2 秒）；未知时长 15 秒 */
+export function uniqueThresholdMs(durationMs: number): number {
+  if (durationMs >= 60_000) return 15_000;
+  if (durationMs > 0) return Math.min(15_000, Math.max(2_000, durationMs * 0.25));
+  return 15_000;
+}
+
+/** 「单曲播放次数」门槛：满 2 分钟的曲目听满 30 秒；短曲按 1/2 时长（最少 3 秒）；未知时长 30 秒 */
+export function playThresholdMs(durationMs: number): number {
+  if (durationMs >= 120_000) return 30_000;
+  if (durationMs > 0) return Math.min(30_000, Math.max(3_000, durationMs * 0.5));
+  return 30_000;
+}
+
+export interface SessionProgress {
+  songId: string;
+  ms: number;
+  countedUnique: boolean;
+  countedPlay: boolean;
+}
+
+/**
+ * 结算一轮播放会话的「次数 / 不同歌曲」门槛（纯函数，原地修改 d，返回是否产生新计入）。
+ * `forceFinish=true`（自然播完当前曲目）时：不论时长多短都计一次播放并计入不同歌曲（每轮最多一次）。
+ */
+export function settleSession(
+  d: AchievementData,
+  sess: SessionProgress,
+  now: number,
+  durationMs: number,
+  forceFinish = false
+): boolean {
+  if (!sess.songId) return false;
+  const day = localDayKey(now);
+  let changed = false;
+  const wantUnique = forceFinish || sess.ms >= uniqueThresholdMs(durationMs);
+  const wantPlay = forceFinish || sess.ms >= playThresholdMs(durationMs);
+  if (wantUnique && !sess.countedUnique) {
+    if (!d.uniqueSongs.includes(sess.songId)) d.uniqueSongs.push(sess.songId);
+    const ds = d.counters.daySongs[day] ?? (d.counters.daySongs[day] = []);
+    if (!ds.includes(sess.songId)) ds.push(sess.songId);
+    sess.countedUnique = true;
+    changed = true;
+  }
+  if (wantPlay && !sess.countedPlay) {
+    d.counters.songPlays[sess.songId] = (d.counters.songPlays[sess.songId] ?? 0) + 1;
+    sess.countedPlay = true;
+    changed = true;
+  }
+  return changed;
+}
+
+/** 记录一次起播时的歌名/歌手快照（供历史榜单在曲目移出曲库后仍能显示名字） */
+export function recordSongMeta(d: AchievementData, songId: string, title?: string, artist?: string): void {
+  if (!songId || (title === undefined && artist === undefined)) return;
+  const prev = d.songMeta[songId];
+  const nextTitle = (title ?? prev?.title ?? "").trim();
+  const nextArtist = (artist ?? prev?.artist ?? "").trim();
+  if (!prev || prev.title !== nextTitle || prev.artist !== nextArtist) {
+    d.songMeta[songId] = { title: nextTitle, artist: nextArtist };
+  }
+}
+
 /** 跨天时的连续天数推进：昨天播过 → +1；断了 → 重置为 1 */
 function advanceStreak(d: AchievementData, day: string): void {
   if (!d.lastDay) {
@@ -343,7 +503,7 @@ function advanceStreak(d: AchievementData, day: string): void {
   d.lastDay = day;
 }
 
-/** 单次 tick 采样：只有 playing 才累计，返回是否有变化 */
+/** 单次 tick 采样：只有 playing 才累计真实时长与连续天数（「不同歌曲数/次数」由 settleSession 按有效门槛计入） */
 export function applyPlaySample(d: AchievementData, s: PlaySample): void {
   if (!s.playing || s.deltaMs <= 0) return;
   // 异常间隔保护（休眠/切后台恢复后一次性大跳）→ 不计
@@ -352,23 +512,18 @@ export function applyPlaySample(d: AchievementData, s: PlaySample): void {
 
   d.listeningMs += delta;
   d.counters.dayMs[day] = (d.counters.dayMs[day] ?? 0) + delta;
+  if (d.counters.dayMs[day] > d.bestDayMs) {
+    d.bestDayMs = d.counters.dayMs[day];
+    d.bestDayKey = day;
+  }
   if (isNight(s.now)) d.nightMs += delta;
+  if (isEarlyMorning(s.now)) d.earlyMorningMs += delta;
 
   advanceStreak(d, day);
 
   if (s.songId) {
-    if (!d.uniqueSongs.includes(s.songId)) d.uniqueSongs.push(s.songId);
-    const ds = d.counters.daySongs[day] ?? (d.counters.daySongs[day] = []);
-    if (!ds.includes(s.songId)) ds.push(s.songId);
-    // 单曲次数：只在「歌换了 / 本次播放轮次开始」时 +1，由 sampling 外的 started 事件处理
     d.counters.songMs[s.songId] = (d.counters.songMs[s.songId] ?? 0) + delta;
   }
-}
-
-/** 一首歌开始播放（每次进入 playIndex 或循环重播时调用）→ 单曲次数 +1 */
-export function recordPlayStart(d: AchievementData, songId: string): void {
-  if (!songId) return;
-  d.counters.songPlays[songId] = (d.counters.songPlays[songId] ?? 0) + 1;
 }
 
 /** 清理过大的日级统计（只保留最近 400 天，防文件无限膨胀） */
@@ -413,13 +568,13 @@ export function evaluateUnlocks(d: AchievementData, now: number): UnlockEvent[] 
     }
   }
   for (const t of STREAK_TIERS) {
-    if (d.streakDays >= t.threshold && !d.unlocked[t.id]) {
+    if (effectiveStreakDays(d, now) >= t.threshold && !d.unlocked[t.id]) {
       d.unlocked[t.id] = now;
       out.push({ id: t.id, kind: "streak", name: t.name, honor: tierHonor("streak", t.level) });
     }
   }
   for (const h of HIDDEN_ACHIEVEMENTS) {
-    if (!d.hidden[h.id] && checkHidden(h.id, d)) {
+    if (!d.hidden[h.id] && checkHidden(h.id, d, now)) {
       d.hidden[h.id] = now;
       out.push({ id: h.id, kind: "hidden", name: h.name, honor: h.honor });
     }
