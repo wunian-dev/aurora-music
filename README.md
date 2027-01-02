@@ -134,8 +134,8 @@
 
 | 版本 | 大小 | 下载 |
 |---|---|---|
-| **安装版** | 6.7 MB | [Aurora-Music-2.7.0-Setup.exe](https://github.com/wunian-dev/aurora-music/releases/latest/download/Aurora-Music-2.7.0-Setup.exe) |
-| **便携版** | 13.6 MB | [Aurora-Music-2.7.0-Portable.exe](https://github.com/wunian-dev/aurora-music/releases/latest/download/Aurora-Music-2.7.0-Portable.exe) |
+| **安装版** | 6.4 MB | [Aurora-Music-2.8.0-Setup.exe](https://github.com/wunian-dev/aurora-music/releases/latest/download/Aurora-Music-2.8.0-Setup.exe) |
+| **便携版** | 12.9 MB | [Aurora-Music-2.8.0-Portable.exe](https://github.com/wunian-dev/aurora-music/releases/latest/download/Aurora-Music-2.8.0-Portable.exe) |
 
 - 安装版：装进系统，带开始菜单与卸载项
 - 便携版：免安装，解压即用，不写注册表

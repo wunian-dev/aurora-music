@@ -33,11 +33,8 @@ pub fn run() {
     tauri::Builder::default()
         // 单例放最前：第二次启动时把已有窗口拉到前台，避免两个实例同时写同一份 JSON
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            // 与托盘「显示主窗口」共用同一恢复函数（含 Win32 ShowWindow 双保险）
+            crate::tray::show_main(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         // 音频流协议：支持 Range + CORS，供 Web Audio 做真实频谱

@@ -14,12 +14,40 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
-/// 显示并聚焦主窗口（隐藏 / 最小化都能拉回来）。
+
+#[cfg(target_os = "windows")]
+mod win32_show {
+    use core::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn ShowWindow(hwnd: *mut c_void, ncmdshow: i32) -> i32;
+        pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        pub fn BringWindowToTop(hwnd: *mut c_void) -> i32;
+    }
+    pub const SW_SHOW: i32 = 5;
+    pub const SW_RESTORE: i32 = 9;
+}
+
+/// 显示并聚焦主窗口（隐藏 / 最小化都能拉回来；Tauri show + Win32 ShowWindow 双保险，托盘与单实例共用）。
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(win) = app.get_webview_window("main") {
+        #[cfg(target_os = "windows")]
+        if let Ok(h) = win.hwnd() {
+            let raw = h.0 as *mut core::ffi::c_void;
+            unsafe {
+                win32_show::ShowWindow(raw, win32_show::SW_SHOW);
+                win32_show::ShowWindow(raw, win32_show::SW_RESTORE);
+                win32_show::BringWindowToTop(raw);
+            }
+        }
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        #[cfg(target_os = "windows")]
+        if let Ok(h) = win.hwnd() {
+            let raw = h.0 as *mut core::ffi::c_void;
+            unsafe { win32_show::SetForegroundWindow(raw); }
+        }
     }
 }
 
